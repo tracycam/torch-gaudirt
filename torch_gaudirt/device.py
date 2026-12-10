@@ -84,6 +84,12 @@ class Stream:
     def query(self) -> bool:
         return True
 
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Stream) and self._device_idx == other._device_idx
+
+    def __hash__(self) -> int:
+        return hash(("gaudi_stream", self._device_idx))
+
     def __repr__(self) -> str:
         return f"<torch.gaudi.Stream device='gaudi:{self._device_idx}'>"
 
@@ -137,6 +143,11 @@ def default_stream(device: Optional[Union[int, str, torch.device]] = None) -> St
     return Stream(_normalize_device_index(device))
 
 
+def set_stream(s: Stream) -> None:
+    if s is not None:
+        _C.set_device(s.device_index)
+
+
 def has_device_support() -> bool:
     return bool(_C.has_device_support())
 
@@ -187,8 +198,11 @@ def get_device_capability(device: Optional[Union[int, str, torch.device]] = None
 
 def get_device_properties(device: Optional[Union[int, str, torch.device]] = None) -> DeviceProperties:
     idx = _normalize_device_index(device)
+    # Query live driver HBM total ONLY if this process already owns a compute context
+    # on `idx`; never open an exclusive `/dev/accel/accel*` compute fd merely to inspect
+    # static device properties (e.g. from a multi-process launcher parent).
     total_mem = 96 * 1024 * 1024 * 1024
-    if has_device_support():
+    if has_device_support() and is_initialized(idx):
         try:
             _, total_mem = mem_get_info(idx)
         except Exception:
@@ -255,6 +269,10 @@ def reset_peak_memory_stats(device: Optional[Union[int, str, torch.device]] = No
 
 def is_capturing(device: Optional[Union[int, str, torch.device]] = None) -> bool:
     return bool(_C.is_capturing(_normalize_device_index(device)))
+
+
+def is_current_stream_capturing(device: Optional[Union[int, str, torch.device]] = None) -> bool:
+    return is_capturing(device)
 
 
 def moe_plan(

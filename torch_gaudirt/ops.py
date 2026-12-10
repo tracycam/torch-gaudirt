@@ -243,8 +243,11 @@ def kv_store_inplace_(
     v_cache: torch.Tensor,
     *,
     kv_layout: str = "nhd",
+    logical_slots: bool = False,
 ) -> None:
-    torch.ops.gaudi.kv_store_inplace_(key, value, slots, k_cache, v_cache, kv_layout)
+    torch.ops.gaudi.kv_store_inplace_(
+        key, value, slots, k_cache, v_cache, kv_layout, logical_slots
+    )
 
 
 def paged_attention_dynamic(

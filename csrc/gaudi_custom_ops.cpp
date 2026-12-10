@@ -683,7 +683,8 @@ gaudirt::ops::KvLayout parse_kv_layout(const std::string& s, const char* op_name
 void kv_store_inplace_impl(const at::Tensor& key, const at::Tensor& value,
                            const at::Tensor& slots,
                            at::Tensor& k_cache, at::Tensor& v_cache,
-                           const std::string& kv_layout) {
+                           const std::string& kv_layout,
+                           bool logical_slots) {
   const int dev = require_gaudi_device(key, "kv_store_inplace key");
   require_gaudi_device(value, "kv_store_inplace value", dev);
   require_gaudi_device(slots, "kv_store_inplace slots", dev);
@@ -729,7 +730,8 @@ void kv_store_inplace_impl(const at::Tensor& key, const at::Tensor& value,
       gaudirt::capi::to_addr_ref(ka), gaudirt::capi::to_addr_ref(va),
       gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(kca),
       gaudirt::capi::to_addr_ref(vca),
-      nnz, num_kv_heads, head_dim, static_cast<uint32_t>(max_slots64), lay, page_size);
+      nnz, num_kv_heads, head_dim, static_cast<uint32_t>(max_slots64), lay, page_size,
+      logical_slots);
 
   track_op(ctx,
            {{ka, tensor_nbytes(key)}, {va, tensor_nbytes(value)}, {sa, tensor_nbytes(slots)}},
@@ -1557,7 +1559,7 @@ at::Tensor& moe_block_out_meta(
   return out;
 }
 void kv_store_inplace_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
-                           at::Tensor&, at::Tensor&, const std::string&) {}
+                           at::Tensor&, at::Tensor&, const std::string&, bool) {}
 at::Tensor& paged_attention_dynamic_out_meta(
     const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const at::Tensor&, const at::Tensor&, at::Tensor& out,
@@ -1623,7 +1625,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("delta_rule_recurrent_out(Tensor q, Tensor k, Tensor v, Tensor log_decay, Tensor beta, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor(s!) ssm_state, Tensor(o!) out, str decay_mode='scalar', bool l2_norm_qk=True, float? q_scale=None, int pad_slot_id=-1) -> Tensor(o!)");
   m.def("delta_rule_prefill_wy_out(Tensor q, Tensor k, Tensor v, Tensor log_decay, Tensor beta, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor(s!) ssm_state, Tensor(o!) out, bool l2_norm_qk=True, float? q_scale=None, int pad_slot_id=-1) -> Tensor(o!)");
   m.def("moe_block_out(Tensor x, Tensor w_router, Tensor w13, Tensor w2, Tensor(o!) out, int top_k, Tensor? correction_bias=None, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? residual=None, Tensor? hbm_workspace=None, int local_begin=0, int local_experts=0, str quant_mode='bf16', str scoring_mode='softmax', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, bool renormalize=True, float routed_scale=1.0, float clamp_limit=0.0) -> Tensor(o!)");
-  m.def("kv_store_inplace_(Tensor key, Tensor value, Tensor slots, Tensor(k!) k_cache, Tensor(v!) v_cache, str kv_layout='nhd') -> ()");
+  m.def("kv_store_inplace_(Tensor key, Tensor value, Tensor slots, Tensor(k!) k_cache, Tensor(v!) v_cache, str kv_layout='nhd', bool logical_slots=False) -> ()");
   m.def("paged_attention_dynamic_out(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_tables, Tensor seq_lens, Tensor(o!) out, int kv_bucket_len=0, str kv_layout='nhd', bool causal=True, int window_left=-1, float softcap=0.0, float? sm_scale=None, int tile_q=0, int tile_k=0, bool derive_q_start=True, int q_start_offset=0) -> Tensor(o!)");
   m.def("embedding_out(Tensor weight, Tensor indices, Tensor(o!) out) -> Tensor(o!)");
   m.def("argmax_out(Tensor logits, Tensor(o!) out_indices, Tensor? workspace=None) -> Tensor(o!)");

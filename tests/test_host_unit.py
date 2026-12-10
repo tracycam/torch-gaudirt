@@ -115,6 +115,7 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     sl_m = torch.empty((4,), dtype=torch.int32, device="meta")
     bt_m = torch.empty((4, 8), dtype=torch.int32, device="meta")
     torch.ops.gaudi.kv_store_inplace_(km, km, sl_m, kc_m, vc_m, "hnd")
+    torch.ops.gaudi.kv_store_inplace_(km, km, sl_m, kc_m, vc_m, "hnd", True)
     assert torch.ops.gaudi.paged_attention_dynamic_out(
         qm, kc_m, vc_m, bt_m, sl_m, qm, 128, "hnd", True, 63, 0.0, None
     ).shape == (4, 8, 128)
