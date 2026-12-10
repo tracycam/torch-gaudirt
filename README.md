@@ -5,15 +5,17 @@
 [![Hardware: Intel Gaudi2](https://img.shields.io/badge/Hardware-Intel_Gaudi2_(HL--225)-0071C5.svg)](https://github.com/tracycam/GaudiRT)
 [![Runtime: GaudiRT v2.0](https://img.shields.io/badge/Runtime-GaudiRT_v2.0-2ea44f.svg)](https://github.com/tracycam/GaudiRT)
 
-**A thin PyTorch `PrivateUse1` (`"gaudi"`) backend over bare-metal [GaudiRT v2.0](https://github.com/tracycam/GaudiRT) — zero `libSynapse`, zero `libhcl`, single-graph multi-card Fork-Join Compute ‖ Comm overlap.**
+**A thin PyTorch `PrivateUse1` (`"gaudi"`) backend over bare-metal [GaudiRT v2.0](https://github.com/tracycam/GaudiRT) — zero `libSynapse`, zero `libhcl`, zero `tpc-clang`, native `torch.distributed` `"gaudi"` collectives, and single-graph multi-card Fork-Join Compute ‖ Comm overlap.**
 
 ## Key Properties
 
 - **Zero vendor graph stack**: Direct `PrivateUse1` dispatch over `libgaudirt_c.so`, `libgaudirt_ops.so`, and `libgaudirt.so` — enforced by CTest ELF boundary guard (`test_00_ldd_peer_boundary`: zero `libSynapse`, `libhcl`, `libTPCFuser`, `libComplexGuid`, `libscal`, `libhl-thunk`, or `libflashinfer_gaudi`).
-- **Sibling peer interop with [FlashInferGaudi](https://github.com/tracycam/FlashInferGaudi)**: Zero link-time dependency between frontends. Pass `torch.gaudi.grt_context_handle(dev)` to `flashinfer_gaudi.GaudiContext.from_grt_handle(...)` so PyTorch `nn.Module` / `torch.ops.gaudi.*` / `torch.gaudi.Comm` and FlashInferGaudi PagedAttention capture into **one single `torch.gaudi.graph`**.
-- **Single-graph capture + hot-patching (`torch.gaudi.graph`)**: Wrap normal PyTorch Eager code in `with torch.gaudi.graph(device=dev) as g:` and mark dynamic inputs/outputs with `g.mark_param(tensor)` for zero-recompile replay (`g.set_tensor(slot, new_t)`).
-- **Direct HLS2 multi-card Scale-Up (`torch.gaudi.Comm` & `torch.gaudi.Event`)**: Collective buffer registration (zero hidden staging), sequential BF16 Sum `all_reduce()`, and **single-graph Fork-Join Compute ‖ Comm overlap** via `record_event()` / `wait_event()` + `comm.all_reduce(..., on_comm_stream=True)`.
-- **Meta / `FakeTensor` schemas**: All 16 `torch.ops.gaudi.*` custom ops register `Meta` implementations for `torch.compile` / Dynamo tracing and pure-host CI without Gaudi2 hardware.
+- **Two-tier native ATen & custom-op coverage**:
+  - *Tier 1 (MME / 5xEDMA / Curated AOT / 48 MiB SRAM)*: `mm`/`bmm`/`addmm` (zero-copy `w.t()`), `embedding` (INT32 & INT64), 2D strided 5xEDMA `_copy_from`/`cat`/`resize_`, `arange`, fused RMSNorm / RoPE / SwiGLU / GatedDeltaNet / CausalConv1d / 512-Expert MoE / FP8 SRAM Linear & MLP / 48 MiB SRAM Argmax / Bitmask / Philox Sampler, and **Device-Dynamic Bucketed Paged Attention** (zero host `plan()`, zero graph re-capture across decode steps).
+  - *Tier 2 (Zero-`tpc-clang` `Gaudi2VliwAsm` JIT)*: Universal in-memory VLIW codegen for unary (`neg`/`abs`/`exp`/`reciprocal`/`rsqrt`/`sqrt`/`silu`/`sigmoid`/`tanh`/`relu`/`gelu`/`clamp`), symmetric broadcast binary (`add`/`sub`/`mul`/`div` with Full2D/ColVec/RowVec + scalars), same-device dtype casts (`_to_copy`), and reductions (`_softmax`, `sum`, `mean`, `amax`) — working identically in Eager and `torch.gaudi.graph`.
+- **Native `torch.distributed` (`backend="gaudi"`) + strict zero-staging**: `ProcessGroupGaudi` (`c10d::Backend`) supports `all_reduce`, `all_gather_into_tensor`, `reduce_scatter_tensor`, `all_to_all_single`, `barrier`, and `dist.new_group()` over bare-metal HLS2 Scale-Up NICs. Uses PyTorch's symmetric allocator (`c10d::Backend::getMemAllocator()` / `torch.gaudi.empty_comm()`) or explicit `register_comm_buffer()` — zero hidden staging copies on the hot path.
+- **Single-graph capture + Fork-Join overlap (`torch.gaudi.graph`)**: Capture standard PyTorch Eager code + `torch.distributed` / `torch.gaudi.Comm` + sibling [FlashInferGaudi](https://github.com/tracycam/FlashInferGaudi) peer contexts into one replayable `GraphExec` with hot-patchable `g.mark_param()` slots and hardware Compute ‖ Comm overlap via `record_event()` / `wait_event()`.
+- **Meta / `FakeTensor` schemas**: All 25 `torch.ops.gaudi.*` custom ops register `Meta` implementations for `torch.compile` / Dynamo tracing and pure-host CI without Gaudi2 hardware.
 
 ---
 
@@ -64,7 +66,17 @@ Measured on Gaudi2 (`Mod 2..5`) in Release mode against independent FP64 CPU ref
 | `GEMM_0` → `16 MiB AR` ‖ `GEMM_1` | `882.6 µs` | **`551.3 µs`** | **1.60×** |
 | `GEMM_0` → `16 MiB AR` ‖ `GEMM_1` → Join → `RMSNorm` | `942.7 µs` | **`632.3 µs`** | **1.49×** *(0 bit diffs)* |
 
-### 2. Real-Checkpoint Hybrid Transformer Layers (1-Card → TP=2 → TP=4)
+### 2. Full 64-Layer 27B Hybrid Transformer End-to-End (TP=1 → TP=2 → TP=4)
+
+Full 64-layer 27B BF16 Hybrid model (`48` GatedDeltaNet + `16` Full GQA Paged-KV Attention + `64` SwiGLU MLPs + `248,320`-vocab Embedding/LM-Head + 48 MiB SRAM Argmax), using **Device-Dynamic Bucketed Paged Attention** (zero host `plan()`, zero graph re-capture across decode steps) and native `torch.distributed` (`backend="gaudi"` + `torch.gaudi.empty_comm()`):
+
+| Parallelism (`Mod 2..5`) | Decode Graphs (`0` Recompiles) | Per-Card HBM | TTFT (`5` tok) | Decode E2E | Pure Graph Amort | Effective HBM BW / Scaling |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **TP=1** (`Mod 2`) | **1 single graph** (`482` MME, `612` TPC) | `50.31 GiB` | `63.26 ms` | `28.03 ms/tok` (`35.7 tok/s`) | **`26.05 ms/tok` (`38.4 tok/s`)** | **`~2.07 TB/s`** (`84.6%` of 2.45 TB/s peak) |
+| **TP=2** (`Mod 2,3`) | `18` graphs (`481` MME, `612` TPC) | `26.34 GiB` | `100.67 ms` | `19.42 ms/tok` (`51.5 tok/s`) | **`18.61 ms/tok` (`53.7 tok/s`)** | `1.40×` decode speedup (`32/32` identical tokens) |
+| **TP=4** (`Mod 2..5`) | `18` graphs (`481` MME, `612` TPC) | **`14.36 GiB`** | `147.37 ms` | `15.07 ms/tok` (`66.4 tok/s`) | **`12.70 ms/tok` (`78.7 tok/s`)** | **`2.05×`** decode speedup (`32/32` identical tokens) |
+
+### 3. Real-Checkpoint Hybrid MoE Transformer Layers (1-Card → TP=2 → TP=4)
 
 Checkpoint: real Hybrid MoE Transformer layers (Layer 0: `GatedDeltaNet` + 512-Expert BF16 MoE + SharedExpert; Layer 3: Full GQA Attention `D=256` + HND Paged KV via peer FlashInferGaudi + 512-Expert BF16 MoE + SharedExpert).
 
