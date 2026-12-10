@@ -672,6 +672,182 @@ at::Tensor& moe_block_out_impl(
            plan.sram_workspace_bytes);
   return out;
 }
+
+gaudirt::ops::KvLayout parse_kv_layout(const std::string& s, const char* op_name) {
+  const std::string k = lower_str(s);
+  if (k == "nhd") return gaudirt::ops::KvLayout::NHD;
+  if (k == "hnd") return gaudirt::ops::KvLayout::HND;
+  TORCH_CHECK(false, op_name, ": kv_layout must be 'nhd' or 'hnd', got '", s, "'");
+}
+
+void kv_store_inplace_impl(const at::Tensor& key, const at::Tensor& value,
+                           const at::Tensor& slots,
+                           at::Tensor& k_cache, at::Tensor& v_cache,
+                           const std::string& kv_layout) {
+  const int dev = require_gaudi_device(key, "kv_store_inplace key");
+  require_gaudi_device(value, "kv_store_inplace value", dev);
+  require_gaudi_device(slots, "kv_store_inplace slots", dev);
+  require_gaudi_device(k_cache, "kv_store_inplace k_cache", dev);
+  require_gaudi_device(v_cache, "kv_store_inplace v_cache", dev);
+  TORCH_CHECK(key.dim() == 3 && value.sizes() == key.sizes() && slots.dim() == 1 &&
+                  k_cache.dim() == 4 && v_cache.sizes() == k_cache.sizes(),
+              "gaudi::kv_store_inplace_: invalid tensor dimensions");
+  TORCH_CHECK(key.is_contiguous() && value.is_contiguous() && slots.is_contiguous() &&
+                  k_cache.is_contiguous() && v_cache.is_contiguous(),
+              "gaudi::kv_store_inplace_: contiguous tensors required");
+  TORCH_CHECK(key.scalar_type() == at::kBFloat16 && value.scalar_type() == at::kBFloat16 &&
+                  k_cache.scalar_type() == at::kBFloat16 && v_cache.scalar_type() == at::kBFloat16 &&
+                  slots.scalar_type() == at::kInt,
+              "gaudi::kv_store_inplace_: expected BF16 key/value/cache and INT32 slots");
+  const uint32_t nnz = static_cast<uint32_t>(key.size(0));
+  if (nnz == 0u) return;
+  TORCH_CHECK(static_cast<uint32_t>(slots.size(0)) == nnz,
+              "gaudi::kv_store_inplace_: slots length mismatch");
+  const auto lay = parse_kv_layout(kv_layout, "gaudi::kv_store_inplace_");
+  const uint32_t num_kv_heads = static_cast<uint32_t>(key.size(1));
+  const uint32_t head_dim = static_cast<uint32_t>(key.size(2));
+  const uint32_t num_pages = static_cast<uint32_t>(k_cache.size(0));
+  const uint32_t page_size = static_cast<uint32_t>(
+      lay == gaudirt::ops::KvLayout::HND ? k_cache.size(2) : k_cache.size(1));
+  const uint32_t cache_hkv = static_cast<uint32_t>(
+      lay == gaudirt::ops::KvLayout::HND ? k_cache.size(1) : k_cache.size(2));
+  TORCH_CHECK(cache_hkv == num_kv_heads && static_cast<uint32_t>(k_cache.size(3)) == head_dim,
+              "gaudi::kv_store_inplace_: cache head/dim mismatch");
+  const uint64_t max_slots64 = static_cast<uint64_t>(num_pages) * page_size;
+  TORCH_CHECK(max_slots64 <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::kv_store_inplace_: max_slots exceeds INT32_MAX");
+
+  grt_context_t* ctx = get_context(dev);
+  const grt_addr_t ka = resolve_tensor_addr(dev, key);
+  const grt_addr_t va = resolve_tensor_addr(dev, value);
+  const grt_addr_t sa = resolve_tensor_addr(dev, slots);
+  const grt_addr_t kca = resolve_tensor_addr(dev, k_cache);
+  const grt_addr_t vca = resolve_tensor_addr(dev, v_cache);
+
+  gaudirt::ops::kv_store_inplace(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(ka), gaudirt::capi::to_addr_ref(va),
+      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(kca),
+      gaudirt::capi::to_addr_ref(vca),
+      nnz, num_kv_heads, head_dim, static_cast<uint32_t>(max_slots64), lay, page_size);
+
+  track_op(ctx,
+           {{ka, tensor_nbytes(key)}, {va, tensor_nbytes(value)}, {sa, tensor_nbytes(slots)}},
+           {{kca, tensor_nbytes(k_cache)}, {vca, tensor_nbytes(v_cache)}});
+}
+
+at::Tensor& paged_attention_dynamic_out_impl(
+    const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
+    const at::Tensor& block_tables, const at::Tensor& seq_lens, at::Tensor& out,
+    int64_t kv_bucket_len, const std::string& kv_layout, bool causal,
+    int64_t window_left, double softcap, std::optional<double> sm_scale,
+    int64_t tile_q, int64_t tile_k, bool derive_q_start, int64_t q_start_offset) {
+  const int dev = require_gaudi_device(q, "paged_attention_dynamic q");
+  require_gaudi_device(k_cache, "paged_attention_dynamic k_cache", dev);
+  require_gaudi_device(v_cache, "paged_attention_dynamic v_cache", dev);
+  require_gaudi_device(block_tables, "paged_attention_dynamic block_tables", dev);
+  require_gaudi_device(seq_lens, "paged_attention_dynamic seq_lens", dev);
+  require_gaudi_device(out, "paged_attention_dynamic out", dev);
+
+  TORCH_CHECK(q.dim() == 3 && out.sizes() == q.sizes() &&
+                  k_cache.dim() == 4 && v_cache.sizes() == k_cache.sizes() &&
+                  block_tables.dim() == 2 && seq_lens.dim() == 1,
+              "gaudi::paged_attention_dynamic_out: invalid tensor dimensions");
+  TORCH_CHECK(q.is_contiguous() && out.is_contiguous() &&
+                  k_cache.is_contiguous() && v_cache.is_contiguous() &&
+                  block_tables.is_contiguous() && seq_lens.is_contiguous(),
+              "gaudi::paged_attention_dynamic_out: contiguous tensors required");
+  TORCH_CHECK(q.scalar_type() == at::kBFloat16 && out.scalar_type() == at::kBFloat16 &&
+                  k_cache.scalar_type() == at::kBFloat16 && v_cache.scalar_type() == at::kBFloat16 &&
+                  block_tables.scalar_type() == at::kInt && seq_lens.scalar_type() == at::kInt,
+              "gaudi::paged_attention_dynamic_out: expected BF16 q/kv/out and INT32 block_tables/seq_lens");
+
+  const uint32_t batch_size = static_cast<uint32_t>(block_tables.size(0));
+  const uint32_t max_blocks = static_cast<uint32_t>(block_tables.size(1));
+  TORCH_CHECK(batch_size > 0u && max_blocks > 0u &&
+                  static_cast<uint32_t>(seq_lens.size(0)) == batch_size,
+              "gaudi::paged_attention_dynamic_out: batch size mismatch");
+  const uint32_t total_q = static_cast<uint32_t>(q.size(0));
+  TORCH_CHECK(total_q > 0u && (total_q % batch_size) == 0u,
+              "gaudi::paged_attention_dynamic_out: q.size(0) must be a positive multiple of batch_size");
+  const uint32_t q_len = total_q / batch_size;
+  const uint32_t num_q_heads = static_cast<uint32_t>(q.size(1));
+  const uint32_t head_dim = static_cast<uint32_t>(q.size(2));
+  const auto lay = parse_kv_layout(kv_layout, "gaudi::paged_attention_dynamic_out");
+  const uint32_t max_num_pages = static_cast<uint32_t>(k_cache.size(0));
+  const uint32_t num_kv_heads = static_cast<uint32_t>(
+      lay == gaudirt::ops::KvLayout::HND ? k_cache.size(1) : k_cache.size(2));
+  const uint32_t page_size = static_cast<uint32_t>(
+      lay == gaudirt::ops::KvLayout::HND ? k_cache.size(2) : k_cache.size(1));
+  TORCH_CHECK(static_cast<uint32_t>(k_cache.size(3)) == head_dim,
+              "gaudi::paged_attention_dynamic_out: head_dim mismatch");
+  TORCH_CHECK(window_left >= -1 && window_left < std::numeric_limits<int32_t>::max(),
+              "gaudi::paged_attention_dynamic_out: window_left out of range");
+  TORCH_CHECK(kv_bucket_len >= 0 && kv_bucket_len <= std::numeric_limits<int32_t>::max(),
+              "gaudi::paged_attention_dynamic_out: kv_bucket_len out of range");
+  TORCH_CHECK(tile_q >= 0 && tile_q <= std::numeric_limits<int32_t>::max() &&
+                  tile_k >= 0 && tile_k <= std::numeric_limits<int32_t>::max() &&
+                  q_start_offset >= 0 && q_start_offset <= std::numeric_limits<int32_t>::max(),
+              "gaudi::paged_attention_dynamic_out: tile_q/tile_k/q_start_offset out of range");
+  const uint64_t max_logical64 = static_cast<uint64_t>(max_blocks) * page_size;
+  TORCH_CHECK(max_logical64 > 0u &&
+                  max_logical64 <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::paged_attention_dynamic_out: max_blocks * page_size out of range");
+  const uint32_t eff_bucket = (kv_bucket_len > 0)
+                                  ? static_cast<uint32_t>(kv_bucket_len)
+                                  : static_cast<uint32_t>(max_logical64);
+  TORCH_CHECK(eff_bucket > 0u, "gaudi::paged_attention_dynamic_out: kv_bucket_len must be > 0");
+
+  gaudirt::ops::AttentionConfig acfg{};
+  acfg.num_q_heads = num_q_heads;
+  acfg.num_kv_heads = num_kv_heads;
+  acfg.head_dim = head_dim;
+  acfg.q_len = q_len;
+  acfg.kv_len = eff_bucket;
+  acfg.tile_q = static_cast<uint32_t>(tile_q);
+  acfg.tile_k = static_cast<uint32_t>(tile_k);
+  acfg.use_custom_scale = sm_scale.has_value();
+  acfg.scale = sm_scale.has_value() ? static_cast<float>(*sm_scale) : 0.0f;
+  acfg.softcap = static_cast<float>(softcap);
+  acfg.causal = causal;
+  acfg.window_size = (window_left >= 0) ? static_cast<int32_t>(window_left + 1) : 0;
+  acfg.q_start_offset = static_cast<uint32_t>(q_start_offset);
+  acfg.dynamic_kv_len = true;
+  acfg.q_layout = gaudirt::ops::KvLayout::NHD;
+  acfg.kv_layout = lay;
+  acfg.out_layout = gaudirt::ops::KvLayout::NHD;
+
+  grt_context_t* ctx = get_context(dev);
+  auto& sram = gaudirt::capi::sram_arena(ctx);
+  const size_t rem_sram = sram.remaining();
+  const size_t aligned_rem = (rem_sram >= 256u) ? (rem_sram & ~size_t{255u}) : 0u;
+  const auto plan = gaudirt::ops::AttentionPlan::plan_auto(acfg, aligned_rem);
+
+  const grt_addr_t qa = resolve_tensor_addr(dev, q);
+  const grt_addr_t kca = resolve_tensor_addr(dev, k_cache);
+  const grt_addr_t vca = resolve_tensor_addr(dev, v_cache);
+  const grt_addr_t bta = resolve_tensor_addr(dev, block_tables);
+  const grt_addr_t sla = resolve_tensor_addr(dev, seq_lens);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+
+  gaudirt::ops::paged_attention_dynamic_sram(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
+      plan, batch_size,
+      gaudirt::capi::to_addr_ref(qa),
+      gaudirt::capi::to_addr_ref(kca), gaudirt::capi::to_addr_ref(vca),
+      gaudirt::capi::to_addr_ref(bta), max_blocks,
+      gaudirt::capi::to_addr_ref(sla),
+      page_size, max_num_pages,
+      gaudirt::capi::to_addr_ref(oa),
+      derive_q_start);
+
+  track_op(ctx,
+           {{qa, tensor_nbytes(q)}, {kca, tensor_nbytes(k_cache)}, {vca, tensor_nbytes(v_cache)},
+            {bta, tensor_nbytes(block_tables)}, {sla, tensor_nbytes(seq_lens)}},
+           {{oa, tensor_nbytes(out)}},
+           plan.sram_bytes_required);
+  return out;
+}
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
 
 // -----------------------------------------------------------------------------
@@ -741,6 +917,15 @@ at::Tensor& moe_block_out_meta(
     int64_t, bool, double, double) {
   return out;
 }
+void kv_store_inplace_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                           at::Tensor&, at::Tensor&, const std::string&) {}
+at::Tensor& paged_attention_dynamic_out_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, at::Tensor& out,
+    int64_t, const std::string&, bool, int64_t, double, std::optional<double>,
+    int64_t, int64_t, bool, int64_t) {
+  return out;
+}
 
 }  // namespace
 
@@ -761,6 +946,8 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("delta_rule_recurrent_out(Tensor q, Tensor k, Tensor v, Tensor log_decay, Tensor beta, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor(s!) ssm_state, Tensor(o!) out, str decay_mode='scalar', bool l2_norm_qk=True, float? q_scale=None, int pad_slot_id=-1) -> Tensor(o!)");
   m.def("delta_rule_prefill_wy_out(Tensor q, Tensor k, Tensor v, Tensor log_decay, Tensor beta, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor(s!) ssm_state, Tensor(o!) out, bool l2_norm_qk=True, float? q_scale=None, int pad_slot_id=-1) -> Tensor(o!)");
   m.def("moe_block_out(Tensor x, Tensor w_router, Tensor w13, Tensor w2, Tensor(o!) out, int top_k, Tensor? correction_bias=None, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? residual=None, Tensor? hbm_workspace=None, int local_begin=0, int local_experts=0, str quant_mode='bf16', str scoring_mode='softmax', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, bool renormalize=True, float routed_scale=1.0, float clamp_limit=0.0) -> Tensor(o!)");
+  m.def("kv_store_inplace_(Tensor key, Tensor value, Tensor slots, Tensor(k!) k_cache, Tensor(v!) v_cache, str kv_layout='nhd') -> ()");
+  m.def("paged_attention_dynamic_out(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_tables, Tensor seq_lens, Tensor(o!) out, int kv_bucket_len=0, str kv_layout='nhd', bool causal=True, int window_left=-1, float softcap=0.0, float? sm_scale=None, int tile_q=0, int tile_k=0, bool derive_q_start=True, int q_start_offset=0) -> Tensor(o!)");
 }
 
 #if TORCH_GAUDIRT_WITH_DEVICE
@@ -781,6 +968,8 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("delta_rule_recurrent_out", TORCH_FN(delta_rule_recurrent_out_impl));
   m.impl("delta_rule_prefill_wy_out", TORCH_FN(delta_rule_prefill_wy_out_impl));
   m.impl("moe_block_out", TORCH_FN(moe_block_out_impl));
+  m.impl("kv_store_inplace_", TORCH_FN(kv_store_inplace_impl));
+  m.impl("paged_attention_dynamic_out", TORCH_FN(paged_attention_dynamic_out_impl));
 }
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
 
@@ -801,6 +990,8 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("delta_rule_recurrent_out", TORCH_FN(delta_rule_recurrent_out_meta));
   m.impl("delta_rule_prefill_wy_out", TORCH_FN(delta_rule_prefill_wy_out_meta));
   m.impl("moe_block_out", TORCH_FN(moe_block_out_meta));
+  m.impl("kv_store_inplace_", TORCH_FN(kv_store_inplace_meta));
+  m.impl("paged_attention_dynamic_out", TORCH_FN(paged_attention_dynamic_out_meta));
 }
 
 }  // namespace torch_gaudirt

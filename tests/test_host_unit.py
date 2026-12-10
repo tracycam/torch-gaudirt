@@ -109,6 +109,16 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     w2 = torch.empty((8, 128, 256), dtype=torch.bfloat16, device="meta")
     assert torch.ops.gaudi.moe_block_out(xm, wr, w13, w2, o256, 2).shape == (4, 256)
 
+    # Device-dynamic paged KV store & bucketed Paged Attention
+    kc_m = torch.empty((16, 2, 16, 128), dtype=torch.bfloat16, device="meta")
+    vc_m = torch.empty((16, 2, 16, 128), dtype=torch.bfloat16, device="meta")
+    sl_m = torch.empty((4,), dtype=torch.int32, device="meta")
+    bt_m = torch.empty((4, 8), dtype=torch.int32, device="meta")
+    torch.ops.gaudi.kv_store_inplace_(km, km, sl_m, kc_m, vc_m, "hnd")
+    assert torch.ops.gaudi.paged_attention_dynamic_out(
+        qm, kc_m, vc_m, bt_m, sl_m, qm, 128, "hnd", True, 63, 0.0, None
+    ).shape == (4, 8, 128)
+
 
 def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
     """Pure-host recording stub verifying GaudiGraph, GaudiEvent, and GaudiComm Fork-Join."""
