@@ -121,18 +121,20 @@ class HybridLayerWeights:
             v0, v1 = tp_rank * vd_loc, (tp_rank + 1) * vd_loc
             hv0, hv1 = tp_rank * Hv_loc, (tp_rank + 1) * Hv_loc
 
-            # in_proj_qkv is [Q(kd_full), K(kd_full), V(vd_full)] -> slice each segment by TP rank!
+            # 2-way power-of-2 aligned projection merge:
+            #   w_qkvz = [QKV, Z] (N = 16384 / 8192 / 4096 — exact 256-col MME alignment!)
+            #   w_ab   = [A, B]   (N = 96 / 48 / 24 — avoids 256-col tail padding on 16K GEMM!)
             qkv_full = reader.get(f"{prefix}.linear_attn.in_proj_qkv.weight").to(torch.bfloat16)
             w_qkv = torch.cat([
                 qkv_full[k0:k1],
                 qkv_full[kd_full + k0 : kd_full + k1],
                 qkv_full[2 * kd_full + v0 : 2 * kd_full + v1],
-            ], dim=0).contiguous()
-            self.w_qkv = w_qkv.to(dev)  # [conv_dim_loc, H]
-
-            self.w_z = reader.get(f"{prefix}.linear_attn.in_proj_z.weight")[v0:v1].to(torch.bfloat16).contiguous().to(dev)
-            self.w_a = reader.get(f"{prefix}.linear_attn.in_proj_a.weight")[hv0:hv1].to(torch.bfloat16).contiguous().to(dev)
-            self.w_b = reader.get(f"{prefix}.linear_attn.in_proj_b.weight")[hv0:hv1].to(torch.bfloat16).contiguous().to(dev)
+            ], dim=0)
+            w_z = reader.get(f"{prefix}.linear_attn.in_proj_z.weight")[v0:v1].to(torch.bfloat16)
+            w_a = reader.get(f"{prefix}.linear_attn.in_proj_a.weight")[hv0:hv1].to(torch.bfloat16)
+            w_b = reader.get(f"{prefix}.linear_attn.in_proj_b.weight")[hv0:hv1].to(torch.bfloat16)
+            self.w_qkvz = torch.cat([w_qkv, w_z], dim=0).contiguous().to(dev)
+            self.w_ab = torch.cat([w_a, w_b], dim=0).contiguous().to(dev)
             self.a_log = reader.get(f"{prefix}.linear_attn.A_log")[hv0:hv1].to(torch.bfloat16).contiguous().to(dev)
             self.dt_bias = reader.get(f"{prefix}.linear_attn.dt_bias")[hv0:hv1].to(torch.bfloat16).contiguous().to(dev)
 
@@ -156,12 +158,13 @@ class HybridLayerWeights:
             hq0, hq1 = tp_rank * Hq_loc, (tp_rank + 1) * Hq_loc
             hk0, hk1 = tp_rank * Hkv_loc, (tp_rank + 1) * Hkv_loc
 
-            # Un-interleave per-head [Q, Gate] from q_proj [Hq * 2 * D, H] once at load time!
+            # Un-interleave per-head [Q, Gate] and merge [Q, Gate, K, V] into ONE GEMM per layer!
             qp_full = reader.get(f"{prefix}.self_attn.q_proj.weight").view(Hq, 2, D, -1)
-            self.w_q = qp_full[hq0:hq1, 0].reshape(Hq_loc * D, -1).to(torch.bfloat16).contiguous().to(dev)
-            self.w_gate = qp_full[hq0:hq1, 1].reshape(Hq_loc * D, -1).to(torch.bfloat16).contiguous().to(dev)
-            self.w_k = reader.get(f"{prefix}.self_attn.k_proj.weight")[hk0 * D : hk1 * D].to(torch.bfloat16).contiguous().to(dev)
-            self.w_v = reader.get(f"{prefix}.self_attn.v_proj.weight")[hk0 * D : hk1 * D].to(torch.bfloat16).contiguous().to(dev)
+            w_q = qp_full[hq0:hq1, 0].reshape(Hq_loc * D, -1).to(torch.bfloat16)
+            w_gate = qp_full[hq0:hq1, 1].reshape(Hq_loc * D, -1).to(torch.bfloat16)
+            w_k = reader.get(f"{prefix}.self_attn.k_proj.weight")[hk0 * D : hk1 * D].to(torch.bfloat16)
+            w_v = reader.get(f"{prefix}.self_attn.v_proj.weight")[hk0 * D : hk1 * D].to(torch.bfloat16)
+            self.w_qkvg = torch.cat([w_q, w_gate, w_k, w_v], dim=0).contiguous().to(dev)
             self.w_o = reader.get(f"{prefix}.self_attn.o_proj.weight")[:, hq0 * D : hq1 * D].to(torch.bfloat16).contiguous().to(dev)
             self.q_norm = reader.get(f"{prefix}.self_attn.q_norm.weight").to(torch.bfloat16).contiguous().to(dev)
             self.k_norm = reader.get(f"{prefix}.self_attn.k_norm.weight").to(torch.bfloat16).contiguous().to(dev)
@@ -260,7 +263,9 @@ class GaudiQwen35Runner:
             self.logits_loc = torch.empty((1, self.V), dtype=torch.bfloat16, device=self.dev)
             self.logits_full = self.logits_loc
 
-        # Linear attention scratch
+        # Linear attention scratch (power-of-2 aligned [QKV, Z] + [A, B])
+        self.lin_qkvz = torch.empty((self.max_t, self.conv_dim_loc + self.vd_loc), dtype=torch.bfloat16, device=self.dev)
+        self.lin_ab = torch.empty((self.max_t, 2 * self.Hv_loc), dtype=torch.bfloat16, device=self.dev)
         self.qkv_raw = torch.empty((self.max_t, self.conv_dim_loc), dtype=torch.bfloat16, device=self.dev)
         self.qkv_conv = torch.empty((self.max_t, self.conv_dim_loc), dtype=torch.bfloat16, device=self.dev)
         self.lin_q = torch.empty((self.max_t, self.Hk_loc, self.Dk), dtype=torch.bfloat16, device=self.dev)
@@ -274,7 +279,10 @@ class GaudiQwen35Runner:
         self.lin_core = torch.empty((self.max_t, self.Hv_loc, self.Dv), dtype=torch.bfloat16, device=self.dev)
         self.lin_norm = torch.empty((self.max_t, self.vd_loc), dtype=torch.bfloat16, device=self.dev)
 
-        # Full attention scratch
+        # Full attention scratch (merged [Q, Gate, K, V] output)
+        self.fa_q_dim = self.Hq_loc * self.D
+        self.fa_kv_dim = self.Hkv_loc * self.D
+        self.fa_qkvg = torch.empty((self.max_t, 2 * self.fa_q_dim + 2 * self.fa_kv_dim), dtype=torch.bfloat16, device=self.dev)
         self.fa_q = torch.empty((self.max_t, self.Hq_loc, self.D), dtype=torch.bfloat16, device=self.dev)
         self.fa_gate = torch.empty((self.max_t, self.Hq_loc, self.D), dtype=torch.bfloat16, device=self.dev)
         self.fa_k = torch.empty((self.max_t, self.Hkv_loc, self.D), dtype=torch.bfloat16, device=self.dev)
@@ -313,6 +321,7 @@ class GaudiQwen35Runner:
     def _emit_layer(
         self,
         layer: HybridLayerWeights,
+        next_ln: torch.Tensor,
         t: int,
         is_decode: bool,
         pos_t: torch.Tensor,
@@ -322,37 +331,45 @@ class GaudiQwen35Runner:
         kv_bucket: int,
     ) -> None:
         h = self.hidden[:t]
-        norm = self.normed[:t]
+        norm = self.normed[:t]  # Pre-normalized by embedding rms_norm or previous layer's fused_add_rms_norm!
         proj = self.proj_out[:t]
 
-        torch.ops.gaudi.rms_norm_out(h, layer.input_ln, norm, self.eps, 1.0)
-
         if layer.layer_type == "linear_attention":
-            qkv_r = self.qkv_raw[:t]
+            qkvz = self.lin_qkvz[:t]
+            ab = self.lin_ab[:t]
             qkv_c = self.qkv_conv[:t]
-            z = self.lin_z[:t]
-            a_r = self.lin_a[:t]
-            b_r = self.lin_b[:t]
             ld = self.log_decay[:t]
             bt = self.beta[:t]
             core = self.lin_core[:t]
             lnorm = self.lin_norm[:t]
 
-            torch.mm(norm, layer.w_qkv.t(), out=qkv_r)
-            torch.mm(norm, layer.w_z.t(), out=z)
-            torch.mm(norm, layer.w_a.t(), out=a_r)
-            torch.mm(norm, layer.w_b.t(), out=b_r)
+            # 2-way aligned projection GEMMs: [QKV, Z] (exact 256-col MME) + [A, B]
+            torch.mm(norm, layer.w_qkvz.t(), out=qkvz)
+            torch.mm(norm, layer.w_ab.t(), out=ab)
+            c0 = self.conv_dim_loc
 
             if is_decode:
+                # T=1: zero-copy contiguous views directly inside qkvz, ab, and qkv_c!
+                qkv_r = qkvz[:, :c0]
+                z = qkvz[:, c0:]
+                a_r = ab[:, : self.Hv_loc]
+                b_r = ab[:, self.Hv_loc :]
                 torch.ops.gaudi.causal_conv1d_update_out(
                     qkv_r, layer.conv_w, None, self.cidx_zero,
                     self.conv_states[layer.layer_idx], qkv_c, True, -1,
                 )
-                # T=1: zero-copy contiguous views directly inside qkv_c [1, 2*kd + vd]!
                 q = qkv_c[:, : self.kd_loc].view(1, self.Hk_loc, self.Dk)
                 k = qkv_c[:, self.kd_loc : 2 * self.kd_loc].view(1, self.Hk_loc, self.Dk)
                 v = qkv_c[:, 2 * self.kd_loc :].view(1, self.Hv_loc, self.Dv)
             else:
+                qkv_r = self.qkv_raw[:t]
+                z = self.lin_z[:t]
+                a_r = self.lin_a[:t]
+                b_r = self.lin_b[:t]
+                qkv_r.copy_(qkvz[:, :c0])
+                z.copy_(qkvz[:, c0:])
+                a_r.copy_(ab[:, : self.Hv_loc])
+                b_r.copy_(ab[:, self.Hv_loc :])
                 torch.ops.gaudi.causal_conv1d_prefill_out(
                     qkv_r, layer.conv_w, None, qsl_t, self.cidx_zero, has_init_t,
                     self.conv_states[layer.layer_idx], qkv_c, True, -1,
@@ -385,17 +402,30 @@ class GaudiQwen35Runner:
             )
             torch.mm(lnorm, layer.w_out.t(), out=proj)
         else:
-            q = self.fa_q[:t]
-            gate = self.fa_gate[:t]
-            k = self.fa_k[:t]
-            v = self.fa_v[:t]
+            qkvg = self.fa_qkvg[:t]
             ao = self.fa_out[:t]
             ag = self.fa_gated[:t]
 
-            torch.mm(norm, layer.w_q.t(), out=q.view(t, self.Hq_loc * self.D))
-            torch.mm(norm, layer.w_gate.t(), out=gate.view(t, self.Hq_loc * self.D))
-            torch.mm(norm, layer.w_k.t(), out=k.view(t, self.Hkv_loc * self.D))
-            torch.mm(norm, layer.w_v.t(), out=v.view(t, self.Hkv_loc * self.D))
+            # Single merged projection GEMM for [Q, Gate, K, V] (saves 3 MME launches/layer!)
+            torch.mm(norm, layer.w_qkvg.t(), out=qkvg)
+            d0 = self.fa_q_dim
+            d1 = 2 * self.fa_q_dim
+            d2 = d1 + self.fa_kv_dim
+            if is_decode:
+                q = qkvg[:, :d0].view(1, self.Hq_loc, self.D)
+                gate = qkvg[:, d0:d1].view(1, self.Hq_loc, self.D)
+                k = qkvg[:, d1:d2].view(1, self.Hkv_loc, self.D)
+                v = qkvg[:, d2:].view(1, self.Hkv_loc, self.D)
+            else:
+                q = self.fa_q[:t]
+                gate = self.fa_gate[:t]
+                k = self.fa_k[:t]
+                v = self.fa_v[:t]
+                q.view(t, d0).copy_(qkvg[:, :d0])
+                gate.view(t, d0).copy_(qkvg[:, d0:d1])
+                k.view(t, self.fa_kv_dim).copy_(qkvg[:, d1:d2])
+                v.view(t, self.fa_kv_dim).copy_(qkvg[:, d2:])
+
             torch.ops.gaudi.rms_norm_(q.view(t * self.Hq_loc, self.D), layer.q_norm, self.eps, 1.0)
             torch.ops.gaudi.rms_norm_(k.view(t * self.Hkv_loc, self.D), layer.k_norm, self.eps, 1.0)
             torch.ops.gaudi.rotary_pos_(q, k, pos_t, self.cos_sin, True)
@@ -417,7 +447,7 @@ class GaudiQwen35Runner:
         if self.tp_size > 1:
             dist.all_reduce(proj)
 
-        # Residual add + post-attention RMSNorm + SwiGLU MLP + residual add
+        # Residual add + post-attention RMSNorm + SwiGLU MLP + fused residual add + next-layer RMSNorm!
         torch.ops.gaudi.fused_add_rms_norm_out(proj, h, layer.post_attn_ln, h, norm, self.eps, 1.0)
         gu = self.mlp_gu[:t]
         act = self.mlp_act[:t]
@@ -426,13 +456,11 @@ class GaudiQwen35Runner:
         torch.mm(act, layer.w_down.t(), out=proj)
         if self.tp_size > 1:
             dist.all_reduce(proj)
-        h += proj
+        torch.ops.gaudi.fused_add_rms_norm_out(proj, h, next_ln, h, norm, self.eps, 1.0)
 
     def _emit_head(self, t: int) -> None:
-        # Compute logits for the LAST token [t-1:t] -> 48 MiB SRAM Argmax -> self.tok_dev!
-        last_h = self.hidden[t - 1 : t]
-        norm1 = self.normed[:1]
-        torch.ops.gaudi.rms_norm_out(last_h, self.final_norm, norm1, self.eps, 1.0)
+        # `self.normed[t - 1 : t]` is ALREADY normalized by Layer 63's fused_add_rms_norm(..., final_norm)!
+        norm1 = self.normed[t - 1 : t]
         torch.mm(norm1, self.lm_head_w.t(), out=self.logits_loc)
         if self.tp_size > 1:
             dist.all_gather_into_tensor(self.logits_full, self.logits_loc)
@@ -441,15 +469,19 @@ class GaudiQwen35Runner:
             logits_2d = self.logits_loc
         torch.ops.gaudi.argmax_out(logits_2d, self.tok_dev, None)
 
+    def _next_ln(self, layer_idx: int) -> torch.Tensor:
+        return self.layers[layer_idx + 1].input_ln if (layer_idx + 1 < self.num_layers) else self.final_norm
+
     def _capture_decode_graphs(self) -> None:
-        # TP=1: ALL 64 layers + Embedding + LM-Head + Argmax fit in ONE single GraphExec (612 TPC ops)!
+        # TP=1: ALL 64 layers + Embedding + LM-Head + Argmax fit in ONE single GraphExec!
         # TP>1: 4 layers per composite GraphExec (8 AllReduces <= kMaxCompositeCommSteps=8) + Head Graph!
         if self.tp_size == 1:
             with torch.gaudi.graph(device=self.mod_id) as g_all:
                 torch.ops.gaudi.embedding_out(self.embed_w, self.tok_dev, self.hidden[:1])
+                torch.ops.gaudi.rms_norm_out(self.hidden[:1], self.layers[0].input_ln, self.normed[:1], self.eps, 1.0)
                 for layer in self.layers:
                     self._emit_layer(
-                        layer, 1, True, self.pos_dec, self.slot_dec,
+                        layer, self._next_ln(layer.layer_idx), 1, True, self.pos_dec, self.slot_dec,
                         self.qsl_dec, self.has_init_one, self.kv_bucket_len,
                     )
                 self._emit_head(1)
@@ -460,6 +492,7 @@ class GaudiQwen35Runner:
         graphs = []
         with torch.gaudi.graph(device=self.mod_id) as g_emb:
             torch.ops.gaudi.embedding_out(self.embed_w, self.tok_dev, self.hidden[:1])
+            torch.ops.gaudi.rms_norm_out(self.hidden[:1], self.layers[0].input_ln, self.normed[:1], self.eps, 1.0)
         graphs.append(g_emb)
 
         chunk = 4
@@ -467,7 +500,7 @@ class GaudiQwen35Runner:
             with torch.gaudi.graph(device=self.mod_id) as g_blk:
                 for layer in self.layers[start : start + chunk]:
                     self._emit_layer(
-                        layer, 1, True, self.pos_dec, self.slot_dec,
+                        layer, self._next_ln(layer.layer_idx), 1, True, self.pos_dec, self.slot_dec,
                         self.qsl_dec, self.has_init_one, self.kv_bucket_len,
                     )
             graphs.append(g_blk)
@@ -490,10 +523,11 @@ class GaudiQwen35Runner:
         self.sl_dev.copy_(torch.tensor([t], dtype=torch.int32))
 
         torch.ops.gaudi.embedding_out(self.embed_w, ids_dev, self.hidden[:t])
+        torch.ops.gaudi.rms_norm_out(self.hidden[:t], self.layers[0].input_ln, self.normed[:t], self.eps, 1.0)
         kv_bkt = ((t + 127) // 128) * 128
         for layer in self.layers:
             self._emit_layer(
-                layer, t, False, pos_dev, slots_dev, qsl_dev, self.has_init_zero, kv_bkt
+                layer, self._next_ln(layer.layer_idx), t, False, pos_dev, slots_dev, qsl_dev, self.has_init_zero, kv_bkt
             )
         self._emit_head(t)
         return int(self.tok_dev.cpu().item())

@@ -57,7 +57,7 @@ with torch.gaudi.Comm(rank, world_size, oob_allgather, device=dev) as comm:
 
 ## Verified Intel Gaudi2 (HL-225) Silicon Results
 
-Measured on Gaudi2 (`Mod 2..5`) in Release mode against independent FP64 CPU references (`0` bit diffs across all ranks; `0` bit diffs Eager vs `torch.gaudi.graph` on 1-card and TP=2):
+Measured on Gaudi2 (`Mod 2..5`) in Release mode against independent FP64 CPU references (`0` bit diffs across all ranks; `0` bit diffs Eager vs `torch.gaudi.graph` on 1-card, TP=2, and TP=4 deterministic FP32-accumulated 1-RTT small-message AllReduce):
 
 ### 1. Single-Graph Fork-Join Compute ‖ Comm Overlap (`Mod 2 <-> 3`)
 
@@ -68,13 +68,13 @@ Measured on Gaudi2 (`Mod 2..5`) in Release mode against independent FP64 CPU ref
 
 ### 2. Full 64-Layer 27B Hybrid Transformer End-to-End (TP=1 → TP=2 → TP=4)
 
-Full 64-layer 27B BF16 Hybrid model (`48` GatedDeltaNet + `16` Full GQA Paged-KV Attention + `64` SwiGLU MLPs + `248,320`-vocab Embedding/LM-Head + 48 MiB SRAM Argmax), using **Device-Dynamic Bucketed Paged Attention** (zero host `plan()`, zero graph re-capture across decode steps) and native `torch.distributed` (`backend="gaudi"` + `torch.gaudi.empty_comm()`):
+Full 64-layer 27B BF16 Hybrid model (`48` GatedDeltaNet + `16` Full GQA Paged-KV Attention + `64` SwiGLU MLPs + `248,320`-vocab Embedding/LM-Head + 48 MiB SRAM Argmax), using **Device-Dynamic Bucketed Paged Attention** (zero host `plan()`, zero graph re-capture across decode steps), native `torch.distributed` (`backend="gaudi"` + `torch.gaudi.empty_comm()`), **1-RTT Direct-Inbox FP32-Accumulated Small-Message AllReduce** (`18.3 µs/AR` on 4 cards), persistent 1 MiB pre-mapped pinned DMA staging (`29 µs` 4B H2D), and power-of-2 aligned projection merging + fused residual/input-LN:
 
 | Parallelism (`Mod 2..5`) | Decode Graphs (`0` Recompiles) | Per-Card HBM | TTFT (`5` tok) | Decode E2E | Pure Graph Amort | Effective HBM BW / Scaling |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **TP=1** (`Mod 2`) | **1 single graph** (`482` MME, `612` TPC) | `50.31 GiB` | `63.26 ms` | `28.03 ms/tok` (`35.7 tok/s`) | **`26.05 ms/tok` (`38.4 tok/s`)** | **`~2.07 TB/s`** (`84.6%` of 2.45 TB/s peak) |
-| **TP=2** (`Mod 2,3`) | `18` graphs (`481` MME, `612` TPC) | `26.34 GiB` | `100.67 ms` | `19.42 ms/tok` (`51.5 tok/s`) | **`18.61 ms/tok` (`53.7 tok/s`)** | `1.40×` decode speedup (`32/32` identical tokens) |
-| **TP=4** (`Mod 2..5`) | `18` graphs (`481` MME, `612` TPC) | **`14.36 GiB`** | `147.37 ms` | `15.07 ms/tok` (`66.4 tok/s`) | **`12.70 ms/tok` (`78.7 tok/s`)** | **`2.05×`** decode speedup (`32/32` identical tokens) |
+| **TP=1** (`Mod 2`) | **1 single graph** (`338` MME, `548` TPC) | `50.31 GiB` | `185.29 ms` | `26.62 ms/tok` (`37.6 tok/s`) | **`25.63 ms/tok` (`39.0 tok/s`)** | **`~2.11 TB/s`** (`86.0%` of 2.45 TB/s peak) |
+| **TP=2** (`Mod 2,3`) | `18` graphs (`337` MME, `676` TPC) | `26.34 GiB` | `169.42 ms` | **`17.30 ms/tok` (`57.8 tok/s`)** | **`17.22 ms/tok` (`58.1 tok/s`)** | **`1.49×`** graph / **`1.54×`** E2E (`32/32` identical tokens) |
+| **TP=4** (`Mod 2..5`) | `18` graphs (`337` MME, `676` TPC) | **`14.36 GiB`** | `161.78 ms` | **`12.28 ms/tok` (`81.4 tok/s`)** | **`11.22 ms/tok` (`89.1 tok/s`)** | **`2.28×`** graph / **`2.17×`** E2E (`32/32` identical tokens) |
 
 ### 3. Real-Checkpoint Hybrid MoE Transformer Layers (1-Card → TP=2 → TP=4)
 
