@@ -16,8 +16,10 @@ Verifies on Gaudi2:
   2. Multi-card (`Mod 2..3` 2-card & `Mod 2..5` 4-card) via standard PyTorch
      `torch.distributed.init_process_group(backend="gaudi", ...)`:
      - `world_size == 1` identity path via HashStore.
-     - Unregistered Eager `dist.all_reduce`, `dist.all_gather_into_tensor` (BF16 & INT64),
-       `dist.reduce_scatter_tensor`, `dist.all_to_all_single`, `dist.barrier`.
+     - Strict zero-staging guard: unregistered tensors fail fast when `world_size >= 2`.
+     - Symmetric allocator `torch.gaudi.empty_comm()` (`c10d::Backend::getMemAllocator`) across
+       `dist.all_reduce`, `dist.all_gather_into_tensor` (BF16 & INT64), `dist.reduce_scatter_tensor`,
+       `dist.all_to_all_single`, `dist.barrier`, and `resize_()` collective-safety rejection.
      - Registered zero-copy `torch.gaudi.register_comm_buffer()` inside ONE `torch.gaudi.graph`
        with `g.mark_param()` hot-patching across all 4 collectives + `dist.new_group()` TP subgroup!
 """
@@ -268,6 +270,134 @@ def test_m2_bitmask_sample_vocab_and_fp8_ops():
         assert np.array_equal(_to_u16(out_mg), _to_u16(out_m))
 
 
+def test_m2_tier2_aten_vliw_codegen_ops() -> None:
+    """Verify Tier 2 Universal ATen layer (arange, resize_, strided 5xEDMA copy/cat,
+    Gaudi2VliwAsm unary/binary/broadcast/cast/clamp/softmax/sum/mean/amax) in Eager & Graph."""
+    torch.gaudi.set_device(MODULE_ID)
+    rng = np.random.default_rng(777)
+
+    # 1) Native torch.arange on Gaudi (int64, int32, bf16) + capture rejection
+    a_i64 = torch.arange(16, device=DEV)
+    assert a_i64.dtype == torch.int64 and np.array_equal(a_i64.cpu().numpy(), np.arange(16, dtype=np.int64))
+    a_i32 = torch.arange(2, 20, 3, dtype=torch.int32, device=DEV)
+    assert np.array_equal(a_i32.cpu().numpy(), np.arange(2, 20, 3, dtype=np.int32))
+    a_bf16 = torch.arange(0.0, 2.0, 0.25, dtype=torch.bfloat16, device=DEV)
+    assert np.allclose(_to_f32(a_bf16), np.arange(0.0, 2.0, 0.25, dtype=np.float32), atol=1e-2)
+    # Also verify repr(int_tensor) works natively and arange fails fast during graph capture!
+    assert "device='gaudi:" in repr(a_i32)
+    with pytest.raises(RuntimeError, match="capture"):
+        with torch.gaudi.graph(device=MODULE_ID):
+            _ = torch.arange(8, dtype=torch.int32, device=DEV)
+
+    # 2) resize_ growth preserves existing bytes via 5xEDMA
+    rz = torch.arange(8, dtype=torch.int32, device=DEV)
+    rz.resize_((16,))
+    assert rz.shape == (16,)
+    assert np.array_equal(rz.cpu().numpy()[:8], np.arange(8, dtype=np.int32))
+
+    # 3) Strided 2D 5xEDMA copy_ / contiguous() & torch.cat (dim=0, dim=1, non-contiguous slices!)
+    mat_cpu = torch.from_numpy(rng.normal(0.0, 1.0, size=(32, 96)).astype(np.float32)).to(torch.bfloat16)
+    mat_g = mat_cpu.to(DEV)
+    sl_g = mat_g[:, 16:64].contiguous()
+    assert np.array_equal(_to_u16(sl_g), mat_cpu[:, 16:64].contiguous().view(torch.uint16).numpy())
+    # Non-contiguous Gaudi -> CPU direct readback
+    assert np.array_equal(mat_g[:, 16:64].cpu().view(torch.uint16).numpy(),
+                          mat_cpu[:, 16:64].contiguous().view(torch.uint16).numpy())
+    # torch.cat along dim=0 and dim=1 (with non-contiguous sliced inputs!)
+    cat0 = torch.cat([mat_g[:10], mat_g[20:]], dim=0)
+    assert np.array_equal(_to_u16(cat0), torch.cat([mat_cpu[:10], mat_cpu[20:]], dim=0).view(torch.uint16).numpy())
+    cat1 = torch.cat([mat_g[:, :24], mat_g[:, 64:]], dim=1)
+    assert np.array_equal(_to_u16(cat1), torch.cat([mat_cpu[:, :24], mat_cpu[:, 64:]], dim=1).view(torch.uint16).numpy())
+
+    # 4) Same-device dtype cast via Gaudi2VliwAsm (BF16 <-> FP32, including non-contiguous slice)
+    mat_f32 = mat_g.float()
+    assert mat_f32.device.type == "gaudi" and mat_f32.dtype == torch.float32
+    assert np.array_equal(mat_f32.cpu().numpy(), mat_cpu.float().numpy())
+    assert np.array_equal(_to_u16(mat_f32.bfloat16()), mat_cpu.view(torch.uint16).numpy())
+    assert np.array_equal(mat_g[:, 16:48].float().cpu().numpy(), mat_cpu[:, 16:48].float().numpy())
+
+    # 5) Universal Unary VLIW ops + clamp
+    x_cpu = torch.from_numpy(rng.uniform(-2.0, 2.0, size=(16, 192)).astype(np.float32))
+    pos_cpu = torch.from_numpy(rng.uniform(0.2, 4.0, size=(16, 192)).astype(np.float32))
+    x_g = x_cpu.to(DEV)
+    pos_g = pos_cpu.to(DEV)
+    for name, fn, inp_c, inp_g, tol in [
+        ("neg", lambda t: -t, x_cpu, x_g, 1e-5),
+        ("abs", torch.abs, x_cpu, x_g, 1e-5),
+        ("exp", torch.exp, x_cpu, x_g, 1e-4),
+        ("rsqrt", torch.rsqrt, pos_cpu, pos_g, 1e-4),
+        ("sqrt", torch.sqrt, pos_cpu, pos_g, 1e-4),
+        ("silu", F.silu, x_cpu, x_g, 1e-4),
+        ("sigmoid", torch.sigmoid, x_cpu, x_g, 1e-4),
+        ("tanh", torch.tanh, x_cpu, x_g, 1e-4),
+        ("relu", F.relu, x_cpu, x_g, 1e-5),
+        ("gelu_erf", lambda t: F.gelu(t, approximate="none"), x_cpu, x_g, 2e-4),
+        ("gelu_tanh", lambda t: F.gelu(t, approximate="tanh"), x_cpu, x_g, 2e-4),
+        ("clamp_both", lambda t: torch.clamp(t, -0.5, 0.75), x_cpu, x_g, 1e-5),
+        ("clamp_min", lambda t: torch.clamp(t, min=-0.25), x_cpu, x_g, 1e-5),
+        ("clamp_max", lambda t: torch.clamp(t, max=0.5), x_cpu, x_g, 1e-5),
+    ]:
+        ref = fn(inp_c).numpy()
+        got = fn(inp_g).cpu().numpy()
+        assert np.allclose(got, ref, atol=tol, rtol=tol), f"{name} mismatch: max={np.max(np.abs(got - ref))}"
+
+    # 6) Binary VLIW ops + symmetric ColVec/RowVec broadcast + CPU wrapped scalars (`1.0 - x`, `2.0 * x`) + in-place
+    y_cpu = torch.from_numpy(rng.uniform(0.5, 2.5, size=(16, 192)).astype(np.float32))
+    col_cpu = torch.from_numpy(rng.uniform(0.5, 2.0, size=(192,)).astype(np.float32))
+    row_cpu = torch.from_numpy(rng.uniform(0.5, 2.0, size=(16, 1)).astype(np.float32))
+    y_g, col_g, row_g = y_cpu.to(DEV), col_cpu.to(DEV), row_cpu.to(DEV)
+
+    assert np.allclose(torch.add(x_g, y_g, alpha=0.5).cpu().numpy(), torch.add(x_cpu, y_cpu, alpha=0.5).numpy(), atol=1e-4)
+    assert np.allclose((x_g - y_g).cpu().numpy(), (x_cpu - y_cpu).numpy(), atol=1e-4)
+    assert np.allclose((x_g * y_g).cpu().numpy(), (x_cpu * y_cpu).numpy(), atol=1e-4)
+    assert np.allclose((x_g / y_g).cpu().numpy(), (x_cpu / y_cpu).numpy(), atol=1e-4)
+    # Symmetric ColVec & RowVec broadcasts (both LHS and RHS!)
+    assert np.allclose((x_g + col_g).cpu().numpy(), (x_cpu + col_cpu).numpy(), atol=1e-4)
+    assert np.allclose((col_g + x_g).cpu().numpy(), (col_cpu + x_cpu).numpy(), atol=1e-4)
+    assert np.allclose((x_g * row_g).cpu().numpy(), (x_cpu * row_cpu).numpy(), atol=1e-4)
+    assert np.allclose((row_g - x_g).cpu().numpy(), (row_cpu - x_cpu).numpy(), atol=1e-4)
+    # Scalar ops (both RHS `x + 2.5` and LHS wrapped CPU scalar `1.0 - x`, `2.0 / pos`)
+    assert np.allclose((x_g + 2.5).cpu().numpy(), (x_cpu + 2.5).numpy(), atol=1e-4)
+    assert np.allclose((1.0 - x_g).cpu().numpy(), (1.0 - x_cpu).numpy(), atol=1e-4)
+    assert np.allclose((2.0 / pos_g).cpu().numpy(), (2.0 / pos_cpu).numpy(), atol=1e-4)
+    # In-place ops
+    ip_g = x_g.clone()
+    ip_c = x_cpu.clone()
+    ip_g.mul_(2.0).sub_(y_g).relu_()
+    ip_c.mul_(2.0).sub_(y_cpu).relu_()
+    assert np.allclose(ip_g.cpu().numpy(), ip_c.numpy(), atol=1e-4)
+
+    # 7) Row reductions: softmax, sum(dim=-1), sum(), mean(dim=-1), mean(), amax(dim=-1), amax()
+    assert np.allclose(F.softmax(x_g, dim=-1).cpu().numpy(), F.softmax(x_cpu, dim=-1).numpy(), atol=1e-4)
+    assert np.allclose(x_g.sum(dim=-1).cpu().numpy(), x_cpu.sum(dim=-1).numpy(), atol=1e-3)
+    assert np.allclose(x_g.sum().cpu().numpy(), x_cpu.sum().numpy(), atol=1e-2)
+    assert np.allclose(x_g.mean(dim=-1, keepdim=True).cpu().numpy(), x_cpu.mean(dim=-1, keepdim=True).numpy(), atol=1e-4)
+    assert np.allclose(x_g.mean().cpu().numpy(), x_cpu.mean().numpy(), atol=1e-4)
+    assert np.allclose(x_g.amax(dim=-1).cpu().numpy(), x_cpu.amax(dim=-1).numpy(), atol=1e-5)
+    assert np.allclose(x_g.amax().cpu().numpy(), x_cpu.amax().numpy(), atol=1e-5)
+
+    # 8) Eager == torch.gaudi.graph bit-exactness across composed Tier 2 ATen pipeline!
+    out_eager = torch.empty((16, 192), dtype=torch.bfloat16, device=DEV)
+    out_graph = torch.empty((16, 192), dtype=torch.bfloat16, device=DEV)
+    bf_in = x_cpu.to(torch.bfloat16).to(DEV)
+    bf_col = col_cpu.to(torch.bfloat16).to(DEV)
+
+    def _tier2_pipeline(inp: torch.Tensor, scale: torch.Tensor, dst: torch.Tensor) -> None:
+        h = F.silu(inp) * scale + 0.25
+        h_f32 = h.float()
+        probs = F.softmax(h_f32, dim=-1)
+        part = torch.cat([probs[:, :96], probs[:, 96:]], dim=1)
+        dst.copy_(part.bfloat16())
+
+    _tier2_pipeline(bf_in, bf_col, out_eager)
+    with torch.gaudi.graph(device=MODULE_ID) as g_t2:
+        _tier2_pipeline(bf_in, bf_col, out_graph)
+    g_t2.replay()
+    g_t2.close()
+    assert np.array_equal(_to_u16(out_graph), _to_u16(out_eager))
+    print("[Tier 2 ATen VLIW Codegen] ALL Eager + Graph tests PASS (0 tpc-clang, 0 CPU fallback)")
+
+
 def _dist_worker(rank: int, module_ids: List[int], store_path: str, result_q) -> None:
     try:
         ws = len(module_ids)
@@ -296,6 +426,9 @@ def _dist_worker(rank: int, module_ids: List[int], store_path: str, result_q) ->
             ar_val = float(rank + 1)
             ar_t = torch.gaudi.empty_comm(None, (64, 512), dtype=torch.bfloat16)
             assert torch.gaudi.is_comm_buffer_registered(None, ar_t)
+            # Collective allocator buffers must reject storage-growing resize_() (no single-rank deadlock!)
+            with pytest.raises(RuntimeError, match="custom/collective allocator"):
+                ar_t.resize_((128, 512))
             ar_t.fill_(ar_val)
             dist.all_reduce(ar_t)
             exp_sum = float(ws * (ws + 1) // 2)
