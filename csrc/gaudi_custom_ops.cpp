@@ -616,7 +616,9 @@ at::Tensor& moe_block_out_impl(
 
   grt_context_t* ctx = get_context(dev);
   auto& sram = gaudirt::capi::sram_arena(ctx);
-  const auto plan = gaudirt::ops::MoePlan::plan(mcfg, sram.remaining());
+  const size_t aligned_used = (sram.used() + 255u) & ~size_t(255u);
+  const size_t aligned_rem = (aligned_used <= sram.capacity()) ? (sram.capacity() - aligned_used) : 0u;
+  const auto plan = gaudirt::ops::MoePlan::plan(mcfg, aligned_rem);
 
   auto opt_addr = [&](const std::optional<at::Tensor>& opt, const char* nm, size_t& nb) -> grt_addr_t {
     if (opt.has_value() && opt->defined()) {

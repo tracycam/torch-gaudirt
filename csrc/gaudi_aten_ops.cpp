@@ -67,6 +67,8 @@ at::Tensor& gaudi_fill_u32_bytes(at::Tensor& self, uint32_t pat32, uint8_t pat8,
   if (self.numel() == 0) return self;
   TORCH_CHECK(self.is_contiguous(), op_name, ": tensor must be contiguous");
   grt_context_t* ctx = get_context(dev);
+  TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
+              op_name, ": host/PDMA fill/zero is not supported during torch.gaudi.graph capture");
   const size_t nbytes = tensor_nbytes(self);
   const uint64_t addr = reinterpret_cast<uint64_t>(self.data_ptr());
   if ((nbytes % 4u) == 0u) {
@@ -135,6 +137,8 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool /
     // CPU -> Gaudi2 H2D (automatically waits for any in-flight Compute readers/writers of dst)
     const int dev = require_gaudi_device(dst, "copy_from dst");
     grt_context_t* ctx = get_context(dev);
+    TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
+                "gaudi::_copy_from(CPU->Gaudi): host-to-device copy is not supported during torch.gaudi.graph capture");
     at::Tensor src_cpu = self.to(at::kCPU, dst.scalar_type(), /*non_blocking=*/false, /*copy=*/false).contiguous();
     TORCH_CHECK(dst.is_contiguous(), "gaudi::_copy_from(CPU->Gaudi): destination must be contiguous");
     check_grt(
@@ -148,6 +152,8 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool /
     // Gaudi2 -> CPU D2H (automatically waits for producer Compute Event before PDMA readback!)
     const int dev = require_gaudi_device(self, "copy_from src");
     grt_context_t* ctx = get_context(dev);
+    TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
+                "gaudi::_copy_from(Gaudi->CPU): device-to-host readback is not supported during torch.gaudi.graph capture");
     TORCH_CHECK(self.is_contiguous(), "gaudi::_copy_from(Gaudi->CPU): source must be contiguous");
     if (dst.scalar_type() == self.scalar_type() && dst.is_contiguous()) {
       check_grt(
@@ -166,7 +172,7 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool /
   }
 
   if (src_gaudi && dst_gaudi) {
-    // Gaudi2 -> Gaudi2 D2D via 5xEDMA (async on Compute Stream; works in Eager & Capture!)
+    // Gaudi2 -> Gaudi2 D2D via 5xEDMA (async on Compute Stream; PatchSlot-aware in Capture!)
     const int dev = require_gaudi_device(self, "copy_from src");
     require_gaudi_device(dst, "copy_from dst", dev);
     TORCH_CHECK(self.scalar_type() == dst.scalar_type(),
@@ -174,12 +180,41 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool /
     TORCH_CHECK(self.is_contiguous() && dst.is_contiguous(),
                 "gaudi::_copy_from(Gaudi->Gaudi): both src and dst must be contiguous");
     grt_context_t* ctx = get_context(dev);
-    check_grt(
-        grt_copy_d2d(ctx,
-                     reinterpret_cast<uint64_t>(dst.data_ptr()),
-                     reinterpret_cast<uint64_t>(self.data_ptr()),
-                     tensor_nbytes(dst)),
-        "grt_copy_d2d");
+    const size_t nbytes = tensor_nbytes(dst);
+    const grt_addr_t da = resolve_tensor_addr(dev, dst);
+    const grt_addr_t sa = resolve_tensor_addr(dev, self);
+    const bool same_fixed = (da.patch_id == 0u && sa.patch_id == 0u && da.addr == sa.addr);
+    const bool same_patch = (da.patch_id != 0u && da.patch_id == sa.patch_id &&
+                             da.graph_id == sa.graph_id && da.patch_offset == sa.patch_offset);
+    if (same_fixed || same_patch) {
+      return dst;
+    }
+    const gaudirt::AddrRef dst_ref = gaudirt::capi::to_addr_ref(da);
+    const gaudirt::AddrRef src_ref = gaudirt::capi::to_addr_ref(sa);
+    auto& st = gaudirt::capi::stream(ctx);
+    constexpr size_t kMaxChunk = 512ull * 1024ull * 1024ull;
+    constexpr uint32_t kRowStripe = 4096u;
+    size_t off = 0u;
+    while (off < nbytes) {
+      const size_t rem = nbytes - off;
+      const size_t chunk = std::min(rem, kMaxChunk);
+      const size_t full_rows = chunk / kRowStripe;
+      gaudirt::EdmaCopy2DParams ep{};
+      ep.dst = dst_ref + static_cast<int64_t>(off);
+      ep.src = src_ref + static_cast<int64_t>(off);
+      if (full_rows > 0u) {
+        ep.row_bytes = kRowStripe;
+        ep.rows = static_cast<uint32_t>(full_rows);
+        st.edma_copy_2d(ep);
+        off += full_rows * kRowStripe;
+      } else {
+        ep.row_bytes = static_cast<uint32_t>(chunk);
+        ep.rows = 1u;
+        st.edma_copy_2d(ep);
+        off += chunk;
+      }
+    }
+    track_op(ctx, {{sa, nbytes}}, {{da, nbytes}});
     return dst;
   }
 
@@ -194,8 +229,10 @@ at::Tensor gaudi_copy_from_and_resize(const at::Tensor& self, const at::Tensor& 
 at::Scalar gaudi_local_scalar_dense(const at::Tensor& self) {
   const int dev = require_gaudi_device(self, "_local_scalar_dense");
   TORCH_CHECK(self.numel() == 1, "_local_scalar_dense: expected 1-element tensor");
-  at::Tensor cpu_t = at::empty({1}, self.options().device(at::kCPU));
   grt_context_t* ctx = get_context(dev);
+  TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
+              "gaudi::_local_scalar_dense: host readback is not supported during torch.gaudi.graph capture");
+  at::Tensor cpu_t = at::empty({1}, self.options().device(at::kCPU));
   check_grt(
       grt_copy_d2h(ctx, cpu_t.data_ptr(),
                    reinterpret_cast<uint64_t>(self.data_ptr()), self.element_size()),

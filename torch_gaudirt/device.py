@@ -103,7 +103,7 @@ def moe_plan(
     renormalize: bool = True,
     routed_scale: float = 1.0,
     clamp_limit: float = 0.0,
-    sram_capacity_bytes: int = 0,
+    sram_capacity_bytes: Optional[int] = None,
 ) -> dict:
     return dict(
         _C.moe_plan(

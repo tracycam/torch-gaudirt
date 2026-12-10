@@ -144,6 +144,69 @@ def test_privateuse1_core_semantics_and_fake_tensor():
     assert torch.allclose(y_out2.cpu().float(), x2_cpu.float() @ w_cpu.float().t(), atol=2.5e-2, rtol=2.5e-2)
     g.close()
 
+    # Capture-mode guards: zero_, fill_, CPU<->Gaudi copy_, and .item() MUST fail cleanly during capture
+    # (never execute silently out-of-band on PDMA), and capture must abort cleanly afterwards.
+    cap_buf = torch.full((16, 64), 3.0, dtype=torch.bfloat16, device=DEV)
+    cap_cpu = torch.ones((16, 64), dtype=torch.bfloat16)
+    cap_scalar = torch.ones((1,), dtype=torch.float32, device=DEV)
+    with pytest.raises(RuntimeError, match="not supported during torch.gaudi.graph capture"):
+        with torch.gaudi.graph(device=MODULE_ID):
+            cap_buf.zero_()
+    assert not torch.gaudi.is_capturing(MODULE_ID)
+    assert torch.equal(cap_buf.cpu(), torch.full((16, 64), 3.0, dtype=torch.bfloat16))
+
+    with pytest.raises(RuntimeError, match="not supported during torch.gaudi.graph capture"):
+        with torch.gaudi.graph(device=MODULE_ID):
+            cap_buf.fill_(7.0)
+    assert not torch.gaudi.is_capturing(MODULE_ID)
+    assert torch.equal(cap_buf.cpu(), torch.full((16, 64), 3.0, dtype=torch.bfloat16))
+
+    with pytest.raises(RuntimeError, match="not supported during torch.gaudi.graph capture"):
+        with torch.gaudi.graph(device=MODULE_ID):
+            cap_buf.copy_(cap_cpu)
+    assert not torch.gaudi.is_capturing(MODULE_ID)
+
+    with pytest.raises(RuntimeError, match="not supported during torch.gaudi.graph capture"):
+        with torch.gaudi.graph(device=MODULE_ID):
+            cap_cpu.copy_(cap_buf)
+    assert not torch.gaudi.is_capturing(MODULE_ID)
+
+    with pytest.raises(RuntimeError, match="not supported during torch.gaudi.graph capture"):
+        with torch.gaudi.graph(device=MODULE_ID):
+            _ = cap_scalar.item()
+    assert not torch.gaudi.is_capturing(MODULE_ID)
+
+    # Gaudi->Gaudi copy_ IS captured via 5xEDMA and honors mark_param hot-patching!
+    d2d_a = torch.full((16, 64), 1.5, dtype=torch.bfloat16, device=DEV)
+    d2d_b = torch.full((16, 64), -4.25, dtype=torch.bfloat16, device=DEV)
+    d2d_out1 = torch.empty_like(d2d_a)
+    d2d_out2 = torch.empty_like(d2d_a)
+    with torch.gaudi.graph(device=MODULE_ID) as g_d2d:
+        s_src = g_d2d.mark_param(d2d_a)
+        s_dst = g_d2d.mark_param(d2d_out1)
+        d2d_out1.copy_(d2d_a)
+    d2d_out1.fill_(float("nan"))
+    g_d2d.replay()
+    assert torch.equal(d2d_out1.cpu(), torch.full((16, 64), 1.5, dtype=torch.bfloat16))
+    g_d2d.set_tensor(s_src, d2d_b)
+    g_d2d.set_tensor(s_dst, d2d_out2)
+    d2d_out2.fill_(float("nan"))
+    g_d2d.replay()
+    assert torch.equal(d2d_out2.cpu(), torch.full((16, 64), -4.25, dtype=torch.bfloat16))
+    g_d2d.close()
+
+    # MoE zero-SRAM accounting: explicit sram_capacity_bytes=0 MUST plan pure-HBM (0 SRAM),
+    # while omitted / None defaults to 48 MiB SRAM.
+    p_def = torch.gaudi.moe_plan(1, 2560, 640, 512, 10)
+    assert p_def["fits_in_sram"] is True and p_def["sram_workspace_bytes"] > 0
+    p_zero = torch.gaudi.moe_plan(1, 2560, 640, 512, 10, sram_capacity_bytes=0)
+    assert p_zero["fits_in_sram"] is False
+    assert p_zero["uses_split_sram"] is False
+    assert p_zero["sram_workspace_bytes"] == 0
+    assert p_zero["workspace_bytes"] > 0
+    with pytest.raises((ValueError, RuntimeError)):
+        torch.gaudi.moe_plan(1, 2560, 640, 512, 10, sram_capacity_bytes=-1)
+
     # FakeTensor / Meta tracing check across custom ops (torch.compile compatibility)
     xm = torch.empty((4, 256), dtype=torch.bfloat16, device="meta")
     gm = torch.empty((256,), dtype=torch.bfloat16, device="meta")

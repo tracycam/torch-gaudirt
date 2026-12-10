@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <tuple>
 
@@ -90,13 +91,17 @@ PYBIND11_MODULE(_C, m) {
     return ctx ? (grt_context_is_capturing(ctx) == 1) : false;
   }, py::arg("device") = -1);
 
-  // Pure-host MoE planner query (for caller HBM scratch sizing)
+  // Pure-host MoE planner query (for caller HBM scratch sizing).
+  // sram_capacity_bytes=None defaults to 48 MiB; explicit 0 means 0 SRAM (pure-HBM plan).
   m.def("moe_plan", [](int num_tokens, int hidden_dim, int inter_dim, int num_experts, int top_k,
                        int local_begin, int local_experts,
                        const std::string& quant_mode, const std::string& scoring_mode,
                        const std::string& act_mode, const std::string& exec_mode,
                        int mme_capacity, bool renormalize, double routed_scale, double clamp_limit,
-                       uint64_t sram_cap) -> py::dict {
+                       std::optional<int64_t> sram_cap) -> py::dict {
+    if (sram_cap.has_value() && *sram_cap < 0) {
+      throw std::invalid_argument("moe_plan: sram_capacity_bytes must be >= 0 or None");
+    }
     gaudirt::ops::MoeConfig cfg{};
     cfg.num_tokens = static_cast<uint32_t>(num_tokens);
     cfg.hidden_dim = static_cast<uint32_t>(hidden_dim);
@@ -129,7 +134,9 @@ PYBIND11_MODULE(_C, m) {
     cfg.renormalize = renormalize;
     cfg.routed_scale = static_cast<float>(routed_scale);
     cfg.clamp_limit = static_cast<float>(clamp_limit);
-    const size_t cap = (sram_cap > 0ull) ? static_cast<size_t>(sram_cap) : (48ull * 1024ull * 1024ull);
+    const size_t cap = sram_cap.has_value()
+                           ? static_cast<size_t>(*sram_cap)
+                           : (48ull * 1024ull * 1024ull);
     const auto plan = gaudirt::ops::MoePlan::plan(cfg, cap);
     py::dict d;
     d["resolved_mode"] = (plan.resolved_mode == gaudirt::ops::MoeExecMode::HybridMme)
@@ -147,7 +154,7 @@ PYBIND11_MODULE(_C, m) {
   py::arg("act_mode") = "silu", py::arg("exec_mode") = "auto",
   py::arg("mme_capacity") = 0, py::arg("renormalize") = true,
   py::arg("routed_scale") = 1.0, py::arg("clamp_limit") = 0.0,
-  py::arg("sram_capacity_bytes") = 0ull);
+  py::arg("sram_capacity_bytes") = py::none());
 
   // Outer single-graph capture & replay over libgaudirt_c.so
   m.def("capture_begin", [](int dev) {
