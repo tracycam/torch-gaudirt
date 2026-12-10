@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torch-gaudirt"
+version = "0.1.0"
+description = "Thin PyTorch PrivateUse1 ('gaudi') frontend over bare-metal GaudiRT v2.0 (zero Synapse/HCL)"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+
+[tool.setuptools.packages.find]
+include = ["torch_gaudirt*"]

@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+// Per-device shared GaudiRT L3a (`grt_context_t*`) registry, PrivateUse1 DeviceGuard,
+// async-deferred HBM c10::Allocator, and active-capture PatchParam tensor address resolver.
+#pragma once
+
+#include <ATen/ATen.h>
+#include <c10/core/Allocator.h>
+#include <c10/core/Device.h>
+#include <c10/core/DeviceGuard.h>
+#include <c10/core/ScalarType.h>
+#include <c10/core/impl/DeviceGuardImplInterface.h>
+
+#include "gaudirt/c_api.h"
+#include "gaudirt/c_interop.hpp"
+#include "gaudirt/ops/ops.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace torch_gaudirt {
+
+constexpr c10::DeviceType kGaudiDeviceType = c10::DeviceType::PrivateUse1;
+constexpr int kMaxGaudiDevices = 8;
+
+// Checked grt_* C API call -> throws c10::Error / std::runtime_error on failure.
+void check_grt(int32_t rc, const char* what);
+
+// Thread-local current Gaudi device index (default 0 unless changed via set_current_device).
+int current_device() noexcept;
+void set_current_device(int device_idx);
+
+// Returns the shared native `grt_context_t*` for `device_idx` (lazily opening via grt_context_create).
+grt_context_t* get_context(int device_idx);
+// Returns existing context without opening (nullptr if device_idx has not been initialized).
+grt_context_t* find_context(int device_idx);
+// Attaches an existing `grt_context_t*` owned by a sibling peer frontend (retaining a ref).
+void borrow_context(int device_idx, grt_context_t* external_ctx);
+// Releases all held `grt_context_t*` handles cleanly (called on module exit).
+void shutdown_all_contexts();
+
+// Synchronizes `device_idx` if initialized.
+void synchronize_device(int device_idx);
+
+// Capture-time tensor PatchParam registration: maps `[base_addr, base_addr + nbytes)` to a
+// `grt_addr_t` PatchSlot so ordinary PyTorch tensors/slices transparently emit hot-patchable ops.
+grt_addr_t register_capture_param(int device_idx, const at::Tensor& proto);
+void clear_capture_params(int device_idx);
+
+// Resolves a Gaudi tensor's current `data_ptr()` to either a registered PatchSlot+offset
+// (during active capture) or a fixed `grt_addr_t`.
+grt_addr_t resolve_tensor_addr(int device_idx, const at::Tensor& t);
+gaudirt::AddrRef resolve_addr_ref(int device_idx, const at::Tensor& t);
+
+// Validates tensor is on PrivateUse1 and returns its device index (requiring match if expected >= 0).
+int require_gaudi_device(const at::Tensor& t, const char* name, int expected_dev = -1);
+
+// Maps PyTorch ScalarType <-> GaudiRT DType.
+gaudirt::DType to_gaudirt_dtype(at::ScalarType st, const char* op_name);
+
+// Tracks read/write tensor spans on `ctx` (captures PatchSlot min-bytes / records eager Event).
+struct TensorSpan {
+  grt_addr_t addr{};
+  size_t bytes = 0;
+};
+void track_op(grt_context_t* ctx,
+              const std::vector<TensorSpan>& reads,
+              const std::vector<TensorSpan>& writes,
+              size_t op_sram_bytes = 0u);
+
+// Convenience: contiguous byte span for a tensor.
+inline size_t tensor_nbytes(const at::Tensor& t) noexcept {
+  return static_cast<size_t>(t.numel()) * static_cast<size_t>(t.element_size());
+}
+
+// Singleton PrivateUse1 allocator backed by `grt_buffer_alloc` / `grt_buffer_free`.
+c10::Allocator* get_gaudi_allocator();
+
+}  // namespace torch_gaudirt
