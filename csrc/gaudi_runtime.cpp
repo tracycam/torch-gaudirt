@@ -309,12 +309,16 @@ gaudirt::DType to_gaudirt_dtype(at::ScalarType st, const char* op_name) {
       return gaudirt::DType::BF16;
     case at::kFloat:
       return gaudirt::DType::FP32;
+    case at::kHalf:
+      return gaudirt::DType::FP16;
     case at::kInt:
       return gaudirt::DType::INT32;
     case at::kByte:
       return gaudirt::DType::UINT8;
     case at::kFloat8_e4m3fn:
       return gaudirt::DType::FP8_143;
+    case at::kFloat8_e5m2:
+      return gaudirt::DType::FP8_152;
     default:
       TORCH_CHECK(false, op_name, ": unsupported Gaudi dtype ", st);
   }

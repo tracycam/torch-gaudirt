@@ -8,7 +8,14 @@ from typing import Optional, Union
 import torch
 
 from . import _C
-from .comm import GaudiComm, GaudiEvent
+from .comm import (
+    GaudiComm,
+    GaudiEvent,
+    empty_comm,
+    is_comm_buffer_registered,
+    register_comm_buffer,
+    unregister_comm_buffer,
+)
 from .graph import GaudiGraph
 
 Comm = GaudiComm

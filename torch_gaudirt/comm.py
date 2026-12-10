@@ -120,6 +120,9 @@ class GaudiComm:
     def unregister_buffer(self, tensor: torch.Tensor) -> None:
         self._require_handle().unregister_buffer(tensor)
 
+    def is_registered(self, tensor: torch.Tensor) -> bool:
+        return bool(self._require_handle().is_registered(tensor))
+
     def record_event(self) -> GaudiEvent:
         """Record a completion/capture event on this Comm's logical Comm stream."""
         return GaudiEvent(int(self._require_handle().record_event()))
@@ -145,6 +148,34 @@ class GaudiComm:
         """
         return self._require_handle().all_reduce(send, recv, bool(on_comm_stream))
 
+    def reduce_scatter(
+        self,
+        send: torch.Tensor,
+        recv: torch.Tensor,
+        *,
+        on_comm_stream: bool = False,
+    ) -> torch.Tensor:
+        """BF16 Sum ReduceScatter (`send`: world_size * recv_count, `recv`: recv_count)."""
+        return self._require_handle().reduce_scatter(send, recv, bool(on_comm_stream))
+
+    def all_gather(
+        self,
+        send: torch.Tensor,
+        recv: torch.Tensor,
+        *,
+        on_comm_stream: bool = False,
+    ) -> torch.Tensor:
+        """Dtype-agnostic AllGather (`send`: send_count, `recv`: world_size * send_count)."""
+        return self._require_handle().all_gather(send, recv, bool(on_comm_stream))
+
+    def all_to_all(
+        self,
+        send: torch.Tensor,
+        recv: torch.Tensor,
+    ) -> torch.Tensor:
+        """Dtype-agnostic equal-split AllToAll on Compute Stream (disjoint send != recv)."""
+        return self._require_handle().all_to_all(send, recv)
+
     def close(self) -> None:
         if self._handle is not None:
             h = self._handle
@@ -165,3 +196,70 @@ class GaudiComm:
             self.close()
         except Exception:
             pass
+
+
+def _create_process_group_gaudi(dist_backend_opts: Any, backend_options: Any = None) -> Any:
+    """Factory registered with `torch.distributed.Backend.register_backend('gaudi', ...)`."""
+    dev_idx = int(_C.current_device())
+    if backend_options is not None and hasattr(backend_options, "device"):
+        dev_idx = _norm_dev(backend_options.device)
+    elif isinstance(backend_options, dict) and "device" in backend_options:
+        dev_idx = _norm_dev(backend_options["device"])
+    return _C.create_process_group_gaudi(
+        dist_backend_opts.store,
+        int(dist_backend_opts.group_rank),
+        int(dist_backend_opts.group_size),
+        dev_idx,
+    )
+
+
+def _resolve_gaudi_backend(group: Any, device: Optional[Union[int, str, torch.device]] = None) -> Any:
+    if isinstance(group, GaudiComm):
+        return group
+    import torch.distributed as dist
+
+    pg = group if group is not None else dist.group.WORLD
+    if pg is None:
+        raise RuntimeError("torch.distributed default process group is not initialized")
+    dev = torch.device(f"gaudi:{_norm_dev(device)}")
+    return pg._get_backend(dev)
+
+
+def empty_comm(
+    group: Any,
+    shape: Any,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    device: Optional[Union[int, str, torch.device]] = None,
+) -> torch.Tensor:
+    """Collectively allocate a zero-copy registered tensor from `ProcessGroupGaudi`'s
+    symmetric communication allocator (`c10d::Backend::allocateTensor` / `getMemAllocator`).
+
+    All ranks in `group` must call `empty_comm` in identical logical order with matching
+    byte size. Automatically unregisters safely when the tensor is freed.
+    """
+    dims = tuple(int(s) for s in (shape if isinstance(shape, (tuple, list)) else (shape,)))
+    numel = 1
+    for d in dims:
+        if d < 0:
+            raise ValueError(f"empty_comm: negative dimension {d} in shape {dims}")
+        numel *= d
+    backend = _resolve_gaudi_backend(group, device)
+    flat = backend.allocate_tensor(numel, dtype)
+    return flat.view(dims)
+
+
+def register_comm_buffer(group: Any, tensor: torch.Tensor) -> None:
+    """Collectively register `tensor` on a `torch.distributed` Gaudi ProcessGroup or `GaudiComm`
+    for zero-copy collectives in both Eager mode and `torch.gaudi.graph` capture."""
+    _resolve_gaudi_backend(group, tensor.device).register_buffer(tensor)
+
+
+def unregister_comm_buffer(group: Any, tensor: torch.Tensor) -> None:
+    """Unregister a previously registered collective buffer after draining pending work."""
+    _resolve_gaudi_backend(group, tensor.device).unregister_buffer(tensor)
+
+
+def is_comm_buffer_registered(group: Any, tensor: torch.Tensor) -> bool:
+    """Return True if `tensor` is collectively registered on `group`."""
+    return bool(_resolve_gaudi_backend(group, tensor.device).is_registered(tensor))

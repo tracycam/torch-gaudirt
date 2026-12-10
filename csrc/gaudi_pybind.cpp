@@ -7,6 +7,7 @@
 #include "gaudirt/ops/ops.hpp"
 #endif
 
+#include <ATen/detail/PrivateUse1HooksInterface.h>
 #include <torch/extension.h>
 
 #include <algorithm>
@@ -45,9 +46,80 @@ std::string lower_str(const std::string& s) {
   return out;
 }
 
+struct GaudiHooksInterface final : public at::PrivateUse1HooksInterface {
+  bool isBuilt() const override {
+#if TORCH_GAUDIRT_WITH_DEVICE
+    return true;
+#else
+    return false;
+#endif
+  }
+
+  bool isAvailable() const override {
+#if TORCH_GAUDIRT_WITH_DEVICE
+    return true;
+#else
+    return false;
+#endif
+  }
+
+  bool hasPrimaryContext(c10::DeviceIndex device_index) const override {
+#if TORCH_GAUDIRT_WITH_DEVICE
+    return find_context(static_cast<int>(device_index)) != nullptr;
+#else
+    (void)device_index;
+    return false;
+#endif
+  }
+
+  void init() const override {}
+
+  c10::DeviceIndex deviceCount() const override {
+#if TORCH_GAUDIRT_WITH_DEVICE
+    return static_cast<c10::DeviceIndex>(kMaxGaudiDevices);
+#else
+    return 0;
+#endif
+  }
+
+  void setCurrentDevice(c10::DeviceIndex device) const override {
+#if TORCH_GAUDIRT_WITH_DEVICE
+    set_current_device(static_cast<int>(device));
+#else
+    if (device < 0 || device >= 8) {
+      throw std::invalid_argument("device index out of [0, 8)");
+    }
+    g_host_current_dev = static_cast<int>(device);
+#endif
+  }
+
+  c10::DeviceIndex getCurrentDevice() const override {
+#if TORCH_GAUDIRT_WITH_DEVICE
+    return static_cast<c10::DeviceIndex>(current_device());
+#else
+    return static_cast<c10::DeviceIndex>(g_host_current_dev);
+#endif
+  }
+
+  c10::DeviceIndex exchangeDevice(c10::DeviceIndex device) const override {
+    const c10::DeviceIndex prev = getCurrentDevice();
+    if (device >= 0) setCurrentDevice(device);
+    return prev;
+  }
+
+  c10::DeviceIndex maybeExchangeDevice(c10::DeviceIndex device) const override {
+    return exchangeDevice(device);
+  }
+};
+
+GaudiHooksInterface g_gaudi_hooks;
+
 }  // namespace
 
 PYBIND11_MODULE(_C, m) {
+  if (!at::isPrivateUse1HooksRegistered()) {
+    at::RegisterPrivateUse1HooksInterface(&g_gaudi_hooks);
+  }
   m.doc() = "torch-gaudirt native PrivateUse1 ('gaudi') extension over GaudiRT L3a libgaudirt_c.so";
 
 #if TORCH_GAUDIRT_WITH_DEVICE
@@ -296,6 +368,9 @@ PYBIND11_MODULE(_C, m) {
   m.def("event_sync", [](uint64_t) { throw_no_device("event_sync"); });
   m.def("event_destroy", [](uint64_t) {});
   m.def("comm_create", [](int, int, int, py::object) { throw_no_device("comm_create"); });
+  m.def("create_process_group_gaudi",
+        [](py::object, int, int, int) { throw_no_device("create_process_group_gaudi"); },
+        py::arg("store"), py::arg("rank"), py::arg("size"), py::arg("device") = -1);
 #endif
 }
 

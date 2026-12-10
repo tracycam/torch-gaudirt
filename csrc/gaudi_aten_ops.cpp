@@ -114,6 +114,24 @@ at::Tensor& gaudi_fill_scalar_(at::Tensor& self, const at::Scalar& value) {
       std::memcpy(&pat32, &v, sizeof(int32_t));
       break;
     }
+    case at::kLong: {
+      int64_t v = value.toLong();
+      uint32_t lo = static_cast<uint32_t>(static_cast<uint64_t>(v) & 0xFFFFFFFFull);
+      uint32_t hi = static_cast<uint32_t>(static_cast<uint64_t>(v) >> 32);
+      if (lo == hi) {
+        return gaudi_fill_u32_bytes(self, lo, 0u, "gaudi::fill_.Scalar");
+      }
+      const int dev = require_gaudi_device(self, "gaudi::fill_.Scalar");
+      TORCH_CHECK(self.is_contiguous(), "gaudi::fill_.Scalar: tensor must be contiguous");
+      grt_context_t* ctx = get_context(dev);
+      TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
+                  "gaudi::fill_.Scalar: host/PDMA fill/zero is not supported during torch.gaudi.graph capture");
+      std::vector<int64_t> host(static_cast<size_t>(self.numel()), v);
+      check_grt(grt_copy_h2d(ctx, reinterpret_cast<uint64_t>(self.data_ptr()),
+                             host.data(), tensor_nbytes(self)),
+                "gaudi::fill_.Scalar");
+      return self;
+    }
     case at::kByte: {
       pat8 = static_cast<uint8_t>(value.toLong() & 0xFF);
       pat32 = static_cast<uint32_t>(pat8) * 0x01010101u;
@@ -276,6 +294,52 @@ at::Tensor& gaudi_add_out(const at::Tensor& self, const at::Tensor& other,
 at::Tensor gaudi_add_tensor(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
   at::Tensor out = at::empty(self.sizes(), self.options());
   return gaudi_add_out(self, other, alpha, out);
+}
+
+at::Tensor& gaudi_add_inplace(at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  return gaudi_add_out(self, other, alpha, self);
+}
+
+at::Tensor gaudi_embedding(const at::Tensor& weight,
+                           const at::Tensor& indices,
+                           int64_t /*padding_idx*/,
+                           bool /*scale_grad_by_freq*/,
+                           bool sparse) {
+  TORCH_CHECK(!sparse, "gaudi::embedding: sparse=True is not supported");
+  const int dev = require_gaudi_device(weight, "embedding weight");
+  require_gaudi_device(indices, "embedding indices", dev);
+  TORCH_CHECK(weight.dim() == 2 && weight.is_contiguous(),
+              "gaudi::embedding: weight must be contiguous 2D [vocab, hidden]");
+  TORCH_CHECK(weight.scalar_type() == at::kBFloat16,
+              "gaudi::embedding: weight must be bfloat16");
+  TORCH_CHECK(indices.is_contiguous() &&
+                  (indices.scalar_type() == at::kInt || indices.scalar_type() == at::kLong),
+              "gaudi::embedding: indices must be contiguous int32 or int64");
+
+  std::vector<int64_t> out_sizes(indices.sizes().begin(), indices.sizes().end());
+  out_sizes.push_back(weight.size(1));
+  at::Tensor out = at::empty(out_sizes, weight.options());
+  const int64_t num_tokens = indices.numel();
+  if (num_tokens == 0) return out;
+
+  const uint32_t vocab_size = static_cast<uint32_t>(weight.size(0));
+  const uint32_t hidden_dim = static_cast<uint32_t>(weight.size(1));
+  const bool is_i64 = (indices.scalar_type() == at::kLong);
+
+  grt_context_t* ctx = get_context(dev);
+  const grt_addr_t wa = resolve_tensor_addr(dev, weight);
+  const grt_addr_t ia = resolve_tensor_addr(dev, indices);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+
+  gaudirt::ops::embedding(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(wa),
+      gaudirt::capi::to_addr_ref(ia),
+      gaudirt::capi::to_addr_ref(oa),
+      static_cast<uint32_t>(num_tokens), vocab_size, hidden_dim, is_i64);
+  track_op(ctx, {{wa, tensor_nbytes(weight)}, {ia, tensor_nbytes(indices)}},
+           {{oa, tensor_nbytes(out)}});
+  return out;
 }
 
 // Shared 2D/3D MME GEMM helper with zero-copy transposed-B detection (`w.t()` from F.linear!)
@@ -446,6 +510,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("_local_scalar_dense", TORCH_FN(gaudi_local_scalar_dense));
   m.impl("add.Tensor", TORCH_FN(gaudi_add_tensor));
   m.impl("add.out", TORCH_FN(gaudi_add_out));
+  m.impl("add_.Tensor", TORCH_FN(gaudi_add_inplace));
+  m.impl("embedding", TORCH_FN(gaudi_embedding));
   m.impl("mm", TORCH_FN(gaudi_mm));
   m.impl("mm.out", TORCH_FN(gaudi_mm_out));
   m.impl("bmm", TORCH_FN(gaudi_bmm));

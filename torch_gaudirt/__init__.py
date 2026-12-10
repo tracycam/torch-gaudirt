@@ -40,7 +40,15 @@ def _load_ext() -> ModuleType:
 _C = _load_ext()
 
 from . import device as _device_mod  # noqa: E402
-from .comm import GaudiComm, GaudiEvent  # noqa: E402
+from .comm import (  # noqa: E402
+    GaudiComm,
+    GaudiEvent,
+    _create_process_group_gaudi,
+    empty_comm,
+    is_comm_buffer_registered,
+    register_comm_buffer,
+    unregister_comm_buffer,
+)
 from .graph import GaudiGraph, GraphSlot, GraphStats  # noqa: E402
 from . import ops  # noqa: E402
 
@@ -56,6 +64,10 @@ def _register_backend() -> None:
     torch.utils.generate_methods_for_privateuse1_backend(
         for_tensor=True, for_module=True, for_storage=True
     )
+    if torch.distributed.is_available():
+        torch.distributed.Backend.register_backend(
+            "gaudi", _create_process_group_gaudi, extended_api=True, devices=["gaudi"]
+        )
     atexit.register(_C.shutdown)
     _REGISTERED = True
 
@@ -100,21 +112,25 @@ __all__ = [
     "context_id",
     "current_device",
     "device_count",
+    "empty_comm",
     "graph",
     "grt_context_handle",
     "handle_count",
     "has_device_support",
     "is_available",
     "is_capturing",
+    "is_comm_buffer_registered",
     "last_submit_seq",
     "max_memory_allocated",
     "memory_allocated",
     "moe_plan",
     "ops",
     "record_event",
+    "register_comm_buffer",
     "set_device",
     "sram_capacity",
     "sram_used",
     "synchronize",
+    "unregister_comm_buffer",
     "wait_event",
 ]

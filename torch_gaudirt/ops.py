@@ -233,3 +233,140 @@ def moe_block(
         local_begin, local_experts, quant_mode, scoring_mode, act_mode, exec_mode,
         mme_capacity, renormalize, routed_scale, clamp_limit,
     )
+
+
+def kv_store_inplace_(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    slots: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    *,
+    kv_layout: str = "nhd",
+) -> None:
+    torch.ops.gaudi.kv_store_inplace_(key, value, slots, k_cache, v_cache, kv_layout)
+
+
+def paged_attention_dynamic(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    kv_bucket_len: int = 0,
+    kv_layout: str = "nhd",
+    causal: bool = True,
+    window_left: int = -1,
+    softcap: float = 0.0,
+    sm_scale: Optional[float] = None,
+    tile_q: int = 0,
+    tile_k: int = 0,
+    derive_q_start: bool = True,
+    q_start_offset: int = 0,
+) -> torch.Tensor:
+    if out is None:
+        out = torch.empty_like(q)
+    return torch.ops.gaudi.paged_attention_dynamic_out(
+        q, k_cache, v_cache, block_tables, seq_lens, out,
+        kv_bucket_len, kv_layout, causal, window_left, softcap, sm_scale,
+        tile_q, tile_k, derive_q_start, q_start_offset,
+    )
+
+
+def embedding_out(weight: torch.Tensor, indices: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    return torch.ops.gaudi.embedding_out(weight, indices, out)
+
+
+def argmax(
+    logits: torch.Tensor,
+    out_indices: Optional[torch.Tensor] = None,
+    *,
+    workspace: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if out_indices is None:
+        out_indices = torch.empty(logits.shape[:-1], dtype=torch.int32, device=logits.device)
+    return torch.ops.gaudi.argmax_out(logits, out_indices, workspace)
+
+
+def apply_vocab_bitmask(
+    logits: torch.Tensor,
+    bitmask: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    active_cols: int = 0,
+    mask_tail: bool = True,
+) -> torch.Tensor:
+    if out is None:
+        out = logits
+    return torch.ops.gaudi.apply_vocab_bitmask_out(logits, bitmask, out, active_cols, mask_tail)
+
+
+def sample_vocab(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ps: torch.Tensor,
+    top_ks: torch.Tensor,
+    min_ps: torch.Tensor,
+    seeds: torch.Tensor,
+    out_ids: Optional[torch.Tensor] = None,
+    *,
+    nan_to_neg_inf: bool = True,
+) -> torch.Tensor:
+    if out_ids is None:
+        out_ids = torch.empty((logits.shape[0],), dtype=torch.int32, device=logits.device)
+    return torch.ops.gaudi.sample_vocab_out(
+        logits, temperatures, top_ps, top_ks, min_ps, seeds, out_ids, nan_to_neg_inf
+    )
+
+
+def fp8_row_quant(
+    x: torch.Tensor,
+    out_fp8: Optional[torch.Tensor] = None,
+    out_scale: Optional[torch.Tensor] = None,
+    *,
+    fp8_max: float = 240.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if out_fp8 is None:
+        out_fp8 = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+    if out_scale is None:
+        out_scale = torch.empty(x.shape[:-1], dtype=torch.float32, device=x.device)
+    return torch.ops.gaudi.fp8_row_quant_out(x, out_fp8, out_scale, fp8_max)
+
+
+def fp8_linear(
+    x: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scale: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    bias: Optional[torch.Tensor] = None,
+    residual: Optional[torch.Tensor] = None,
+    fp8_max: float = 240.0,
+) -> torch.Tensor:
+    if out is None:
+        out = torch.empty((*x.shape[:-1], w_fp8.shape[0]), dtype=torch.bfloat16, device=x.device)
+    return torch.ops.gaudi.fp8_linear_out(x, w_fp8, w_scale, out, bias, residual, fp8_max)
+
+
+def fp8_mlp_sram(
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    w_gate_up_fp8: torch.Tensor,
+    w_gate_up_scale: torch.Tensor,
+    w_down_fp8: torch.Tensor,
+    w_down_scale: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    residual: Optional[torch.Tensor] = None,
+    eps: float = 1e-6,
+    weight_offset: float = 0.0,
+    fp8_max: float = 240.0,
+) -> torch.Tensor:
+    if out is None:
+        out = torch.empty_like(x)
+    return torch.ops.gaudi.fp8_mlp_sram_out(
+        x, gamma, w_gate_up_fp8, w_gate_up_scale, w_down_fp8, w_down_scale, out,
+        residual, eps, weight_offset, fp8_max,
+    )

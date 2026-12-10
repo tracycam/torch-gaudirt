@@ -119,6 +119,38 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
         qm, kc_m, vc_m, bt_m, sl_m, qm, 128, "hnd", True, 63, 0.0, None
     ).shape == (4, 8, 128)
 
+    # M2: Embedding, Argmax, Vocab Bitmask, SampleVocab, FP8 RowQuant / Linear / SRAM MLP
+    ew_m = torch.empty((1024, 256), dtype=torch.bfloat16, device="meta")
+    idx_m = torch.empty((4,), dtype=torch.int64, device="meta")
+    assert torch.ops.gaudi.embedding_out(ew_m, idx_m, o256).shape == (4, 256)
+
+    logits_m = torch.empty((4, 1024), dtype=torch.bfloat16, device="meta")
+    ids_m = torch.empty((4,), dtype=torch.int32, device="meta")
+    assert torch.ops.gaudi.argmax_out(logits_m, ids_m, None).shape == (4,)
+
+    mask_m = torch.empty((4, 32), dtype=torch.int32, device="meta")
+    assert torch.ops.gaudi.apply_vocab_bitmask_out(logits_m, mask_m, logits_m, 1024, True).shape == (4, 1024)
+
+    f4_m = torch.empty((4,), dtype=torch.float32, device="meta")
+    seeds_m = torch.empty((4, 2), dtype=torch.int32, device="meta")
+    assert torch.ops.gaudi.sample_vocab_out(logits_m, f4_m, f4_m, ids_m, f4_m, seeds_m, ids_m, True).shape == (4,)
+
+    fp8_x = torch.empty((4, 256), dtype=torch.float8_e4m3fn, device="meta")
+    q_f8, q_sc = torch.ops.gaudi.fp8_row_quant_out(xm, fp8_x, f4_m, 240.0)
+    assert q_f8.shape == (4, 256) and q_sc.shape == (4,)
+
+    w_f8 = torch.empty((512, 256), dtype=torch.float8_e4m3fn, device="meta")
+    ws_512 = torch.empty((512,), dtype=torch.float32, device="meta")
+    assert torch.ops.gaudi.fp8_linear_out(xm, w_f8, ws_512, om, None, None, 240.0).shape == (4, 512)
+
+    wd_f8 = torch.empty((256, 256), dtype=torch.float8_e4m3fn, device="meta")
+    ws_256 = torch.empty((256,), dtype=torch.float32, device="meta")
+    assert torch.ops.gaudi.fp8_mlp_sram_out(xm, gm, w_f8, ws_512, wd_f8, ws_256, o256, rm).shape == (4, 256)
+
+    # Verify standard torch.distributed 'gaudi' backend plugin is registered!
+    if torch.distributed.is_available():
+        assert "GAUDI" in torch.distributed.Backend._plugins
+
 
 def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
     """Pure-host recording stub verifying GaudiGraph, GaudiEvent, and GaudiComm Fork-Join."""
@@ -159,6 +191,22 @@ def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
             dst = send if recv is None else recv
             calls.append(("ar", self.device, id(send), id(dst), bool(on_comm_stream)))
             return dst
+
+        def reduce_scatter(self, send, recv, on_comm_stream: bool):
+            calls.append(("rs", self.device, id(send), id(recv), bool(on_comm_stream)))
+            return recv
+
+        def all_gather(self, send, recv, on_comm_stream: bool):
+            calls.append(("ag", self.device, id(send), id(recv), bool(on_comm_stream)))
+            return recv
+
+        def all_to_all(self, send, recv):
+            calls.append(("a2a", self.device, id(send), id(recv)))
+            return recv
+
+        def is_registered(self, t) -> bool:
+            calls.append(("is_reg", self.device, id(t)))
+            return True
 
         def close(self) -> None:
             if not self.closed:
@@ -271,8 +319,15 @@ def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
         assert calls[-1] == ("cap_abort", 2)
 
         g.close()
+        assert comm.is_registered(buf1) is True
+        comm.reduce_scatter(buf1, buf2[:2])
+        comm.all_gather(buf2[:2], buf1)
+        comm.all_to_all(buf1, buf2)
         comm.unregister_buffer(buf2)
         comm.unregister_buffer(buf1)
 
     assert ("comm_close", 2) in calls
     assert any(c[0] == "ar" and c[4] is True for c in calls)
+    assert any(c[0] == "rs" for c in calls)
+    assert any(c[0] == "ag" for c in calls)
+    assert any(c[0] == "a2a" for c in calls)
