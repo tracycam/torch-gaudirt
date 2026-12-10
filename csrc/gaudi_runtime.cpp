@@ -1,17 +1,111 @@
 // SPDX-License-Identifier: Apache-2.0
 // Per-device shared GaudiRT L3a (`grt_context_t*`) registry, PrivateUse1 DeviceGuardImpl,
-// and async-deferred HBM c10::Allocator.
+// and stream-ordered capture-safe HBM Caching Allocator.
 #include "gaudi_runtime.hpp"
 
+#include <algorithm>
 #include <cstdlib>
+#include <deque>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace torch_gaudirt {
 
 namespace {
+
+// Size-bucket alignment for HBM caching allocator: balances >99% reuse rate across
+// dynamic inference shapes with minimal internal fragmentation.
+size_t round_cache_size(size_t n) noexcept {
+  if (n == 0u) return 0u;
+  auto align_up = [](size_t v, size_t a) noexcept -> size_t {
+    return (v + a - 1u) & ~(a - 1u);
+  };
+  if (n <= 4096u) return align_up(n, 256u);
+  if (n <= 262144u) return align_up(n, 4096u);
+  if (n <= 16u * 1024u * 1024u) return align_up(n, 262144u);
+  return align_up(n, 2u * 1024u * 1024u);
+}
+
+struct DeviceCachePool;
+
+struct CachedBlock {
+  std::weak_ptr<DeviceCachePool> pool;
+  grt_buffer_t* buf = nullptr;
+  uint64_t addr = 0;
+  size_t size = 0;
+  // All fields below are guarded by `DeviceCachePool::mu`.
+  uint32_t pin_count = 0;
+  bool freed_by_torch = false;
+  bool bypass_cache = false;
+};
+
+struct PendingBlock {
+  std::shared_ptr<CachedBlock> block;
+  uint64_t free_seq = 0;
+};
+
+// Invariant: NEVER invoke any `grt_*` function that can trigger completion reaping /
+// ExternalPin destruction (`grt_context_poll_completed_seq`, `grt_context_sync`,
+// `grt_buffer_alloc`, `grt_buffer_free`, `grt_context_pin_external`) while holding `mu`.
+struct DeviceCachePool {
+  int device_idx = 0;
+  std::mutex mu;
+  bool alive = true;
+  grt_context_t* ctx = nullptr;
+
+  // All blocks currently backing a live Tensor OR pinned by a live GraphExec/in-flight launch.
+  std::map<uint64_t, std::shared_ptr<CachedBlock>> live_by_addr;
+  // Re-usable blocks whose prior GPU uses have already completed on hardware.
+  std::multimap<size_t, std::shared_ptr<CachedBlock>> ready_pool;
+  // Freed blocks waiting for hardware `completed_seq >= free_seq` before moving to `ready_pool`.
+  std::deque<PendingBlock> deferred_queue;
+  // Deduplicates `grt_context_pin_external` per capture session.
+  std::unordered_set<uint64_t> pinned_this_capture;
+
+  size_t ready_bytes = 0;
+  size_t deferred_bytes = 0;
+  uint64_t peak_allocated_bytes = 0;
+  uint64_t peak_reserved_bytes = 0;
+
+  explicit DeviceCachePool(int dev) : device_idx(dev) {}
+
+  std::shared_ptr<CachedBlock> find_containing_locked(uint64_t addr) const {
+    if (addr == 0ull || live_by_addr.empty()) return nullptr;
+    auto it = live_by_addr.upper_bound(addr);
+    if (it == live_by_addr.begin()) return nullptr;
+    --it;
+    const auto& blk = it->second;
+    if (blk && addr >= blk->addr && addr < blk->addr + blk->size) {
+      return blk;
+    }
+    return nullptr;
+  }
+
+  void promote_completed_locked(uint64_t done_seq) {
+    while (!deferred_queue.empty() && deferred_queue.front().free_seq <= done_seq) {
+      auto blk = std::move(deferred_queue.front().block);
+      deferred_queue.pop_front();
+      if (!blk) continue;
+      deferred_bytes = (deferred_bytes >= blk->size) ? (deferred_bytes - blk->size) : 0u;
+      ready_bytes += blk->size;
+      ready_pool.emplace(blk->size, std::move(blk));
+    }
+  }
+
+  void update_peaks_locked(uint64_t hbm_total_ctx) {
+    const uint64_t cached = static_cast<uint64_t>(ready_bytes + deferred_bytes);
+    const uint64_t alloc = (hbm_total_ctx >= cached) ? (hbm_total_ctx - cached) : 0ull;
+    if (alloc > peak_allocated_bytes) peak_allocated_bytes = alloc;
+    if (hbm_total_ctx > peak_reserved_bytes) peak_reserved_bytes = hbm_total_ctx;
+  }
+};
 
 struct CaptureParamRange {
   uint64_t base_addr = 0;
@@ -21,6 +115,7 @@ struct CaptureParamRange {
 
 struct DeviceSlot {
   grt_context_t* ctx = nullptr;
+  std::shared_ptr<DeviceCachePool> pool;
   std::vector<CaptureParamRange> capture_params;
 };
 
@@ -39,13 +134,164 @@ const char* env_or_empty(const char* name) noexcept {
   return v ? v : "";
 }
 
-void gaudi_buffer_deleter(void* opaque) {
-  if (opaque) {
-    grt_buffer_free(static_cast<grt_buffer_t*>(opaque));
+std::shared_ptr<DeviceCachePool> find_device_pool(int device_idx) {
+  std::lock_guard<std::mutex> lk(g_ctx_mu);
+  auto it = g_devices.find(device_idx);
+  return (it != g_devices.end()) ? it->second.pool : nullptr;
+}
+
+std::shared_ptr<DeviceCachePool> find_device_pool_by_ctx(grt_context_t* ctx) {
+  if (!ctx) return nullptr;
+  std::lock_guard<std::mutex> lk(g_ctx_mu);
+  for (const auto& kv : g_devices) {
+    if (kv.second.ctx == ctx) return kv.second.pool;
+  }
+  return nullptr;
+}
+
+std::shared_ptr<DeviceCachePool> get_device_pool(int device_idx, grt_context_t* ctx) {
+  std::lock_guard<std::mutex> lk(g_ctx_mu);
+  auto& slot = g_devices[device_idx];
+  if (!slot.pool) {
+    slot.pool = std::make_shared<DeviceCachePool>(device_idx);
+  }
+  {
+    std::lock_guard<std::mutex> plk(slot.pool->mu);
+    slot.pool->ctx = ctx;
+    slot.pool->alive = true;
+  }
+  return slot.pool;
+}
+
+// Release callback invoked by GaudiRT's `~ExternalPin()` once a captured graph is destroyed
+// (or aborted) AND all in-flight replays of that graph have completed on hardware.
+void release_pinned_block(void* opaque) {
+  auto* sp = static_cast<std::shared_ptr<CachedBlock>*>(opaque);
+  if (!sp) return;
+  std::shared_ptr<CachedBlock> blk = std::move(*sp);
+  delete sp;
+  if (!blk) return;
+
+  auto pool = blk->pool.lock();
+  if (!pool) {
+    if (blk->freed_by_torch && blk->buf != nullptr) {
+      grt_buffer_free(blk->buf);
+      blk->buf = nullptr;
+    }
+    return;
+  }
+
+  grt_buffer_t* to_free = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(pool->mu);
+    if (blk->pin_count > 0u) --blk->pin_count;
+    if (blk->pin_count == 0u && blk->freed_by_torch) {
+      pool->live_by_addr.erase(blk->addr);
+      if (!pool->alive || pool->ctx == nullptr || blk->bypass_cache) {
+        to_free = blk->buf;
+        blk->buf = nullptr;
+      } else {
+        const uint64_t seq = grt_context_last_submit_seq(pool->ctx);
+        pool->deferred_bytes += blk->size;
+        pool->deferred_queue.push_back(PendingBlock{std::move(blk), seq});
+      }
+    }
+  }
+  if (to_free != nullptr) {
+    grt_buffer_free(to_free);
   }
 }
 
-class GaudiAllocator final : public c10::Allocator {
+void cached_block_deleter(void* opaque) {
+  auto* sp = static_cast<std::shared_ptr<CachedBlock>*>(opaque);
+  if (!sp) return;
+  std::shared_ptr<CachedBlock> blk = std::move(*sp);
+  delete sp;
+  if (!blk) return;
+
+  auto pool = blk->pool.lock();
+  if (!pool) {
+    if (blk->buf != nullptr) {
+      grt_buffer_free(blk->buf);
+      blk->buf = nullptr;
+    }
+    return;
+  }
+
+  grt_buffer_t* to_free = nullptr;
+  grt_context_t* pin_ctx = nullptr;
+  uint64_t pin_cap_id = 0ull;
+  std::shared_ptr<CachedBlock> pin_blk;
+
+  {
+    std::lock_guard<std::mutex> lk(pool->mu);
+    if (!pool->alive || pool->ctx == nullptr || blk->bypass_cache) {
+      pool->live_by_addr.erase(blk->addr);
+      to_free = blk->buf;
+      blk->buf = nullptr;
+    } else {
+      blk->freed_by_torch = true;
+      if (blk->pin_count > 0u) {
+        // Pinned by >= 1 live captured GraphExec or in-flight graph replay;
+        // release_pinned_block() will return it to `deferred_queue` when pin_count reaches 0.
+        return;
+      }
+      // Const getters on grt_context_t never reap or invoke callbacks.
+      const uint64_t cap_id = grt_context_capture_id(pool->ctx);
+      if (cap_id != 0ull) {
+        // Freed mid-capture: pin to this capture so neither this capture nor subsequent
+        // Eager allocations / empty_cache() can reuse or unmap this address while the graph lives.
+        blk->pin_count += 1u;
+        pool->pinned_this_capture.insert(blk->addr);
+        pin_ctx = pool->ctx;
+        pin_cap_id = cap_id;
+        pin_blk = blk;
+      } else {
+        pool->live_by_addr.erase(blk->addr);
+        const uint64_t seq = grt_context_last_submit_seq(pool->ctx);
+        pool->deferred_bytes += blk->size;
+        pool->deferred_queue.push_back(PendingBlock{std::move(blk), seq});
+      }
+    }
+  }
+
+  if (to_free != nullptr) {
+    grt_buffer_free(to_free);
+    return;
+  }
+
+  if (pin_ctx != nullptr && pin_blk) {
+    auto* heap_sp = new std::shared_ptr<CachedBlock>(pin_blk);
+    const int32_t rc =
+        grt_context_pin_external(pin_ctx, pin_cap_id, heap_sp, &release_pinned_block);
+    if (rc != GRT_OK) {
+      delete heap_sp;
+      grt_buffer_t* fallback_free = nullptr;
+      {
+        std::lock_guard<std::mutex> lk(pool->mu);
+        if (pin_blk->pin_count > 0u) --pin_blk->pin_count;
+        pool->pinned_this_capture.erase(pin_blk->addr);
+        if (pin_blk->pin_count == 0u) {
+          pool->live_by_addr.erase(pin_blk->addr);
+          fallback_free = pin_blk->buf;
+          pin_blk->buf = nullptr;
+        }
+      }
+      if (fallback_free != nullptr) {
+        grt_buffer_free(fallback_free);
+      }
+    }
+  }
+}
+
+void drain_buffers_unlocked(std::vector<grt_buffer_t*>& bufs) {
+  for (grt_buffer_t* b : bufs) {
+    if (b != nullptr) grt_buffer_free(b);
+  }
+  bufs.clear();
+}
+
+class GaudiCachingAllocator final : public c10::Allocator {
  public:
   c10::DataPtr allocate(size_t n) override {
     const int dev = current_device();
@@ -53,15 +299,105 @@ class GaudiAllocator final : public c10::Allocator {
     if (n == 0u) {
       return c10::DataPtr(nullptr, nullptr, nullptr, device);
     }
+
     grt_context_t* ctx = get_context(dev);
-    grt_buffer_t* buf = nullptr;
-    check_grt(grt_buffer_alloc(ctx, n, &buf), "grt_buffer_alloc");
-    void* ptr = reinterpret_cast<void*>(grt_buffer_addr(buf));
-    return c10::DataPtr(ptr, buf, &gaudi_buffer_deleter, device);
+    auto pool = get_device_pool(dev, ctx);
+    const size_t bucket = round_cache_size(n);
+
+    // 1. Poll hardware completions outside `pool->mu` (prevents any ExternalPin callback deadlock).
+    const uint64_t done_seq = grt_context_poll_completed_seq(ctx);
+
+    std::shared_ptr<CachedBlock> hit;
+    {
+      std::lock_guard<std::mutex> lk(pool->mu);
+      pool->promote_completed_locked(done_seq);
+      auto it = pool->ready_pool.lower_bound(bucket);
+      const size_t max_accept = std::max(bucket * 2u, bucket + 65536u);
+      if (it != pool->ready_pool.end() && it->first <= max_accept) {
+        hit = std::move(it->second);
+        pool->ready_pool.erase(it);
+        pool->ready_bytes = (pool->ready_bytes >= hit->size) ? (pool->ready_bytes - hit->size) : 0u;
+        hit->freed_by_torch = false;
+        pool->live_by_addr[hit->addr] = hit;
+        pool->update_peaks_locked(grt_context_hbm_allocated_bytes(ctx));
+      }
+    }
+
+    if (hit) {
+      void* ptr = reinterpret_cast<void*>(hit->addr);
+      auto* dctx = new std::shared_ptr<CachedBlock>(std::move(hit));
+      return c10::DataPtr(ptr, dctx, &cached_block_deleter, device);
+    }
+
+    // 2. Cache miss -> allocate fresh HBM block (with 2-stage OOM cache-drain retry).
+    grt_buffer_t* raw_buf = nullptr;
+    int32_t rc = grt_buffer_alloc(ctx, bucket, &raw_buf);
+    if (rc != GRT_OK) {
+      // Stage 1: release all ready cached blocks back to driver and retry.
+      std::vector<grt_buffer_t*> to_free;
+      {
+        std::lock_guard<std::mutex> lk(pool->mu);
+        to_free.reserve(pool->ready_pool.size());
+        for (auto& kv : pool->ready_pool) {
+          if (kv.second && kv.second->buf) {
+            to_free.push_back(kv.second->buf);
+            kv.second->buf = nullptr;
+          }
+        }
+        pool->ready_pool.clear();
+        pool->ready_bytes = 0u;
+      }
+      drain_buffers_unlocked(to_free);
+      rc = grt_buffer_alloc(ctx, bucket, &raw_buf);
+    }
+    if (rc != GRT_OK && grt_context_is_capturing(ctx) == 0) {
+      // Stage 2: synchronize Compute Stream to drain all deferred blocks, free them, and retry.
+      (void)grt_context_sync(ctx);
+      std::vector<grt_buffer_t*> to_free;
+      {
+        std::lock_guard<std::mutex> lk(pool->mu);
+        to_free.reserve(pool->ready_pool.size() + pool->deferred_queue.size());
+        for (auto& kv : pool->ready_pool) {
+          if (kv.second && kv.second->buf) {
+            to_free.push_back(kv.second->buf);
+            kv.second->buf = nullptr;
+          }
+        }
+        pool->ready_pool.clear();
+        pool->ready_bytes = 0u;
+        for (auto& pb : pool->deferred_queue) {
+          if (pb.block && pb.block->buf) {
+            to_free.push_back(pb.block->buf);
+            pb.block->buf = nullptr;
+          }
+        }
+        pool->deferred_queue.clear();
+        pool->deferred_bytes = 0u;
+      }
+      drain_buffers_unlocked(to_free);
+      rc = grt_buffer_alloc(ctx, bucket, &raw_buf);
+    }
+    check_grt(rc, "grt_buffer_alloc");
+
+    auto blk = std::make_shared<CachedBlock>();
+    blk->pool = pool;
+    blk->buf = raw_buf;
+    blk->addr = grt_buffer_addr(raw_buf);
+    blk->size = grt_buffer_size(raw_buf);
+
+    {
+      std::lock_guard<std::mutex> lk(pool->mu);
+      pool->live_by_addr[blk->addr] = blk;
+      pool->update_peaks_locked(grt_context_hbm_allocated_bytes(ctx));
+    }
+
+    void* ptr = reinterpret_cast<void*>(blk->addr);
+    auto* dctx = new std::shared_ptr<CachedBlock>(std::move(blk));
+    return c10::DataPtr(ptr, dctx, &cached_block_deleter, device);
   }
 
   c10::DeleterFnPtr raw_deleter() const override {
-    return &gaudi_buffer_deleter;
+    return &cached_block_deleter;
   }
 
   void copy_data(void* dest, const void* src, std::size_t count) const override {
@@ -70,11 +406,11 @@ class GaudiAllocator final : public c10::Allocator {
     check_grt(
         grt_copy_d2d(ctx, reinterpret_cast<uint64_t>(dest),
                      reinterpret_cast<uint64_t>(src), count),
-        "GaudiAllocator::copy_data");
+        "GaudiCachingAllocator::copy_data");
   }
 };
 
-GaudiAllocator g_gaudi_allocator;
+GaudiCachingAllocator g_gaudi_allocator;
 
 struct GaudiDeviceGuardImpl final : public c10::impl::DeviceGuardImplInterface {
   GaudiDeviceGuardImpl() = default;
@@ -191,6 +527,14 @@ grt_context_t* get_context(int device_idx) {
         "grt_context_create");
     slot.ctx = raw;
   }
+  if (!slot.pool) {
+    slot.pool = std::make_shared<DeviceCachePool>(device_idx);
+  }
+  {
+    std::lock_guard<std::mutex> plk(slot.pool->mu);
+    slot.pool->ctx = slot.ctx;
+    slot.pool->alive = true;
+  }
   return slot.ctx;
 }
 
@@ -211,24 +555,259 @@ void borrow_context(int device_idx, grt_context_t* external_ctx) {
   grt_context_t* retained = nullptr;
   check_grt(grt_context_retain(external_ctx, &retained), "grt_context_retain");
   slot.ctx = retained;
+  if (!slot.pool) {
+    slot.pool = std::make_shared<DeviceCachePool>(device_idx);
+  }
+  {
+    std::lock_guard<std::mutex> plk(slot.pool->mu);
+    slot.pool->ctx = slot.ctx;
+    slot.pool->alive = true;
+  }
 }
 
 void shutdown_all_contexts() {
-  std::lock_guard<std::mutex> lk(g_ctx_mu);
-  for (auto& kv : g_devices) {
-    kv.second.capture_params.clear();
-    if (kv.second.ctx) {
-      grt_context_destroy(kv.second.ctx);
+  std::vector<std::pair<grt_context_t*, std::shared_ptr<DeviceCachePool>>> slots;
+  {
+    std::lock_guard<std::mutex> lk(g_ctx_mu);
+    for (auto& kv : g_devices) {
+      kv.second.capture_params.clear();
+      slots.emplace_back(kv.second.ctx, std::move(kv.second.pool));
       kv.second.ctx = nullptr;
     }
+    g_devices.clear();
   }
-  g_devices.clear();
+  for (auto& [ctx, pool] : slots) {
+    if (ctx != nullptr) {
+      (void)grt_context_sync(ctx);
+    }
+    std::vector<grt_buffer_t*> to_free;
+    if (pool) {
+      std::lock_guard<std::mutex> plk(pool->mu);
+      pool->alive = false;
+      pool->ctx = nullptr;
+      pool->pinned_this_capture.clear();
+      for (auto& kv : pool->ready_pool) {
+        if (kv.second && kv.second->buf) {
+          to_free.push_back(kv.second->buf);
+          kv.second->buf = nullptr;
+        }
+      }
+      pool->ready_pool.clear();
+      pool->ready_bytes = 0u;
+      for (auto& pb : pool->deferred_queue) {
+        if (pb.block && pb.block->buf) {
+          to_free.push_back(pb.block->buf);
+          pb.block->buf = nullptr;
+        }
+      }
+      pool->deferred_queue.clear();
+      pool->deferred_bytes = 0u;
+    }
+    drain_buffers_unlocked(to_free);
+    if (ctx != nullptr) {
+      grt_context_destroy(ctx);
+    }
+  }
 }
 
 void synchronize_device(int device_idx) {
   if (grt_context_t* ctx = find_context(device_idx)) {
     check_grt(grt_context_sync(ctx), "grt_context_sync");
   }
+}
+
+bool is_device_initialized(int device_idx) {
+  std::lock_guard<std::mutex> lk(g_ctx_mu);
+  if (device_idx < 0) {
+    for (const auto& kv : g_devices) {
+      if (kv.second.ctx != nullptr) return true;
+    }
+    return false;
+  }
+  auto it = g_devices.find(device_idx);
+  return it != g_devices.end() && it->second.ctx != nullptr;
+}
+
+void empty_cache(int device_idx) {
+  grt_context_t* ctx = find_context(device_idx);
+  auto pool = find_device_pool(device_idx);
+  if (!ctx || !pool) return;
+
+  const bool capturing = (grt_context_is_capturing(ctx) == 1);
+  if (!capturing) {
+    bool has_deferred = false;
+    {
+      std::lock_guard<std::mutex> lk(pool->mu);
+      has_deferred = !pool->deferred_queue.empty();
+    }
+    if (has_deferred) {
+      check_grt(grt_context_sync(ctx), "empty_cache grt_context_sync");
+    } else {
+      (void)grt_context_poll_completed_seq(ctx);
+    }
+  }
+
+  std::vector<grt_buffer_t*> to_free;
+  {
+    std::lock_guard<std::mutex> lk(pool->mu);
+    to_free.reserve(pool->ready_pool.size() + (capturing ? 0u : pool->deferred_queue.size()));
+    for (auto& kv : pool->ready_pool) {
+      if (kv.second && kv.second->buf) {
+        to_free.push_back(kv.second->buf);
+        kv.second->buf = nullptr;
+      }
+    }
+    pool->ready_pool.clear();
+    pool->ready_bytes = 0u;
+    if (!capturing) {
+      for (auto& pb : pool->deferred_queue) {
+        if (pb.block && pb.block->buf) {
+          to_free.push_back(pb.block->buf);
+          pb.block->buf = nullptr;
+        }
+      }
+      pool->deferred_queue.clear();
+      pool->deferred_bytes = 0u;
+    }
+  }
+  drain_buffers_unlocked(to_free);
+  (void)grt_context_poll_completed_seq(ctx);
+}
+
+std::pair<uint64_t, uint64_t> mem_get_info(int device_idx) {
+  grt_context_t* ctx = get_context(device_idx);
+  uint64_t free_b = 0ull, total_b = 0ull;
+  check_grt(grt_context_hbm_mem_info(ctx, &free_b, &total_b), "grt_context_hbm_mem_info");
+  return {free_b, total_b};
+}
+
+uint64_t memory_reserved(int device_idx) {
+  grt_context_t* ctx = find_context(device_idx);
+  if (!ctx) return 0ull;
+  (void)grt_context_poll_completed_seq(ctx);
+  const uint64_t res = grt_context_hbm_allocated_bytes(ctx);
+  if (auto pool = find_device_pool(device_idx)) {
+    std::lock_guard<std::mutex> lk(pool->mu);
+    pool->update_peaks_locked(res);
+  }
+  return res;
+}
+
+uint64_t memory_allocated(int device_idx) {
+  grt_context_t* ctx = find_context(device_idx);
+  if (!ctx) return 0ull;
+  (void)grt_context_poll_completed_seq(ctx);
+  const uint64_t res = grt_context_hbm_allocated_bytes(ctx);
+  uint64_t cached = 0ull;
+  if (auto pool = find_device_pool(device_idx)) {
+    std::lock_guard<std::mutex> lk(pool->mu);
+    pool->update_peaks_locked(res);
+    cached = static_cast<uint64_t>(pool->ready_bytes + pool->deferred_bytes);
+  }
+  return (res >= cached) ? (res - cached) : 0ull;
+}
+
+uint64_t max_memory_allocated(int device_idx) {
+  grt_context_t* ctx = find_context(device_idx);
+  if (!ctx) return 0ull;
+  (void)grt_context_poll_completed_seq(ctx);
+  const uint64_t res = grt_context_hbm_allocated_bytes(ctx);
+  if (auto pool = find_device_pool(device_idx)) {
+    std::lock_guard<std::mutex> lk(pool->mu);
+    pool->update_peaks_locked(res);
+    return pool->peak_allocated_bytes;
+  }
+  return grt_context_hbm_peak_bytes(ctx);
+}
+
+uint64_t max_memory_reserved(int device_idx) {
+  grt_context_t* ctx = find_context(device_idx);
+  if (!ctx) return 0ull;
+  (void)grt_context_poll_completed_seq(ctx);
+  const uint64_t res = grt_context_hbm_allocated_bytes(ctx);
+  if (auto pool = find_device_pool(device_idx)) {
+    std::lock_guard<std::mutex> lk(pool->mu);
+    pool->update_peaks_locked(res);
+    return pool->peak_reserved_bytes;
+  }
+  return grt_context_hbm_peak_bytes(ctx);
+}
+
+void reset_peak_memory_stats(int device_idx) {
+  grt_context_t* ctx = find_context(device_idx);
+  auto pool = find_device_pool(device_idx);
+  if (!ctx || !pool) return;
+  (void)grt_context_poll_completed_seq(ctx);
+  const uint64_t res = grt_context_hbm_allocated_bytes(ctx);
+  std::lock_guard<std::mutex> lk(pool->mu);
+  const uint64_t cached = static_cast<uint64_t>(pool->ready_bytes + pool->deferred_bytes);
+  pool->peak_reserved_bytes = res;
+  pool->peak_allocated_bytes = (res >= cached) ? (res - cached) : 0ull;
+}
+
+static void pin_addr_with_pool(grt_context_t* ctx,
+                               const std::shared_ptr<DeviceCachePool>& pool,
+                               uint64_t addr) {
+  if (!ctx || !pool || addr == 0ull) return;
+  const uint64_t cap_id = grt_context_capture_id(ctx);
+  if (cap_id == 0ull) return;
+
+  std::shared_ptr<CachedBlock> blk;
+  {
+    std::lock_guard<std::mutex> lk(pool->mu);
+    blk = pool->find_containing_locked(addr);
+    if (!blk || blk->bypass_cache) return;
+    if (!pool->pinned_this_capture.insert(blk->addr).second) return;
+    blk->pin_count += 1u;
+  }
+
+  auto* heap_sp = new std::shared_ptr<CachedBlock>(blk);
+  const int32_t rc =
+      grt_context_pin_external(ctx, cap_id, heap_sp, &release_pinned_block);
+  if (rc != GRT_OK) {
+    delete heap_sp;
+    std::lock_guard<std::mutex> lk(pool->mu);
+    if (blk->pin_count > 0u) --blk->pin_count;
+    pool->pinned_this_capture.erase(blk->addr);
+    check_grt(rc, "grt_context_pin_external");
+  }
+}
+
+void pin_addr_for_capture(int device_idx, uint64_t addr) {
+  if (addr == 0ull) return;
+  grt_context_t* ctx = find_context(device_idx);
+  auto pool = find_device_pool(device_idx);
+  pin_addr_with_pool(ctx, pool, addr);
+}
+
+void mark_block_bypass_cache(int device_idx, uint64_t addr) {
+  if (addr == 0ull) return;
+  auto pool = find_device_pool(device_idx);
+  if (!pool) return;
+  std::lock_guard<std::mutex> lk(pool->mu);
+  if (auto blk = pool->find_containing_locked(addr)) {
+    blk->bypass_cache = true;
+  }
+}
+
+void acquire_patch_pin(int device_idx,
+                       uint64_t addr,
+                       void** out_opaque,
+                       grt_release_fn_t* out_release_fn) {
+  *out_opaque = nullptr;
+  *out_release_fn = nullptr;
+  if (addr == 0ull) return;
+  auto pool = find_device_pool(device_idx);
+  if (!pool) return;
+  std::shared_ptr<CachedBlock> blk;
+  {
+    std::lock_guard<std::mutex> lk(pool->mu);
+    blk = pool->find_containing_locked(addr);
+    if (!blk || blk->bypass_cache) return;
+    blk->pin_count += 1u;
+  }
+  *out_opaque = new std::shared_ptr<CachedBlock>(std::move(blk));
+  *out_release_fn = &release_pinned_block;
 }
 
 grt_addr_t register_capture_param(int device_idx, const at::Tensor& proto) {
@@ -241,10 +820,12 @@ grt_addr_t register_capture_param(int device_idx, const at::Tensor& proto) {
 
   grt_addr_t param{};
   check_grt(grt_capture_param_addr(ctx, base, &param), "grt_capture_param_addr");
+  // Pin proto's cached block to the capture so the initial default binding cannot be recycled
+  // even if the user never rebinds this PatchSlot before dropping `proto`.
+  pin_addr_for_capture(device_idx, base);
 
   std::lock_guard<std::mutex> lk(g_ctx_mu);
   auto& vec = g_devices[device_idx].capture_params;
-  // Ensure distinct prototype ranges don't silently shadow each other during capture.
   for (const auto& existing : vec) {
     const uint64_t e0 = existing.base_addr;
     const uint64_t e1 = e0 + existing.size;
@@ -257,10 +838,18 @@ grt_addr_t register_capture_param(int device_idx, const at::Tensor& proto) {
 }
 
 void clear_capture_params(int device_idx) {
-  std::lock_guard<std::mutex> lk(g_ctx_mu);
-  auto it = g_devices.find(device_idx);
-  if (it != g_devices.end()) {
-    it->second.capture_params.clear();
+  std::shared_ptr<DeviceCachePool> pool;
+  {
+    std::lock_guard<std::mutex> lk(g_ctx_mu);
+    auto it = g_devices.find(device_idx);
+    if (it != g_devices.end()) {
+      it->second.capture_params.clear();
+      pool = it->second.pool;
+    }
+  }
+  if (pool) {
+    std::lock_guard<std::mutex> plk(pool->mu);
+    pool->pinned_this_capture.clear();
   }
 }
 
@@ -314,6 +903,7 @@ gaudirt::DType to_gaudirt_dtype(at::ScalarType st, const char* op_name) {
     case at::kInt:
       return gaudirt::DType::INT32;
     case at::kByte:
+    case at::kBool:
       return gaudirt::DType::UINT8;
     case at::kFloat8_e4m3fn:
       return gaudirt::DType::FP8_143;
@@ -328,15 +918,27 @@ void track_op(grt_context_t* ctx,
               const std::vector<TensorSpan>& reads,
               const std::vector<TensorSpan>& writes,
               size_t op_sram_bytes) {
+  const bool capturing = (grt_context_is_capturing(ctx) == 1);
+  std::shared_ptr<DeviceCachePool> pool = capturing ? find_device_pool_by_ctx(ctx) : nullptr;
   std::vector<grt_operand_span_t> r;
   std::vector<grt_operand_span_t> w;
   r.reserve(reads.size());
   w.reserve(writes.size());
   for (const auto& s : reads) {
-    if (s.bytes > 0u) r.push_back(grt_operand_span_t{s.addr, s.bytes});
+    if (s.bytes > 0u) {
+      r.push_back(grt_operand_span_t{s.addr, s.bytes});
+      if (capturing && pool && s.addr.patch_id == 0u && s.addr.addr != 0ull) {
+        pin_addr_with_pool(ctx, pool, s.addr.addr);
+      }
+    }
   }
   for (const auto& s : writes) {
-    if (s.bytes > 0u) w.push_back(grt_operand_span_t{s.addr, s.bytes});
+    if (s.bytes > 0u) {
+      w.push_back(grt_operand_span_t{s.addr, s.bytes});
+      if (capturing && pool && s.addr.patch_id == 0u && s.addr.addr != 0ull) {
+        pin_addr_with_pool(ctx, pool, s.addr.addr);
+      }
+    }
   }
   check_grt(
       grt_context_track_op(ctx, r.data(), r.size(), w.data(), w.size(), op_sram_bytes),

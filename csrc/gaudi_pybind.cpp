@@ -171,15 +171,39 @@ PYBIND11_MODULE(_C, m) {
   }, py::arg("device") = -1);
 
   m.def("memory_allocated", [](int dev) -> uint64_t {
-    grt_context_t* ctx = find_context(resolve_dev(dev));
-    if (!ctx) return 0ull;
-    (void)grt_context_poll_completed_seq(ctx);
-    return grt_context_hbm_allocated_bytes(ctx);
+    return memory_allocated(resolve_dev(dev));
   }, py::arg("device") = -1);
 
   m.def("max_memory_allocated", [](int dev) -> uint64_t {
-    grt_context_t* ctx = find_context(resolve_dev(dev));
-    return ctx ? grt_context_hbm_peak_bytes(ctx) : 0ull;
+    return max_memory_allocated(resolve_dev(dev));
+  }, py::arg("device") = -1);
+
+  m.def("memory_reserved", [](int dev) -> uint64_t {
+    return memory_reserved(resolve_dev(dev));
+  }, py::arg("device") = -1);
+
+  m.def("max_memory_reserved", [](int dev) -> uint64_t {
+    return max_memory_reserved(resolve_dev(dev));
+  }, py::arg("device") = -1);
+
+  m.def("reset_peak_memory_stats", [](int dev) {
+    reset_peak_memory_stats(resolve_dev(dev));
+  }, py::arg("device") = -1);
+
+  m.def("empty_cache", [](int dev) {
+    const int d = resolve_dev(dev);
+    py::gil_scoped_release nogil;
+    empty_cache(d);
+  }, py::arg("device") = -1);
+
+  m.def("mem_get_info", [](int dev) -> std::pair<uint64_t, uint64_t> {
+    const int d = resolve_dev(dev);
+    py::gil_scoped_release nogil;
+    return mem_get_info(d);
+  }, py::arg("device") = -1);
+
+  m.def("is_initialized", [](int dev) -> bool {
+    return is_device_initialized(dev);
   }, py::arg("device") = -1);
 
   m.def("is_capturing", [](int dev) -> bool {
@@ -206,6 +230,14 @@ PYBIND11_MODULE(_C, m) {
   m.def("sram_used", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
   m.def("memory_allocated", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
   m.def("max_memory_allocated", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
+  m.def("memory_reserved", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
+  m.def("max_memory_reserved", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
+  m.def("reset_peak_memory_stats", [](int) {}, py::arg("device") = -1);
+  m.def("empty_cache", [](int) {}, py::arg("device") = -1);
+  m.def("mem_get_info", [](int) -> std::pair<uint64_t, uint64_t> {
+    throw_no_device("mem_get_info");
+  }, py::arg("device") = -1);
+  m.def("is_initialized", [](int) -> bool { return false; }, py::arg("device") = -1);
   m.def("is_capturing", [](int) -> bool { return false; }, py::arg("device") = -1);
 #endif
 
@@ -313,12 +345,18 @@ PYBIND11_MODULE(_C, m) {
                 "graph_set_tensor: tensor must be contiguous on 'gaudi' device");
     grt_addr_t p{std::get<0>(param_tup), std::get<1>(param_tup),
                  std::get<2>(param_tup), std::get<3>(param_tup)};
-    check_grt(
-        grt_graph_set_addr_checked(
-            reinterpret_cast<grt_graph_t*>(g_ptr), p,
-            reinterpret_cast<uint64_t>(tensor.data_ptr()),
-            tensor_nbytes(tensor), nullptr, nullptr),
-        "grt_graph_set_addr_checked");
+    const int dev = static_cast<int>(tensor.device().index());
+    const uint64_t addr = reinterpret_cast<uint64_t>(tensor.data_ptr());
+    void* pin_opaque = nullptr;
+    grt_release_fn_t pin_release = nullptr;
+    acquire_patch_pin(dev, addr, &pin_opaque, &pin_release);
+    const int32_t rc = grt_graph_set_addr_checked(
+        reinterpret_cast<grt_graph_t*>(g_ptr), p, addr,
+        tensor_nbytes(tensor), pin_opaque, pin_release);
+    if (rc != GRT_OK && pin_release != nullptr) {
+      pin_release(pin_opaque);
+    }
+    check_grt(rc, "grt_graph_set_addr_checked");
   });
 
   m.def("graph_launch", [](int dev, uint64_t g_ptr) {

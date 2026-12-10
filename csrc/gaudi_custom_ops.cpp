@@ -1359,6 +1359,134 @@ at::Tensor& fp8_mlp_sram_out_impl(const at::Tensor& x,
   track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, sram.remaining());
   return out;
 }
+
+at::Tensor& row_gather_out_impl(const at::Tensor& src,
+                                const at::Tensor& indices,
+                                at::Tensor& out,
+                                bool skip_negative,
+                                int64_t src_col_stride,
+                                int64_t rshift_i32) {
+  const int dev = require_gaudi_device(src, "row_gather_out src");
+  require_gaudi_device(indices, "row_gather_out indices", dev);
+  require_gaudi_device(out, "row_gather_out out", dev);
+  TORCH_CHECK(src.dim() >= 1 && indices.dim() == 1 && out.dim() == src.dim(),
+              "gaudi::row_gather_out: expected >=1D src/out of matching rank and 1D indices");
+  TORCH_CHECK(src.is_contiguous() && indices.is_contiguous() && out.is_contiguous(),
+              "gaudi::row_gather_out: contiguous tensors required");
+  TORCH_CHECK(indices.scalar_type() == at::kInt || indices.scalar_type() == at::kLong,
+              "gaudi::row_gather_out: indices must be int32 or int64");
+  TORCH_CHECK(src.scalar_type() == out.scalar_type(),
+              "gaudi::row_gather_out: src and out must share dtype");
+  TORCH_CHECK(out.size(0) == indices.size(0),
+              "gaudi::row_gather_out: out.size(0) must match indices.size(0)");
+  TORCH_CHECK(src_col_stride >= 1 && rshift_i32 >= 0 && rshift_i32 < 32,
+              "gaudi::row_gather_out: invalid src_col_stride or rshift_i32");
+
+  const uint32_t num_out_rows = static_cast<uint32_t>(out.size(0));
+  const uint32_t num_src_rows = static_cast<uint32_t>(src.size(0));
+  if (num_out_rows == 0u || out.numel() == 0) return out;
+  TORCH_CHECK(num_src_rows > 0u, "gaudi::row_gather_out: empty src");
+
+  const int64_t src_row_stride64 = src.numel() / static_cast<int64_t>(num_src_rows);
+  const int64_t out_row_elems64 = out.numel() / static_cast<int64_t>(num_out_rows);
+  TORCH_CHECK(out_row_elems64 > 0 &&
+                  (out_row_elems64 - 1) * src_col_stride < src_row_stride64,
+              "gaudi::row_gather_out: strided gather exceeds src row stride (",
+              out_row_elems64, " * ", src_col_stride, " vs ", src_row_stride64, ")");
+
+  gaudirt::DType dt = gaudirt::DType::BF16;
+  uint32_t eff_row_elems = static_cast<uint32_t>(out_row_elems64);
+  uint32_t eff_src_stride = static_cast<uint32_t>(src_row_stride64);
+  if (src.scalar_type() == at::kLong) {
+    TORCH_CHECK(src_col_stride == 1 && rshift_i32 == 0,
+                "gaudi::row_gather_out: strided/shifted gather requires int32");
+    dt = gaudirt::DType::INT32;
+    eff_row_elems *= 2u;
+    eff_src_stride *= 2u;
+  } else {
+    dt = to_gaudirt_dtype(src.scalar_type(), "gaudi::row_gather_out");
+  }
+
+  grt_context_t* ctx = get_context(dev);
+  const grt_addr_t sa = resolve_tensor_addr(dev, src);
+  const grt_addr_t ia = resolve_tensor_addr(dev, indices);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  gaudirt::ops::row_gather(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(sa),
+      gaudirt::capi::to_addr_ref(ia),
+      gaudirt::capi::to_addr_ref(oa),
+      num_out_rows, num_src_rows, eff_row_elems, dt,
+      indices.scalar_type() == at::kLong,
+      skip_negative,
+      static_cast<uint32_t>(src_col_stride),
+      eff_src_stride,
+      static_cast<uint32_t>(rshift_i32));
+  track_op(ctx,
+           {{sa, tensor_nbytes(src)}, {ia, tensor_nbytes(indices)}},
+           {{oa, tensor_nbytes(out)}});
+  return out;
+}
+
+at::Tensor& row_scatter_inplace_impl(const std::optional<at::Tensor>& src_opt,
+                                     const at::Tensor& indices,
+                                     at::Tensor& dst,
+                                     bool fill_zero) {
+  const int dev = require_gaudi_device(dst, "row_scatter_ dst");
+  require_gaudi_device(indices, "row_scatter_ indices", dev);
+  TORCH_CHECK(dst.dim() >= 1 && indices.dim() == 1,
+              "gaudi::row_scatter_: expected >=1D dst and 1D indices");
+  TORCH_CHECK(dst.is_contiguous() && indices.is_contiguous(),
+              "gaudi::row_scatter_: contiguous tensors required");
+  TORCH_CHECK(indices.scalar_type() == at::kInt || indices.scalar_type() == at::kLong,
+              "gaudi::row_scatter_: indices must be int32 or int64");
+
+  const uint32_t num_in_rows = static_cast<uint32_t>(indices.size(0));
+  const uint32_t num_dst_rows = static_cast<uint32_t>(dst.size(0));
+  if (num_in_rows == 0u || dst.numel() == 0) return dst;
+  TORCH_CHECK(num_dst_rows > 0u, "gaudi::row_scatter_: empty dst");
+  const int64_t row_elems64 = dst.numel() / static_cast<int64_t>(num_dst_rows);
+
+  grt_addr_t sa{};
+  size_t s_nb = 0u;
+  if (!fill_zero) {
+    TORCH_CHECK(src_opt.has_value() && src_opt->defined(),
+                "gaudi::row_scatter_: src tensor required when fill_zero=False");
+    const at::Tensor& src = *src_opt;
+    require_gaudi_device(src, "row_scatter_ src", dev);
+    TORCH_CHECK(src.is_contiguous() && src.scalar_type() == dst.scalar_type() &&
+                    src.size(0) == indices.size(0) &&
+                    src.numel() == static_cast<int64_t>(num_in_rows) * row_elems64,
+                "gaudi::row_scatter_: src shape/dtype mismatch");
+    sa = resolve_tensor_addr(dev, src);
+    s_nb = tensor_nbytes(src);
+  }
+
+  gaudirt::DType dt = gaudirt::DType::BF16;
+  uint32_t eff_row_elems = static_cast<uint32_t>(row_elems64);
+  if (dst.scalar_type() == at::kLong) {
+    dt = gaudirt::DType::INT32;
+    eff_row_elems *= 2u;
+  } else {
+    dt = to_gaudirt_dtype(dst.scalar_type(), "gaudi::row_scatter_");
+  }
+
+  grt_context_t* ctx = get_context(dev);
+  const grt_addr_t ia = resolve_tensor_addr(dev, indices);
+  const grt_addr_t da = resolve_tensor_addr(dev, dst);
+  gaudirt::ops::row_scatter(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      fill_zero ? gaudirt::AddrRef{} : gaudirt::capi::to_addr_ref(sa),
+      gaudirt::capi::to_addr_ref(ia),
+      gaudirt::capi::to_addr_ref(da),
+      num_in_rows, num_dst_rows, eff_row_elems, dt,
+      indices.scalar_type() == at::kLong, fill_zero);
+
+  std::vector<TensorSpan> reads = {{ia, tensor_nbytes(indices)}};
+  if (!fill_zero && s_nb > 0u) reads.push_back({sa, s_nb});
+  track_op(ctx, reads, {{da, tensor_nbytes(dst)}});
+  return dst;
+}
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
 
 // -----------------------------------------------------------------------------
@@ -1467,6 +1595,14 @@ at::Tensor& fp8_mlp_sram_out_meta(const at::Tensor&, const at::Tensor&, const at
                                   double, double, double) {
   return out;
 }
+at::Tensor& row_gather_out_meta(const at::Tensor&, const at::Tensor&, at::Tensor& out,
+                                bool, int64_t, int64_t) {
+  return out;
+}
+at::Tensor& row_scatter_inplace_meta(const std::optional<at::Tensor>&, const at::Tensor&,
+                                     at::Tensor& dst, bool) {
+  return dst;
+}
 
 }  // namespace
 
@@ -1496,6 +1632,8 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("fp8_row_quant_out(Tensor x, Tensor(f!) out_fp8, Tensor(s!) out_scale, float fp8_max=240.0) -> (Tensor, Tensor)");
   m.def("fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, float fp8_max=240.0) -> Tensor(o!)");
   m.def("fp8_mlp_sram_out(Tensor x, Tensor gamma, Tensor w_gate_up_fp8, Tensor w_gate_up_scale, Tensor w_down_fp8, Tensor w_down_scale, Tensor(o!) out, Tensor? residual=None, float eps=1e-6, float weight_offset=0.0, float fp8_max=240.0) -> Tensor(o!)");
+  m.def("row_gather_out(Tensor src, Tensor indices, Tensor(o!) out, bool skip_negative=False, int src_col_stride=1, int rshift_i32=0) -> Tensor(o!)");
+  m.def("row_scatter_(Tensor? src, Tensor indices, Tensor(d!) dst, bool fill_zero=False) -> Tensor(d!)");
 }
 
 #if TORCH_GAUDIRT_WITH_DEVICE
@@ -1525,6 +1663,8 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("fp8_row_quant_out", TORCH_FN(fp8_row_quant_out_impl));
   m.impl("fp8_linear_out", TORCH_FN(fp8_linear_out_impl));
   m.impl("fp8_mlp_sram_out", TORCH_FN(fp8_mlp_sram_out_impl));
+  m.impl("row_gather_out", TORCH_FN(row_gather_out_impl));
+  m.impl("row_scatter_", TORCH_FN(row_scatter_inplace_impl));
 }
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
 
@@ -1554,6 +1694,8 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("fp8_row_quant_out", TORCH_FN(fp8_row_quant_out_meta));
   m.impl("fp8_linear_out", TORCH_FN(fp8_linear_out_meta));
   m.impl("fp8_mlp_sram_out", TORCH_FN(fp8_mlp_sram_out_meta));
+  m.impl("row_gather_out", TORCH_FN(row_gather_out_meta));
+  m.impl("row_scatter_", TORCH_FN(row_scatter_inplace_meta));
 }
 
 }  // namespace torch_gaudirt

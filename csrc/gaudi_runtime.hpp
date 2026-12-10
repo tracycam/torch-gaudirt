@@ -43,6 +43,28 @@ void shutdown_all_contexts();
 // Synchronizes `device_idx` if initialized.
 void synchronize_device(int device_idx);
 
+// Device HBM & Caching Allocator telemetry / control.
+bool is_device_initialized(int device_idx);
+void empty_cache(int device_idx);
+std::pair<uint64_t, uint64_t> mem_get_info(int device_idx);
+uint64_t memory_allocated(int device_idx);
+uint64_t max_memory_allocated(int device_idx);
+uint64_t memory_reserved(int device_idx);
+uint64_t max_memory_reserved(int device_idx);
+void reset_peak_memory_stats(int device_idx);
+
+// Pins a cached HBM block to the active capture (no-op if not capturing or not a cached block).
+void pin_addr_for_capture(int device_idx, uint64_t addr);
+// Marks a cached block non-cacheable (bypass pool on free) when explicitly RDMA-registered.
+void mark_block_bypass_cache(int device_idx, uint64_t addr);
+// Acquires an optional external pin token `(opaque, release_fn)` for binding a tensor to a
+// GraphExec PatchSlot via `grt_graph_set_addr_checked` so cached blocks cannot be recycled
+// while bound to the slot or referenced by in-flight graph replays.
+void acquire_patch_pin(int device_idx,
+                       uint64_t addr,
+                       void** out_opaque,
+                       grt_release_fn_t* out_release_fn);
+
 // Capture-time tensor PatchParam registration: maps `[base_addr, base_addr + nbytes)` to a
 // `grt_addr_t` PatchSlot so ordinary PyTorch tensors/slices transparently emit hot-patchable ops.
 grt_addr_t register_capture_param(int device_idx, const at::Tensor& proto);

@@ -5,12 +5,11 @@ Runs a complete real-checkpoint 64-layer Qwen3.5 Hybrid model (48 GatedDeltaNet 
 Attention layers + 16 Full-Attention Paged-KV layers + 64 SwiGLU MLPs + 248K Embedding/LM-Head
 + 48 MiB SRAM Argmax) end-to-end on Gaudi2 using ONLY `torch-gaudirt` + `GaudiRT`:
   - ZERO Synapse, ZERO HCL, ZERO TPCFuser, ZERO host-side attention planning.
-  - ZERO hidden collective staging (strict `torch.distributed(backend="gaudi")` +
-    `torch.gaudi.empty_comm()` zero-copy symmetric allocator).
+  - ZERO hidden collective staging (standard `torch.distributed(backend="gaudi")` on
+    ordinary `torch.empty` tensors via Direct-Inbox <=64 KiB and SHM-VA >64 KiB).
   - ZERO graph recompiles across 32 consecutive autoregressive Decode tokens:
-    * TP=1 captures ALL 64 layers + Embedding + LM-Head + Argmax into ONE single `torch.gaudi.graph`!
-    * TP=2 / TP=4 captures 16x 4-layer hybrid blocks + head graph with `dist.all_reduce` &
-      `dist.all_gather_into_tensor` inside captured graphs.
+    * TP=1, TP=2, AND TP=4 ALL capture ALL 64 layers + Embedding + LM-Head + Argmax
+      (+ 129 TP collectives on TP>1) into ONE SINGLE `torch.gaudi.graph`!
 
 Set `GAUDI_REAL_QWEN35_MODEL_DIR=/path/to/qwen3_5_checkpoint` to run.
 """
@@ -250,18 +249,17 @@ class GaudiQwen35Runner:
                 self.k_caches[i] = torch.zeros((self.max_pages, self.Hkv_loc, page_size, self.D), dtype=torch.bfloat16, device=self.dev)
                 self.v_caches[i] = torch.zeros((self.max_pages, self.Hkv_loc, page_size, self.D), dtype=torch.bfloat16, device=self.dev)
 
-        # Shared activation scratch buffers (zero-copy collectively registered comm buffers when TP > 1!)
+        # Shared activation scratch buffers (ordinary `torch.empty` tensors — zero `empty_comm` needed!)
         self.max_t = 128
         self.hidden = torch.empty((self.max_t, self.H), dtype=torch.bfloat16, device=self.dev)
         self.normed = torch.empty((self.max_t, self.H), dtype=torch.bfloat16, device=self.dev)
-        if tp_size > 1:
-            self.proj_out = torch.gaudi.empty_comm(None, (self.max_t, self.H), dtype=torch.bfloat16)
-            self.logits_loc = torch.gaudi.empty_comm(None, (1, self.V_loc), dtype=torch.bfloat16)
-            self.logits_full = torch.gaudi.empty_comm(None, (tp_size, 1, self.V_loc), dtype=torch.bfloat16)
-        else:
-            self.proj_out = torch.empty((self.max_t, self.H), dtype=torch.bfloat16, device=self.dev)
-            self.logits_loc = torch.empty((1, self.V), dtype=torch.bfloat16, device=self.dev)
-            self.logits_full = self.logits_loc
+        self.proj_out = torch.empty((self.max_t, self.H), dtype=torch.bfloat16, device=self.dev)
+        self.logits_loc = torch.empty((1, self.V_loc), dtype=torch.bfloat16, device=self.dev)
+        self.logits_full = (
+            torch.empty((tp_size, 1, self.V_loc), dtype=torch.bfloat16, device=self.dev)
+            if tp_size > 1
+            else self.logits_loc
+        )
 
         # Linear attention scratch (power-of-2 aligned [QKV, Z] + [A, B])
         self.lin_qkvz = torch.empty((self.max_t, self.conv_dim_loc + self.vd_loc), dtype=torch.bfloat16, device=self.dev)
@@ -473,42 +471,18 @@ class GaudiQwen35Runner:
         return self.layers[layer_idx + 1].input_ln if (layer_idx + 1 < self.num_layers) else self.final_norm
 
     def _capture_decode_graphs(self) -> None:
-        # TP=1: ALL 64 layers + Embedding + LM-Head + Argmax fit in ONE single GraphExec!
-        # TP>1: 4 layers per composite GraphExec (8 AllReduces <= kMaxCompositeCommSteps=8) + Head Graph!
-        if self.tp_size == 1:
-            with torch.gaudi.graph(device=self.mod_id) as g_all:
-                torch.ops.gaudi.embedding_out(self.embed_w, self.tok_dev, self.hidden[:1])
-                torch.ops.gaudi.rms_norm_out(self.hidden[:1], self.layers[0].input_ln, self.normed[:1], self.eps, 1.0)
-                for layer in self.layers:
-                    self._emit_layer(
-                        layer, self._next_ln(layer.layer_idx), 1, True, self.pos_dec, self.slot_dec,
-                        self.qsl_dec, self.has_init_one, self.kv_bucket_len,
-                    )
-                self._emit_head(1)
-            self.decode_graphs = [g_all]
-            return
-
-        # TP > 1: chunked composite graphs (4 layers/graph = 1 Qwen3.5 hybrid block of 3 Linear + 1 Full)
-        graphs = []
-        with torch.gaudi.graph(device=self.mod_id) as g_emb:
+        # TP=1, TP=2, AND TP=4 ALL capture ALL 64 layers + Embedding + LM-Head + Argmax
+        # (+ 128 AllReduces + 1 AllGather on TP>1) into ONE SINGLE composite GraphExec!
+        with torch.gaudi.graph(device=self.mod_id) as g_all:
             torch.ops.gaudi.embedding_out(self.embed_w, self.tok_dev, self.hidden[:1])
             torch.ops.gaudi.rms_norm_out(self.hidden[:1], self.layers[0].input_ln, self.normed[:1], self.eps, 1.0)
-        graphs.append(g_emb)
-
-        chunk = 4
-        for start in range(0, self.num_layers, chunk):
-            with torch.gaudi.graph(device=self.mod_id) as g_blk:
-                for layer in self.layers[start : start + chunk]:
-                    self._emit_layer(
-                        layer, self._next_ln(layer.layer_idx), 1, True, self.pos_dec, self.slot_dec,
-                        self.qsl_dec, self.has_init_one, self.kv_bucket_len,
-                    )
-            graphs.append(g_blk)
-
-        with torch.gaudi.graph(device=self.mod_id) as g_head:
+            for layer in self.layers:
+                self._emit_layer(
+                    layer, self._next_ln(layer.layer_idx), 1, True, self.pos_dec, self.slot_dec,
+                    self.qsl_dec, self.has_init_one, self.kv_bucket_len,
+                )
             self._emit_head(1)
-        graphs.append(g_head)
-        self.decode_graphs = graphs
+        self.decode_graphs = [g_all]
 
     def prefill(self, prompt_ids: List[int]) -> int:
         t = len(prompt_ids)
@@ -708,9 +682,17 @@ def test_real_qwen35_27b_full_64_layer_e2e_tp1_tp2_tp4():
     prompt_ids = tok.encode(prompt)
     gen_tokens = 32
 
+    raw_mods = os.environ.get("GAUDI_TEST_MODULES", "").strip()
+    if raw_mods:
+        all_mods = [int(x) for x in raw_mods.split(",") if x.strip()]
+    else:
+        all_mods = [2, 3, 4, 5]
+    tp_configs = [(1, all_mods[:1]), (2, all_mods[:2]), (4, all_mods[:4])]
+
     results: Dict[int, Dict[str, Any]] = {}
-    for tp, mods in [(1, [2]), (2, [2, 3]), (4, [2, 3, 4, 5])]:
+    for tp, mods in tp_configs:
         res = _run_tp_config(model_dir, mods, prompt_ids, gen_tokens)
+        assert res["n_graphs"] == 1, f"TP={tp} expected 1 single Decode Graph, got {res['n_graphs']}"
         results[tp] = res
         text = tok.decode(res["tokens"], skip_special_tokens=True)
         print(

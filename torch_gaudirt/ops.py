@@ -370,3 +370,31 @@ def fp8_mlp_sram(
         x, gamma, w_gate_up_fp8, w_gate_up_scale, w_down_fp8, w_down_scale, out,
         residual, eps, weight_offset, fp8_max,
     )
+
+
+def row_gather(
+    src: torch.Tensor,
+    indices: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    skip_negative: bool = False,
+    src_col_stride: int = 1,
+    rshift_i32: int = 0,
+) -> torch.Tensor:
+    if out is None:
+        if src_col_stride != 1:
+            raise ValueError("row_gather: explicit `out` tensor required when src_col_stride != 1")
+        out = torch.empty((indices.shape[0], *src.shape[1:]), dtype=src.dtype, device=src.device)
+    return torch.ops.gaudi.row_gather_out(
+        src, indices, out, skip_negative, src_col_stride, rshift_i32
+    )
+
+
+def row_scatter_(
+    src: Optional[torch.Tensor],
+    indices: torch.Tensor,
+    dst: torch.Tensor,
+    *,
+    fill_zero: bool = False,
+) -> torch.Tensor:
+    return torch.ops.gaudi.row_scatter_(src, indices, dst, fill_zero)

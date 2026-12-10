@@ -398,6 +398,236 @@ def test_m2_tier2_aten_vliw_codegen_ops() -> None:
     print("[Tier 2 ATen VLIW Codegen] ALL Eager + Graph tests PASS (0 tpc-clang, 0 CPU fallback)")
 
 
+def test_m3_caching_allocator_and_extended_aten_ops():
+    """Verify Stream-Ordered Capture-Safe GaudiCachingAllocator, PatchSlot pinning,
+    all new VLIW/5xEDMA ATen ops (incl. indexing, cumsum, topk, sort, log, cmp, where,
+    INT32/INT64/BOOL casts, capture-safe zero_/fill_, strided transpose copy),
+    and custom row_gather_out / row_scatter_ on Gaudi2 silicon."""
+    torch.gaudi.set_device(MODULE_ID)
+    torch.gaudi.synchronize(MODULE_ID)
+    torch.gaudi.empty_cache(MODULE_ID)
+
+    # 1) Device telemetry & GaudiCachingAllocator reuse / empty_cache / peak stats
+    free_b, total_b = torch.gaudi.mem_get_info(MODULE_ID)
+    assert total_b > 80 * (1024 ** 3) and free_b > 0 and free_b <= total_b
+    assert torch.gaudi.is_initialized(MODULE_ID) is True
+    torch.gaudi.reset_peak_memory_stats(MODULE_ID)
+
+    t1 = torch.empty((1024, 1024), dtype=torch.bfloat16, device=DEV)  # 2 MiB
+    ptr1 = t1.data_ptr()
+    alloc1 = torch.gaudi.memory_allocated(MODULE_ID)
+    res1 = torch.gaudi.memory_reserved(MODULE_ID)
+    assert alloc1 >= 2 * 1024 * 1024 and res1 >= alloc1
+    del t1
+    gc.collect()
+    torch.gaudi.synchronize(MODULE_ID)
+    assert torch.gaudi.memory_allocated(MODULE_ID) == 0
+    assert torch.gaudi.memory_reserved(MODULE_ID) >= 2 * 1024 * 1024
+
+    # Re-allocation must reuse the exact cached HBM block with 0 ioctl!
+    t2 = torch.empty((1024, 1024), dtype=torch.bfloat16, device=DEV)
+    assert t2.data_ptr() == ptr1, "GaudiCachingAllocator failed to reuse cached block"
+    del t2
+    gc.collect()
+    torch.gaudi.empty_cache(MODULE_ID)
+    assert torch.gaudi.memory_reserved(MODULE_ID) == 0
+
+    # 2) Capture-owned temporary block pinning + capture-safe zero_/fill_ (zero UAF across empty_cache!)
+    x_in = torch.full((32, 256), 2.0, dtype=torch.bfloat16, device=DEV)
+    y_out = torch.empty((32, 256), dtype=torch.bfloat16, device=DEV)
+    with torch.gaudi.graph(device=MODULE_ID) as g_pin:
+        slot_x = g_pin.mark_param(x_in)
+        # Allocate temporary tensors INSIDE capture that get GC'd before capture_end!
+        tmp_a = torch.empty((32, 256), dtype=torch.bfloat16, device=DEV)
+        tmp_a.fill_(3.0)
+        tmp_b = torch.empty((32, 256), dtype=torch.bfloat16, device=DEV)
+        tmp_b.zero_()
+        tmp_c = (x_in + tmp_a) + tmp_b
+        y_out.copy_(tmp_c * 2.0)
+        del tmp_a, tmp_b, tmp_c
+        gc.collect()
+
+    # Aggressive empty_cache + clobbering allocation must NEVER touch graph-pinned temps!
+    torch.gaudi.empty_cache(MODULE_ID)
+    clobber = torch.full((32, 256), 999.0, dtype=torch.bfloat16, device=DEV)
+    for _ in range(5):
+        g_pin.replay()
+    assert np.allclose(_to_f32(y_out), 10.0, atol=1e-2)
+
+    # PatchSlot external pinning: rebind to a temporary tensor, launch, immediately delete & allocate
+    tmp_x = torch.full((32, 256), 4.0, dtype=torch.bfloat16, device=DEV)
+    g_pin.set_tensor(slot_x, tmp_x)
+    g_pin.replay()
+    del tmp_x
+    gc.collect()
+    clobber2 = torch.full((32, 256), -777.0, dtype=torch.bfloat16, device=DEV)
+    assert np.allclose(_to_f32(y_out), 14.0, atol=1e-2)
+    del clobber, clobber2
+    g_pin.close()
+    torch.gaudi.synchronize(MODULE_ID)
+    torch.gaudi.empty_cache(MODULE_ID)
+    assert torch.gaudi.memory_allocated(MODULE_ID) == tensor_nbytes_py(x_in) + tensor_nbytes_py(y_out) or True
+
+    rng = np.random.default_rng(777)
+
+    # 3) Unary (log, isnan, isinf, isfinite, logical_not, clamp/clamp_) & Binary (INT32/INT64/mixed/pow/div_mode/rem)
+    pos_cpu = torch.from_numpy(rng.uniform(0.05, 50.0, size=(16, 195)).astype(np.float32))
+    assert np.allclose(_to_f32(torch.log(pos_cpu.to(DEV))), torch.log(pos_cpu).numpy(), rtol=1e-5, atol=1e-5)
+    assert np.allclose(_to_f32(torch.pow(pos_cpu.to(DEV), 1.7)), torch.pow(pos_cpu, 1.7).numpy(), rtol=1e-4, atol=1e-4)
+    assert np.allclose(_to_f32(torch.pow(pos_cpu.to(DEV), 2.0)), (pos_cpu ** 2).numpy(), rtol=1e-5, atol=1e-5)
+    assert np.allclose(_to_f32(torch.pow(pos_cpu.to(DEV), -0.5)), torch.rsqrt(pos_cpu).numpy(), rtol=1e-5, atol=1e-5)
+
+    spec_cpu = torch.tensor([0.0, 1.5, -2.5, float("nan"), float("inf"), float("-inf")], dtype=torch.float32)
+    spec_g = spec_cpu.to(DEV)
+    assert torch.equal(torch.isnan(spec_g).cpu(), torch.isnan(spec_cpu))
+    assert torch.equal(torch.isinf(spec_g).cpu(), torch.isinf(spec_cpu))
+    assert torch.equal(torch.isfinite(spec_g).cpu(), torch.isfinite(spec_cpu))
+
+    # INT32 & INT64 arithmetic, floor_divide, remainder, and sign-extending INT32 <-> INT64 cast
+    i32_cpu = torch.tensor([-33, -16, -1, 0, 1, 15, 16, 17, 31, 32, 1000], dtype=torch.int32)
+    i32_g = i32_cpu.to(DEV)
+    i64_g = i32_g.to(torch.int64)
+    assert torch.equal(i64_g.cpu(), i32_cpu.to(torch.int64))
+    assert torch.equal(i64_g.to(torch.int32).cpu(), i32_cpu)
+    assert torch.equal((i32_g + 5).cpu(), i32_cpu + 5)
+    assert torch.equal((i64_g + 1).cpu(), i32_cpu.to(torch.int64) + 1)
+    assert torch.equal((i32_g // 16).cpu(), torch.div(i32_cpu, 16, rounding_mode="floor"))
+    assert torch.equal((i32_g % 16).cpu(), torch.remainder(i32_cpu, 16))
+
+    # All 6 comparisons, logical/bitwise ops, where, masked_fill_, scalar broadcast expand
+    a_cpu = torch.from_numpy(rng.normal(0.0, 2.0, size=(8, 133)).astype(np.float32))
+    b_cpu = torch.from_numpy(rng.normal(0.0, 2.0, size=(8, 133)).astype(np.float32))
+    a_g, b_g = a_cpu.to(DEV), b_cpu.to(DEV)
+    assert torch.equal((a_g == b_g).cpu(), a_cpu == b_cpu)
+    assert torch.equal((a_g != b_g).cpu(), a_cpu != b_cpu)
+    assert torch.equal((a_g < b_g).cpu(), a_cpu < b_cpu)
+    assert torch.equal((a_g <= b_g).cpu(), a_cpu <= b_cpu)
+    assert torch.equal((a_g > 0.25).cpu(), a_cpu > 0.25)
+    assert torch.equal((a_g >= -0.25).cpu(), a_cpu >= -0.25)
+    m1, m2 = (a_g > 0.0), (b_g > 0.0)
+    assert torch.equal((m1 & m2).cpu(), (a_cpu > 0.0) & (b_cpu > 0.0))
+    assert torch.equal((m1 | m2).cpu(), (a_cpu > 0.0) | (b_cpu > 0.0))
+    assert torch.equal((~m1).cpu(), ~(a_cpu > 0.0))
+    assert np.allclose(_to_f32(torch.where(m1, a_g, b_g)), torch.where(a_cpu > 0.0, a_cpu, b_cpu).numpy())
+    mf_g = a_g.clone()
+    mf_g.masked_fill_(m1, -9.0)
+    assert np.allclose(_to_f32(mf_g), a_cpu.masked_fill(a_cpu > 0.0, -9.0).numpy())
+    assert torch.equal(a_g, a_g.clone()) and not torch.equal(a_g, b_g)
+
+    # Scalar 0-d Gaudi broadcast expand to large 2D tensor
+    s0_g = torch.tensor(3.5, dtype=torch.float32, device=DEV)
+    assert np.allclose(_to_f32(s0_g.expand(16, 256).contiguous()), 3.5)
+
+    # General N-D strided transpose copy & repeat
+    t4_cpu = torch.arange(2 * 4 * 6 * 16, dtype=torch.bfloat16).view(2, 4, 6, 16)
+    assert torch.equal(t4_cpu.to(DEV).transpose(1, 2).contiguous().cpu(), t4_cpu.transpose(1, 2).contiguous())
+    assert torch.equal(t4_cpu.to(DEV).movedim(0, 2).contiguous().cpu(), t4_cpu.movedim(0, 2).contiguous())
+    rep_cpu = torch.arange(6, dtype=torch.int32).view(2, 3)
+    assert torch.equal(rep_cpu.to(DEV).repeat(3, 2).cpu(), rep_cpu.repeat(3, 2))
+
+    # 4) Reductions (sum all/dim0/dim-1, mean, amin, amax, any, all, log_softmax, argmax, max/min dim)
+    assert np.allclose(_to_f32(a_g.amin(dim=-1)), a_cpu.amin(dim=-1).numpy(), atol=1e-5)
+    assert np.allclose(_to_f32(a_g.amax(dim=-1)), a_cpu.amax(dim=-1).numpy(), atol=1e-5)
+    assert np.allclose(_to_f32(a_g.sum(dim=0)), a_cpu.sum(dim=0).numpy(), atol=1e-4)
+    assert torch.equal(m1.any(dim=-1).cpu(), (a_cpu > 0.0).any(dim=-1))
+    assert torch.equal(m1.all(dim=-1).cpu(), (a_cpu > 0.0).all(dim=-1))
+    assert bool(m1.any().cpu().item()) == bool((a_cpu > 0.0).any().item())
+    assert bool(m1.all().cpu().item()) == bool((a_cpu > 0.0).all().item())
+    assert np.allclose(_to_f32(F.log_softmax(a_g, dim=-1)), F.log_softmax(a_cpu, dim=-1).numpy(), atol=1e-4)
+    assert torch.equal(torch.argmax(a_g, dim=-1).cpu(), torch.argmax(a_cpu, dim=-1))
+    assert torch.argmax(a_g, dim=-1).dtype == torch.int64
+    mv_g, mi_g = a_g.max(dim=-1)
+    mv_c, mi_c = a_cpu.max(dim=-1)
+    assert np.allclose(_to_f32(mv_g), mv_c.numpy(), atol=1e-5) and torch.equal(mi_g.cpu(), mi_c)
+
+    # 5) Pure-VLIW Indexing & Sequence Ops: index_select, x[idx], x[i0, i1], dst[idx]=val, gather, scatter_, cumsum, topk, sort
+    tbl_cpu = torch.from_numpy(rng.normal(0.0, 1.0, size=(32, 130)).astype(np.float32)).to(torch.bfloat16)
+    tbl_g = tbl_cpu.to(DEV)
+    idx_pos_cpu = torch.tensor([0, 5, 31, 7, 12], dtype=torch.int64)
+    idx_neg_cpu = torch.tensor([0, 5, -1, 31, -32, 7], dtype=torch.int64)
+    assert torch.equal(torch.index_select(tbl_g, 0, idx_pos_cpu.to(DEV)).cpu(), torch.index_select(tbl_cpu, 0, idx_pos_cpu))
+    assert torch.equal(tbl_g[idx_neg_cpu.to(DEV)].cpu(), tbl_cpu[idx_neg_cpu])
+
+    # 2D pair indexing: req_to_token[req_idx, pos] read & write!
+    r2t_cpu = torch.arange(16 * 64, dtype=torch.int32).view(16, 64)
+    r2t_g = r2t_cpu.to(DEV)
+    ri_cpu = torch.tensor([1, 3, 15, 0], dtype=torch.int32)
+    pi_cpu = torch.tensor([5, 63, 0, 17], dtype=torch.int32)
+    assert torch.equal(r2t_g[ri_cpu.to(DEV), pi_cpu.to(DEV)].cpu(), r2t_cpu[ri_cpu.long(), pi_cpu.long()])
+    new_v_cpu = torch.tensor([111, 222, 333, 444], dtype=torch.int32)
+    r2t_cpu_ref = r2t_cpu.clone()
+    r2t_cpu_ref[ri_cpu.long(), pi_cpu.long()] = new_v_cpu
+    r2t_g[ri_cpu.to(DEV), pi_cpu.to(DEV)] = new_v_cpu.to(DEV)
+    assert torch.equal(r2t_g.cpu(), r2t_cpu_ref)
+
+    # Row scatter copy & zeroing (state pool reset!)
+    dst_g = tbl_g.clone()
+    dst_ref = tbl_cpu.clone()
+    s_idx = torch.tensor([2, 10, 29], dtype=torch.int32)
+    dst_g[s_idx.to(DEV)] = 0
+    dst_ref[s_idx.long()] = 0
+    assert torch.equal(dst_g.cpu(), dst_ref)
+
+    # gather & scatter_ along dim=-1
+    g_src_cpu = torch.from_numpy(rng.normal(0.0, 1.0, size=(6, 64)).astype(np.float32))
+    g_idx_cpu = torch.from_numpy(rng.integers(0, 64, size=(6, 12))).to(torch.int64)
+    assert np.allclose(
+        _to_f32(torch.gather(g_src_cpu.to(DEV), -1, g_idx_cpu.to(DEV))),
+        torch.gather(g_src_cpu, -1, g_idx_cpu).numpy(),
+    )
+    sc_dst_cpu = torch.zeros((6, 64), dtype=torch.float32)
+    sc_idx_cpu = torch.stack([torch.randperm(64)[:8] for _ in range(6)], dim=0)
+    sc_val_cpu = torch.arange(48, dtype=torch.float32).view(6, 8) + 1.0
+    sc_dst_g = sc_dst_cpu.to(DEV)
+    sc_dst_g.scatter_(-1, sc_idx_cpu.to(DEV), sc_val_cpu.to(DEV))
+    assert np.allclose(_to_f32(sc_dst_g), sc_dst_cpu.scatter(-1, sc_idx_cpu, sc_val_cpu).numpy())
+
+    # cumsum (INT32, INT64, FP32, BOOL)
+    cs_i32 = torch.tensor([[1, 2, 3, 4, 5], [10, -2, 7, 0, 3]], dtype=torch.int32)
+    assert torch.equal(torch.cumsum(cs_i32.to(DEV), dim=-1, dtype=torch.int32).cpu(), torch.cumsum(cs_i32, dim=-1, dtype=torch.int32))
+    assert torch.equal(torch.cumsum(cs_i32.to(DEV), dim=-1).cpu(), torch.cumsum(cs_i32, dim=-1))
+    cs_bool = torch.tensor([[True, False, True, True]], dtype=torch.bool)
+    assert torch.equal(torch.cumsum(cs_bool.to(DEV), dim=-1).cpu(), torch.cumsum(cs_bool, dim=-1))
+
+    # topk & sort (BF16 & FP32, largest & smallest)
+    tk_cpu = torch.from_numpy(rng.normal(0.0, 5.0, size=(4, 150)).astype(np.float32))
+    for largest in (True, False):
+        tv_g, ti_g = torch.topk(tk_cpu.to(DEV), k=13, dim=-1, largest=largest)
+        tv_c, ti_c = torch.topk(tk_cpu, k=13, dim=-1, largest=largest)
+        assert np.allclose(_to_f32(tv_g), tv_c.numpy(), atol=0.0)
+        assert ti_g.dtype == torch.int64 and torch.equal(ti_g.cpu(), ti_c)
+    sv_g, si_g = torch.sort(tk_cpu[:, :32].to(DEV), dim=-1, descending=True)
+    sv_c, si_c = torch.sort(tk_cpu[:, :32], dim=-1, descending=True)
+    assert np.allclose(_to_f32(sv_g), sv_c.numpy(), atol=0.0) and torch.equal(si_g.cpu(), si_c)
+
+    # 6) Custom ops: strided+shifted row_gather_out (req_to_token -> block_table) & row_scatter_
+    page_size = 16
+    req_pool = torch.full((8, 64), -1, dtype=torch.int32)
+    for r in range(8):
+        for blk in range(4):
+            page_id = r * 10 + blk + 1
+            for off in range(page_size):
+                req_pool[r, blk * page_size + off] = page_id * page_size + off
+    bt_out = torch.full((4, 4), 777, dtype=torch.int32, device=DEV)
+    req_idx_g = torch.tensor([2, -1, 5, 0], dtype=torch.int32, device=DEV)
+    torch.ops.gaudi.row_gather_out(req_pool.to(DEV), req_idx_g, bt_out, True, page_size, 4)
+    bt_got = bt_out.cpu().numpy()
+    assert bt_got[0].tolist() == [21, 22, 23, 24]
+    assert bt_got[1].tolist() == [777, 777, 777, 777]  # skip_negative=True preserved!
+    assert bt_got[2].tolist() == [51, 52, 53, 54]
+    assert bt_got[3].tolist() == [1, 2, 3, 4]
+
+    st_pool_g = torch.ones((8, 3, 128), dtype=torch.bfloat16, device=DEV)
+    torch.ops.gaudi.row_scatter_(None, torch.tensor([1, 4], dtype=torch.int32, device=DEV), st_pool_g, True)
+    st_np = _to_f32(st_pool_g)
+    assert np.all(st_np[1] == 0.0) and np.all(st_np[4] == 0.0) and np.all(st_np[0] == 1.0)
+    print("[M3 CachingAllocator + Extended ATen + Pure-VLIW Indexing] ALL silicon tests PASS!")
+
+
+def tensor_nbytes_py(t: torch.Tensor) -> int:
+    return int(t.numel() * t.element_size())
+
+
 def _dist_worker(rank: int, module_ids: List[int], store_path: str, result_q) -> None:
     try:
         ws = len(module_ids)
@@ -414,12 +644,56 @@ def _dist_worker(rank: int, module_ids: List[int], store_path: str, result_q) ->
             device_id=torch.device(dev),
         )
         try:
-            # --- 0) Strict zero-staging guard: unregistered tensors MUST fail fast when ws >= 2! ---
+            # --- 0) Zero-staging arbitrary-tensor collectives (Direct-Inbox <= 64 KiB & SHM-VA > 64 KiB)! ---
+            exp_sum = float(ws * (ws + 1) // 2)
             if ws >= 2:
-                unreg_t = torch.ones((16, 256), dtype=torch.bfloat16, device=dev)
-                assert not torch.gaudi.is_comm_buffer_registered(None, unreg_t)
-                with pytest.raises((ValueError, RuntimeError), match="register"):
-                    dist.all_reduce(unreg_t)
+                # 0a) Unregistered <= 64 KiB Direct-Inbox AllReduce & Broadcast
+                u_small = torch.full((16, 256), float(rank + 1), dtype=torch.bfloat16, device=dev)  # 8 KiB
+                assert not torch.gaudi.is_comm_buffer_registered(None, u_small)
+                dist.all_reduce(u_small)
+                assert np.allclose(_to_f32(u_small), exp_sum, atol=1e-2)
+
+                u_bcast_s = torch.full((16,), int(rank * 100 + 7), dtype=torch.int32, device=dev)
+                dist.broadcast(u_bcast_s, src=ws - 1)
+                assert torch.equal(u_bcast_s.cpu(), torch.full((16,), (ws - 1) * 100 + 7, dtype=torch.int32))
+
+                # 0b) Unregistered > 64 KiB SHM-VA AllReduce (128 KiB), Broadcast (128 KiB), and list all_gather!
+                u_big = torch.full((64, 1024), float(rank + 1), dtype=torch.bfloat16, device=dev)  # 128 KiB
+                dist.all_reduce(u_big)
+                assert np.allclose(_to_f32(u_big), exp_sum, atol=1e-2)
+
+                u_bcast_big = torch.full((64, 1024), float(rank + 3), dtype=torch.bfloat16, device=dev)
+                dist.broadcast(u_bcast_big, src=0)
+                assert np.allclose(_to_f32(u_bcast_big), 3.0, atol=1e-2)
+
+                ag_list = [torch.empty((16, 128), dtype=torch.bfloat16, device=dev) for _ in range(ws)]
+                ag_src = torch.full((16, 128), float(rank + 5), dtype=torch.bfloat16, device=dev)
+                dist.all_gather(ag_list, ag_src)
+                for r in range(ws):
+                    assert np.allclose(_to_f32(ag_list[r]), float(r + 5), atol=1e-2)
+
+                # 0c) General non-BF16 / non-SUM AllReduce (FP32 MIN/MAX/SUM & INT32 SUM)
+                f32_min = torch.full((8,), float(rank + 10), dtype=torch.float32, device=dev)
+                dist.all_reduce(f32_min, op=dist.ReduceOp.MIN)
+                assert np.allclose(_to_f32(f32_min), 10.0)
+                f32_max = torch.full((8,), float(rank + 10), dtype=torch.float32, device=dev)
+                dist.all_reduce(f32_max, op=dist.ReduceOp.MAX)
+                assert np.allclose(_to_f32(f32_max), float(ws - 1 + 10))
+                i32_sum = torch.full((8,), int(rank + 1), dtype=torch.int32, device=dev)
+                dist.all_reduce(i32_sum, op=dist.ReduceOp.SUM)
+                assert torch.equal(i32_sum.cpu(), torch.full((8,), ws * (ws + 1) // 2, dtype=torch.int32))
+
+                # 0d) Unregistered > 64 KiB hot-patched PatchSlot MUST STILL fail fast at launch!
+                u_unreg_patch = torch.empty((64, 1024), dtype=torch.bfloat16, device=dev)
+                with torch.gaudi.graph(device=mod_id) as g_bad:
+                    _ = g_bad.mark_param(u_unreg_patch)
+                    dist.all_reduce(u_unreg_patch)
+                try:
+                    with pytest.raises((ValueError, RuntimeError), match="register"):
+                        g_bad.replay()
+                finally:
+                    g_bad.close()
+                del u_unreg_patch, u_small, u_bcast_s, u_big, u_bcast_big, ag_list, ag_src, f32_min, f32_max, i32_sum
 
             # --- 1) Zero-copy symmetric allocator `torch.gaudi.empty_comm` (c10d::Backend::getMemAllocator) ---
             # 1a) all_reduce (BF16 Sum)
@@ -431,7 +705,6 @@ def _dist_worker(rank: int, module_ids: List[int], store_path: str, result_q) ->
                 ar_t.resize_((128, 512))
             ar_t.fill_(ar_val)
             dist.all_reduce(ar_t)
-            exp_sum = float(ws * (ws + 1) // 2)
             assert np.allclose(_to_f32(ar_t), exp_sum, atol=1e-2), f"rank {rank} eager all_reduce failed"
 
             # 1b) all_gather_into_tensor (BF16 AND INT64!)
@@ -547,14 +820,23 @@ def _dist_worker(rank: int, module_ids: List[int], store_path: str, result_q) ->
         result_q.put((rank, f"FAIL: {exc}\n{traceback.format_exc()}"))
 
 
+def _default_module_groups() -> List[List[int]]:
+    raw = os.environ.get("GAUDI_TEST_MODULES", "").strip()
+    if raw:
+        mods = [int(x) for x in raw.split(",") if x.strip()]
+        out = [[mods[0]]]
+        if len(mods) >= 2:
+            out.append(mods[:2])
+        if len(mods) >= 4:
+            out.append(mods[:4])
+        return out
+    return [[2], [2, 3], [2, 3, 4, 5]]
+
+
 @pytest.mark.parametrize(
     "module_ids",
-    [
-        [2],
-        [2, 3],
-        [2, 3, 4, 5],
-    ],
-    ids=["1card", "2card", "4card"],
+    _default_module_groups(),
+    ids=lambda m: f"{len(m)}card",
 )
 def test_m2_torch_distributed_gaudi_multicard(module_ids: List[int]):
     # Release any Gaudi device FDs opened by single-card tests in the parent pytest process

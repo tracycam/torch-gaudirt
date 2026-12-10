@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from typing import Optional, Union
+from dataclasses import dataclass
+from typing import Any, Optional, Tuple, Union
 
 import torch
 
@@ -35,12 +36,118 @@ def _normalize_device_index(device: Optional[Union[int, str, torch.device]] = No
     raise TypeError(f"Unsupported device specifier: {device!r}")
 
 
+@dataclass(frozen=True)
+class DeviceProperties:
+    name: str
+    major: int
+    minor: int
+    total_memory: int
+    multi_processor_count: int
+    uuid: str
+
+
+class Stream:
+    """Logical execution stream bound to a Gaudi2 device's shared Compute Stream."""
+
+    def __init__(
+        self,
+        device: Optional[Union[int, str, torch.device]] = None,
+        priority: int = 0,
+    ) -> None:
+        self._device_idx = _normalize_device_index(device)
+        self._priority = int(priority)
+
+    @property
+    def device_index(self) -> int:
+        return self._device_idx
+
+    @property
+    def device(self) -> torch.device:
+        return torch.device(f"gaudi:{self._device_idx}")
+
+    def synchronize(self) -> None:
+        _C.synchronize(self._device_idx)
+
+    def wait_stream(self, other: "Stream") -> None:
+        if other is not None and other.device_index != self._device_idx:
+            _C.synchronize(other.device_index)
+
+    def record_event(self, event: Optional[GaudiEvent] = None) -> GaudiEvent:
+        if event is None:
+            return GaudiEvent(int(_C.event_record_compute(self._device_idx)))
+        event.record(self)
+        return event
+
+    def wait_event(self, event: GaudiEvent) -> None:
+        wait_event(event, self._device_idx)
+
+    def query(self) -> bool:
+        return True
+
+    def __repr__(self) -> str:
+        return f"<torch.gaudi.Stream device='gaudi:{self._device_idx}'>"
+
+
+class StreamContext:
+    """Context manager switching the active Gaudi device to `stream.device`."""
+
+    def __init__(self, stream: Optional[Stream]) -> None:
+        self._stream = stream
+        self._prev_device: Optional[int] = None
+
+    def __enter__(self) -> Optional[Stream]:
+        if self._stream is not None:
+            self._prev_device = int(_C.current_device())
+            _C.set_device(self._stream.device_index)
+        return self._stream
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._prev_device is not None:
+            _C.set_device(self._prev_device)
+            self._prev_device = None
+
+
+class _DeviceContext:
+    """Context manager switching the current Gaudi device (`with torch.gaudi.device(idx):`)."""
+
+    def __init__(self, device: Optional[Union[int, str, torch.device]]) -> None:
+        self._target = _normalize_device_index(device) if device is not None else None
+        self._prev: Optional[int] = None
+
+    def __enter__(self) -> None:
+        if self._target is not None:
+            self._prev = int(_C.current_device())
+            _C.set_device(self._target)
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._prev is not None:
+            _C.set_device(self._prev)
+            self._prev = None
+
+
+def stream(s: Optional[Stream]) -> StreamContext:
+    return StreamContext(s)
+
+
+def current_stream(device: Optional[Union[int, str, torch.device]] = None) -> Stream:
+    return Stream(_normalize_device_index(device))
+
+
+def default_stream(device: Optional[Union[int, str, torch.device]] = None) -> Stream:
+    return Stream(_normalize_device_index(device))
+
+
 def has_device_support() -> bool:
     return bool(_C.has_device_support())
 
 
 def is_available() -> bool:
     return has_device_support() and int(_C.device_count()) > 0
+
+
+def is_initialized(device: Optional[Union[int, str, torch.device]] = None) -> bool:
+    idx = -1 if device is None else _normalize_device_index(device)
+    return bool(_C.is_initialized(idx))
 
 
 def device_count() -> int:
@@ -57,6 +164,43 @@ def set_device(device: Union[int, str, torch.device]) -> None:
 
 def synchronize(device: Optional[Union[int, str, torch.device]] = None) -> None:
     _C.synchronize(_normalize_device_index(device))
+
+
+def empty_cache(device: Optional[Union[int, str, torch.device]] = None) -> None:
+    _C.empty_cache(_normalize_device_index(device))
+
+
+def mem_get_info(device: Optional[Union[int, str, torch.device]] = None) -> Tuple[int, int]:
+    free_b, total_b = _C.mem_get_info(_normalize_device_index(device))
+    return int(free_b), int(total_b)
+
+
+def get_device_name(device: Optional[Union[int, str, torch.device]] = None) -> str:
+    _ = _normalize_device_index(device)
+    return "Intel Gaudi 2 (HL-225)"
+
+
+def get_device_capability(device: Optional[Union[int, str, torch.device]] = None) -> Tuple[int, int]:
+    _ = _normalize_device_index(device)
+    return (2, 0)
+
+
+def get_device_properties(device: Optional[Union[int, str, torch.device]] = None) -> DeviceProperties:
+    idx = _normalize_device_index(device)
+    total_mem = 96 * 1024 * 1024 * 1024
+    if has_device_support():
+        try:
+            _, total_mem = mem_get_info(idx)
+        except Exception:
+            pass
+    return DeviceProperties(
+        name=get_device_name(idx),
+        major=2,
+        minor=0,
+        total_memory=int(total_mem),
+        multi_processor_count=24,
+        uuid=f"gaudi2-hl225-mod{idx}",
+    )
 
 
 def grt_context_handle(device: Optional[Union[int, str, torch.device]] = None) -> int:
@@ -95,6 +239,18 @@ def memory_allocated(device: Optional[Union[int, str, torch.device]] = None) -> 
 
 def max_memory_allocated(device: Optional[Union[int, str, torch.device]] = None) -> int:
     return int(_C.max_memory_allocated(_normalize_device_index(device)))
+
+
+def memory_reserved(device: Optional[Union[int, str, torch.device]] = None) -> int:
+    return int(_C.memory_reserved(_normalize_device_index(device)))
+
+
+def max_memory_reserved(device: Optional[Union[int, str, torch.device]] = None) -> int:
+    return int(_C.max_memory_reserved(_normalize_device_index(device)))
+
+
+def reset_peak_memory_stats(device: Optional[Union[int, str, torch.device]] = None) -> None:
+    _C.reset_peak_memory_stats(_normalize_device_index(device))
 
 
 def is_capturing(device: Optional[Union[int, str, torch.device]] = None) -> bool:
@@ -149,9 +305,16 @@ def wait_event(
     _C.stream_wait_event(_normalize_device_index(device), event._require_handle())
 
 
+device = _DeviceContext
+
+
 # PyTorch PrivateUse1 hooks expected by `torch.cuda`-like device utilities
 def _is_in_bad_fork() -> bool:
     return False
+
+
+def manual_seed(seed: int) -> None:
+    pass
 
 
 def manual_seed_all(seed: int) -> None:

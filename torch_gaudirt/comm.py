@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Callable, Optional, Union
 
 import torch
@@ -24,21 +25,53 @@ def _norm_dev(device: Optional[Union[int, str, torch.device]] = None) -> int:
 
 
 class GaudiEvent:
-    """Thin RAII wrapper around GaudiRT `grt_event_t` for Eager & Fork-Join Graph synchronization."""
+    """RAII wrapper around GaudiRT `grt_event_t` for Eager, Fork-Join Graph, and PyTorch Stream timing."""
 
-    def __init__(self, handle: int) -> None:
-        h = int(handle)
-        if h == 0:
-            raise ValueError("GaudiEvent: null native event handle")
-        self._handle: int = h
+    def __init__(self, handle: Optional[int] = None, *, enable_timing: bool = False) -> None:
+        self._enable_timing: bool = bool(enable_timing)
+        self._timestamp: Optional[float] = None
+        if handle is None:
+            self._handle: int = 0
+        else:
+            h = int(handle)
+            if h == 0:
+                raise ValueError("GaudiEvent: null native event handle")
+            self._handle = h
 
     def _require_handle(self) -> int:
         if self._handle == 0:
             raise RuntimeError("GaudiEvent is closed")
         return self._handle
 
+    def record(self, stream: Any = None) -> None:
+        self.close()
+        dev = getattr(stream, "device_index", None) if stream is not None else None
+        self._handle = int(_C.event_record_compute(_norm_dev(dev)))
+        if self._enable_timing:
+            _C.event_sync(self._handle)
+            self._timestamp = time.perf_counter()
+
+    def wait(self, stream: Any = None) -> None:
+        if self._handle == 0:
+            return
+        dev = getattr(stream, "device_index", None) if stream is not None else None
+        _C.stream_wait_event(_norm_dev(dev), self._handle)
+
     def synchronize(self) -> None:
         _C.event_sync(self._require_handle())
+
+    def query(self) -> bool:
+        if self._handle == 0:
+            return True
+        self.synchronize()
+        return True
+
+    def elapsed_time(self, end_event: "GaudiEvent") -> float:
+        if not self._enable_timing or not end_event._enable_timing:
+            raise RuntimeError("GaudiEvent.elapsed_time requires enable_timing=True on both events")
+        if self._timestamp is None or end_event._timestamp is None:
+            raise RuntimeError("GaudiEvent.elapsed_time requires both events to have been recorded")
+        return (end_event._timestamp - self._timestamp) * 1000.0
 
     def close(self) -> None:
         if self._handle != 0:
@@ -175,6 +208,16 @@ class GaudiComm:
     ) -> torch.Tensor:
         """Dtype-agnostic equal-split AllToAll on Compute Stream (disjoint send != recv)."""
         return self._require_handle().all_to_all(send, recv)
+
+    def broadcast(
+        self,
+        tensor: torch.Tensor,
+        root: int = 0,
+        *,
+        on_comm_stream: bool = False,
+    ) -> torch.Tensor:
+        """Dtype-agnostic Broadcast from `root` rank into `tensor` on all ranks."""
+        return self._require_handle().broadcast(tensor, int(root), bool(on_comm_stream))
 
     def close(self) -> None:
         if self._handle is not None:

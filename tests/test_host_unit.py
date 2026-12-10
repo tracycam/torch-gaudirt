@@ -147,6 +147,33 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     ws_256 = torch.empty((256,), dtype=torch.float32, device="meta")
     assert torch.ops.gaudi.fp8_mlp_sram_out(xm, gm, w_f8, ws_512, wd_f8, ws_256, o256, rm).shape == (4, 256)
 
+    # Pure-VLIW row_gather_out & row_scatter_ (strided req_to_token -> block_table & state pools)
+    r2t_m = torch.empty((16, 64), dtype=torch.int32, device="meta")
+    ridx_m = torch.empty((4,), dtype=torch.int32, device="meta")
+    bt4_m = torch.empty((4, 4), dtype=torch.int32, device="meta")
+    assert torch.ops.gaudi.row_gather_out(r2t_m, ridx_m, bt4_m, True, 16, 4).shape == (4, 4)
+    st_m = torch.empty((16, 3, 256), dtype=torch.bfloat16, device="meta")
+    st_src_m = torch.empty((4, 3, 256), dtype=torch.bfloat16, device="meta")
+    assert torch.ops.gaudi.row_scatter_(st_src_m, ridx_m, st_m, False).shape == (16, 3, 256)
+    assert torch.ops.gaudi.row_scatter_(None, ridx_m, st_m, True).shape == (16, 3, 256)
+
+    # Device module PyTorch compatibility surface
+    s = torch.gaudi.current_stream(1)
+    assert s.device == torch.device("gaudi:1")
+    with torch.gaudi.stream(s):
+        assert torch.gaudi.current_device() == 1
+    with torch.gaudi.device(2):
+        assert torch.gaudi.current_device() == 2
+    assert torch.gaudi.current_device() == 0
+    assert torch.gaudi.get_device_name(0) == "Intel Gaudi 2 (HL-225)"
+    props = torch.gaudi.get_device_properties(0)
+    assert props.multi_processor_count == 24 and props.major == 2 and props.total_memory > 0
+    assert torch.gaudi.memory_reserved(0) == 0
+    assert torch.gaudi.max_memory_reserved(0) == 0
+    torch.gaudi.empty_cache(0)
+    torch.gaudi.reset_peak_memory_stats(0)
+    assert torch.gaudi.is_initialized(0) is False
+
     # Verify standard torch.distributed 'gaudi' backend plugin is registered!
     if torch.distributed.is_available():
         assert "GAUDI" in torch.distributed.Backend._plugins
@@ -203,6 +230,10 @@ def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
         def all_to_all(self, send, recv):
             calls.append(("a2a", self.device, id(send), id(recv)))
             return recv
+
+        def broadcast(self, tensor, root: int, on_comm_stream: bool):
+            calls.append(("bcast", self.device, id(tensor), root, bool(on_comm_stream)))
+            return tensor
 
         def is_registered(self, t) -> bool:
             calls.append(("is_reg", self.device, id(t)))
@@ -323,6 +354,7 @@ def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
         comm.reduce_scatter(buf1, buf2[:2])
         comm.all_gather(buf2[:2], buf1)
         comm.all_to_all(buf1, buf2)
+        comm.broadcast(buf1, root=1)
         comm.unregister_buffer(buf2)
         comm.unregister_buffer(buf1)
 
@@ -331,3 +363,4 @@ def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
     assert any(c[0] == "rs" for c in calls)
     assert any(c[0] == "ag" for c in calls)
     assert any(c[0] == "a2a" for c in calls)
+    assert any(c[0] == "bcast" and c[3] == 1 for c in calls)
