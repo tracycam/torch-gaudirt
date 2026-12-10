@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Thin pybind11 control surface for torch-gaudirt (device registry, shared grt_context_t*
 // peer interop, memory/SRAM telemetry, MoE planner query, and GaudiGraph capture/replay).
+#if TORCH_GAUDIRT_WITH_DEVICE
 #include "gaudi_runtime.hpp"
+#else
+#include "gaudirt/ops/ops.hpp"
+#endif
 
 #include <torch/extension.h>
 
@@ -9,16 +13,30 @@
 #include <cctype>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 
 namespace torch_gaudirt {
 
+#if TORCH_GAUDIRT_WITH_DEVICE
+void register_comm_bindings(py::module_& m);
+#endif
+
 namespace {
 
+#if TORCH_GAUDIRT_WITH_DEVICE
 int resolve_dev(int device_idx) {
   return (device_idx < 0) ? current_device() : device_idx;
 }
+#else
+thread_local int g_host_current_dev = 0;
+
+[[noreturn]] void throw_no_device(const char* op) {
+  throw std::runtime_error(std::string(op) +
+                           ": torch-gaudirt built with TORCH_GAUDIRT_BUILD_DEVICE=OFF");
+}
+#endif
 
 std::string lower_str(const std::string& s) {
   std::string out = s;
@@ -32,11 +50,17 @@ std::string lower_str(const std::string& s) {
 PYBIND11_MODULE(_C, m) {
   m.doc() = "torch-gaudirt native PrivateUse1 ('gaudi') extension over GaudiRT L3a libgaudirt_c.so";
 
+#if TORCH_GAUDIRT_WITH_DEVICE
+  m.def("has_device_support", []() -> bool { return true; });
   m.def("device_count", []() -> int { return kMaxGaudiDevices; });
   m.def("current_device", &current_device);
   m.def("set_device", &set_current_device, py::arg("device"));
   m.def("init_device", [](int dev) { (void)get_context(resolve_dev(dev)); }, py::arg("device") = -1);
-  m.def("synchronize", [](int dev) { synchronize_device(resolve_dev(dev)); }, py::arg("device") = -1);
+  m.def("synchronize", [](int dev) {
+    const int d = resolve_dev(dev);
+    py::gil_scoped_release nogil;
+    synchronize_device(d);
+  }, py::arg("device") = -1);
   m.def("shutdown", &shutdown_all_contexts);
 
   // Zero-copy peer frontend interop (share exact same grt_context_t* with FlashInferGaudi!)
@@ -90,6 +114,28 @@ PYBIND11_MODULE(_C, m) {
     grt_context_t* ctx = find_context(resolve_dev(dev));
     return ctx ? (grt_context_is_capturing(ctx) == 1) : false;
   }, py::arg("device") = -1);
+#else
+  m.def("has_device_support", []() -> bool { return false; });
+  m.def("device_count", []() -> int { return 0; });
+  m.def("current_device", []() -> int { return g_host_current_dev; });
+  m.def("set_device", [](int d) {
+    if (d < 0 || d >= 8) throw std::invalid_argument("device index out of [0, 8)");
+    g_host_current_dev = d;
+  }, py::arg("device"));
+  m.def("init_device", [](int) { throw_no_device("init_device"); }, py::arg("device") = -1);
+  m.def("synchronize", [](int) {}, py::arg("device") = -1);
+  m.def("shutdown", []() {});
+  m.def("grt_context_handle", [](int) -> uint64_t { throw_no_device("grt_context_handle"); }, py::arg("device") = -1);
+  m.def("borrow_grt_context", [](int, uint64_t) { throw_no_device("borrow_grt_context"); }, py::arg("device"), py::arg("grt_handle"));
+  m.def("context_id", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
+  m.def("handle_count", [](int) -> uint32_t { return 0u; }, py::arg("device") = -1);
+  m.def("last_submit_seq", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
+  m.def("sram_capacity", [](int) -> uint64_t { return 48ull * 1024ull * 1024ull; }, py::arg("device") = -1);
+  m.def("sram_used", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
+  m.def("memory_allocated", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
+  m.def("max_memory_allocated", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
+  m.def("is_capturing", [](int) -> bool { return false; }, py::arg("device") = -1);
+#endif
 
   // Pure-host MoE planner query (for caller HBM scratch sizing).
   // sram_capacity_bytes=None defaults to 48 MiB; explicit 0 means 0 SRAM (pure-HBM plan).
@@ -156,6 +202,7 @@ PYBIND11_MODULE(_C, m) {
   py::arg("routed_scale") = 1.0, py::arg("clamp_limit") = 0.0,
   py::arg("sram_capacity_bytes") = py::none());
 
+#if TORCH_GAUDIRT_WITH_DEVICE
   // Outer single-graph capture & replay over libgaudirt_c.so
   m.def("capture_begin", [](int dev) {
     const int d = resolve_dev(dev);
@@ -229,6 +276,27 @@ PYBIND11_MODULE(_C, m) {
       grt_graph_destroy(reinterpret_cast<grt_graph_t*>(g_ptr));
     }
   });
+
+  register_comm_bindings(m);
+#else
+  m.def("capture_begin", [](int) { throw_no_device("capture_begin"); }, py::arg("device") = -1);
+  m.def("capture_mark_param", [](int, const at::Tensor&) -> std::tuple<uint64_t, uint64_t, uint32_t, int64_t> {
+    throw_no_device("capture_mark_param");
+  });
+  m.def("capture_end", [](int) -> uint64_t { throw_no_device("capture_end"); }, py::arg("device") = -1);
+  m.def("capture_abort", [](int) {}, py::arg("device") = -1);
+  m.def("graph_set_tensor", [](uint64_t, std::tuple<uint64_t, uint64_t, uint32_t, int64_t>, const at::Tensor&) {
+    throw_no_device("graph_set_tensor");
+  });
+  m.def("graph_launch", [](int, uint64_t) { throw_no_device("graph_launch"); });
+  m.def("graph_stats", [](uint64_t) -> py::dict { throw_no_device("graph_stats"); });
+  m.def("graph_destroy", [](uint64_t) {});
+  m.def("event_record_compute", [](int) -> uint64_t { throw_no_device("event_record_compute"); }, py::arg("device") = -1);
+  m.def("stream_wait_event", [](int, uint64_t) { throw_no_device("stream_wait_event"); });
+  m.def("event_sync", [](uint64_t) { throw_no_device("event_sync"); });
+  m.def("event_destroy", [](uint64_t) {});
+  m.def("comm_create", [](int, int, int, py::object) { throw_no_device("comm_create"); });
+#endif
 }
 
 }  // namespace torch_gaudirt

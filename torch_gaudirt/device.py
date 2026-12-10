@@ -8,7 +8,11 @@ from typing import Optional, Union
 import torch
 
 from . import _C
+from .comm import GaudiComm, GaudiEvent
 from .graph import GaudiGraph
+
+Comm = GaudiComm
+Event = GaudiEvent
 
 
 def _normalize_device_index(device: Optional[Union[int, str, torch.device]] = None) -> int:
@@ -24,8 +28,12 @@ def _normalize_device_index(device: Optional[Union[int, str, torch.device]] = No
     raise TypeError(f"Unsupported device specifier: {device!r}")
 
 
+def has_device_support() -> bool:
+    return bool(_C.has_device_support())
+
+
 def is_available() -> bool:
-    return int(_C.device_count()) > 0
+    return has_device_support() and int(_C.device_count()) > 0
 
 
 def device_count() -> int:
@@ -117,6 +125,21 @@ def moe_plan(
 def graph(device: Optional[Union[int, str, torch.device]] = None) -> GaudiGraph:
     """Return a composable single-graph Stream Capture context manager (`with torch.gaudi.graph() as g:`)."""
     return GaudiGraph(_normalize_device_index(device))
+
+
+def record_event(device: Optional[Union[int, str, torch.device]] = None) -> GaudiEvent:
+    """Record a completion/capture event on `device`'s Compute Stream."""
+    return GaudiEvent(int(_C.event_record_compute(_normalize_device_index(device))))
+
+
+def wait_event(
+    event: GaudiEvent,
+    device: Optional[Union[int, str, torch.device]] = None,
+) -> None:
+    """Order `device`'s Compute Stream after `event` (Join edge in Eager & Graph)."""
+    if not isinstance(event, GaudiEvent):
+        raise TypeError("torch.gaudi.wait_event: event must be a GaudiEvent")
+    _C.stream_wait_event(_normalize_device_index(device), event._require_handle())
 
 
 # PyTorch PrivateUse1 hooks expected by `torch.cuda`-like device utilities

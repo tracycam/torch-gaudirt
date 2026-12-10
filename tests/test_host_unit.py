@@ -1,0 +1,268 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Pure-host unit tests for torch-gaudirt (zero Gaudi2 hardware / SDK required)."""
+
+from __future__ import annotations
+
+import importlib
+
+import pytest
+import torch
+
+import torch_gaudirt
+comm_mod = importlib.import_module("torch_gaudirt.comm")
+dev_mod = importlib.import_module("torch_gaudirt.device")
+graph_mod = importlib.import_module("torch_gaudirt.graph")
+
+
+def test_privateuse1_registration_and_host_device_spec():
+    assert hasattr(torch, "gaudi")
+    assert torch.gaudi is dev_mod
+    torch.gaudi.set_device(2)
+    assert torch.gaudi.current_device() == 2
+    torch.gaudi.set_device("gaudi:3")
+    assert torch.gaudi.current_device() == 3
+    torch.gaudi.set_device(torch.device("gaudi:0"))
+    assert torch.gaudi.current_device() == 0
+    with pytest.raises((ValueError, RuntimeError)):
+        torch.gaudi.set_device(8)
+
+
+def test_moe_plan_sram_budget_semantics():
+    """Verify default None -> 48 MiB SRAM, explicit 0 -> pure-HBM (0 SRAM), negative rejected."""
+    p_def = torch.gaudi.moe_plan(1, 2560, 640, 512, 10)
+    assert p_def["fits_in_sram"] is True
+    assert p_def["sram_workspace_bytes"] > 0
+
+    p_zero = torch.gaudi.moe_plan(1, 2560, 640, 512, 10, sram_capacity_bytes=0)
+    assert p_zero["fits_in_sram"] is False
+    assert p_zero["uses_split_sram"] is False
+    assert p_zero["sram_workspace_bytes"] == 0
+    assert p_zero["workspace_bytes"] > 0
+
+    p_mxfp4 = torch.gaudi.moe_plan(
+        512, 2048, 768, 128, 8, quant_mode="mxfp4", exec_mode="hybrid_mme"
+    )
+    assert p_mxfp4["resolved_mode"] == "hybrid_mme"
+    assert p_mxfp4["fits_in_sram"] is True
+
+    with pytest.raises((ValueError, RuntimeError)):
+        torch.gaudi.moe_plan(1, 2560, 640, 512, 10, sram_capacity_bytes=-1)
+
+
+def test_all_custom_ops_meta_fake_tensor_tracing():
+    """Verify Meta / FakeTensor schema & registrations for every torch.ops.gaudi.* op."""
+    xm = torch.empty((4, 256), dtype=torch.bfloat16, device="meta")
+    wm = torch.empty((512, 256), dtype=torch.bfloat16, device="meta")
+    om = torch.empty((4, 512), dtype=torch.bfloat16, device="meta")
+    assert torch.ops.gaudi.gemm_out(xm, wm, om, True, False).shape == (4, 512)
+
+    d2 = torch.empty((4, 256), dtype=torch.bfloat16, device="meta")
+    assert torch.ops.gaudi.edma_copy_2d_(d2, xm, 512, 4).shape == (4, 256)
+
+    gm = torch.empty((256,), dtype=torch.bfloat16, device="meta")
+    o256 = torch.empty((4, 256), dtype=torch.bfloat16, device="meta")
+    rm = torch.empty((4, 256), dtype=torch.bfloat16, device="meta")
+    assert torch.ops.gaudi.rms_norm_out(xm, gm, o256).shape == (4, 256)
+    assert torch.ops.gaudi.rms_norm_(xm, gm).shape == (4, 256)
+    torch.ops.gaudi.fused_add_rms_norm_out(xm, rm, gm, rm, o256)
+    assert torch.ops.gaudi.rms_norm_gated_out(xm, xm, gm, o256).shape == (4, 256)
+
+    qm = torch.empty((4, 8, 128), dtype=torch.bfloat16, device="meta")
+    km = torch.empty((4, 2, 128), dtype=torch.bfloat16, device="meta")
+    pm = torch.empty((4,), dtype=torch.int32, device="meta")
+    csm = torch.empty((64, 128), dtype=torch.bfloat16, device="meta")
+    torch.ops.gaudi.rotary_pos_out(qm, km, pm, csm, qm, km, True)
+    torch.ops.gaudi.rotary_pos_(qm, km, pm, csm, True)
+
+    assert torch.ops.gaudi.swiglu_out(om, o256).shape == (4, 256)
+    assert torch.ops.gaudi.gated_mul_add_out(xm, xm, o256, rm, True, False).shape == (4, 256)
+
+    # Conv1d prefill & update
+    cw = torch.empty((4, 256), dtype=torch.bfloat16, device="meta")
+    qsl = torch.empty((2,), dtype=torch.int32, device="meta")
+    ci = torch.empty((1,), dtype=torch.int32, device="meta")
+    his = torch.empty((1,), dtype=torch.int32, device="meta")
+    cst = torch.empty((2, 3, 256), dtype=torch.bfloat16, device="meta")
+    assert torch.ops.gaudi.causal_conv1d_prefill_out(xm, cw, None, qsl, ci, his, cst, o256).shape == (4, 256)
+    assert torch.ops.gaudi.causal_conv1d_update_out(xm[:1], cw, None, ci, cst, o256[:1]).shape == (1, 256)
+
+    # DeltaRule gates, recurrent, WY prefill
+    ar = torch.empty((4, 8), dtype=torch.bfloat16, device="meta")
+    br = torch.empty((4, 8), dtype=torch.bfloat16, device="meta")
+    al = torch.empty((8,), dtype=torch.float32, device="meta")
+    db = torch.empty((8,), dtype=torch.bfloat16, device="meta")
+    ld = torch.empty((4, 8), dtype=torch.float32, device="meta")
+    bt = torch.empty((4, 8), dtype=torch.float32, device="meta")
+    torch.ops.gaudi.delta_rule_prepare_gates_out(ar, br, al, db, ld, bt)
+
+    dq = torch.empty((4, 4, 64), dtype=torch.bfloat16, device="meta")
+    dk = torch.empty((4, 4, 64), dtype=torch.bfloat16, device="meta")
+    dv = torch.empty((4, 8, 64), dtype=torch.bfloat16, device="meta")
+    ds = torch.empty((2, 8, 64, 64), dtype=torch.float32, device="meta")
+    do = torch.empty((4, 8, 64), dtype=torch.bfloat16, device="meta")
+    assert torch.ops.gaudi.delta_rule_recurrent_out(dq, dk, dv, ld, bt, qsl, ci, his, ds, do).shape == (4, 8, 64)
+    assert torch.ops.gaudi.delta_rule_prefill_wy_out(dq, dk, dv, ld, bt, qsl, ci, his, ds, do).shape == (4, 8, 64)
+
+    # MoE block
+    wr = torch.empty((8, 256), dtype=torch.bfloat16, device="meta")
+    w13 = torch.empty((8, 256, 256), dtype=torch.bfloat16, device="meta")
+    w2 = torch.empty((8, 128, 256), dtype=torch.bfloat16, device="meta")
+    assert torch.ops.gaudi.moe_block_out(xm, wr, w13, w2, o256, 2).shape == (4, 256)
+
+
+def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
+    """Pure-host recording stub verifying GaudiGraph, GaudiEvent, and GaudiComm Fork-Join."""
+    calls = []
+    next_id = [100]
+
+    def alloc_id() -> int:
+        v = next_id[0]
+        next_id[0] += 1
+        return v
+
+    class StubCommHandle:
+        def __init__(self, dev: int, rank: int, ws: int, oob_fn):
+            self.device = dev
+            self.rank = rank
+            self.world_size = ws
+            self.closed = False
+            # Exercise OOB callback directly
+            out = oob_fn(b"\x01\x02")
+            assert len(out) == 2 * ws
+            calls.append(("comm_create", dev, rank, ws, bytes(out)))
+
+        def register_buffer(self, t):
+            calls.append(("reg", self.device, id(t)))
+
+        def unregister_buffer(self, t):
+            calls.append(("unreg", self.device, id(t)))
+
+        def record_event(self) -> int:
+            h = alloc_id()
+            calls.append(("comm_rec_ev", self.device, h))
+            return h
+
+        def wait_event(self, ev_h: int) -> None:
+            calls.append(("comm_wait_ev", self.device, ev_h))
+
+        def all_reduce(self, send, recv, on_comm_stream: bool):
+            dst = send if recv is None else recv
+            calls.append(("ar", self.device, id(send), id(dst), bool(on_comm_stream)))
+            return dst
+
+        def close(self) -> None:
+            if not self.closed:
+                self.closed = True
+                calls.append(("comm_close", self.device))
+
+    class StubC:
+        def current_device(self) -> int:
+            return 2
+
+        def capture_begin(self, dev: int) -> None:
+            calls.append(("cap_begin", dev))
+
+        def capture_mark_param(self, dev: int, proto):
+            calls.append(("mark_param", dev, id(proto)))
+            return (0x1000, 1, 1, 0)
+
+        def capture_end(self, dev: int) -> int:
+            h = alloc_id()
+            calls.append(("cap_end", dev, h))
+            return h
+
+        def capture_abort(self, dev: int) -> None:
+            calls.append(("cap_abort", dev))
+
+        def graph_set_tensor(self, g_h: int, raw, t) -> None:
+            calls.append(("set_tensor", g_h, raw, id(t)))
+
+        def graph_launch(self, dev: int, g_h: int) -> None:
+            calls.append(("launch", dev, g_h))
+
+        def graph_stats(self, g_h: int):
+            return {
+                "num_mme_ops": 2,
+                "num_tpc_ops": 1,
+                "num_edma_ops": 0,
+                "num_virtual_sob_waits": 3,
+                "immutable_blob_bytes": 1024,
+                "patched_blob_bytes": 256,
+                "peak_capture_sram_bytes": 0,
+            }
+
+        def graph_destroy(self, g_h: int) -> None:
+            calls.append(("graph_destroy", g_h))
+
+        def event_record_compute(self, dev: int) -> int:
+            h = alloc_id()
+            calls.append(("comp_rec_ev", dev, h))
+            return h
+
+        def stream_wait_event(self, dev: int, ev_h: int) -> None:
+            calls.append(("comp_wait_ev", dev, ev_h))
+
+        def event_sync(self, ev_h: int) -> None:
+            calls.append(("ev_sync", ev_h))
+
+        def event_destroy(self, ev_h: int) -> None:
+            calls.append(("ev_destroy", ev_h))
+
+        def comm_create(self, dev: int, rank: int, ws: int, oob_fn):
+            return StubCommHandle(dev, rank, ws, oob_fn)
+
+    stub = StubC()
+    monkeypatch.setattr(graph_mod, "_C", stub)
+    monkeypatch.setattr(comm_mod, "_C", stub)
+    monkeypatch.setattr(dev_mod, "_C", stub)
+
+    # Validation checks on Comm creation
+    with pytest.raises(ValueError, match="world_size"):
+        torch.gaudi.Comm(0, 1, lambda b: b)
+    with pytest.raises(ValueError, match="rank"):
+        torch.gaudi.Comm(2, 2, lambda b: b)
+    with pytest.raises(TypeError, match="callable"):
+        torch.gaudi.Comm(0, 2, "not_callable")  # type: ignore[arg-type]
+
+    # Full Fork-Join Graph capture + replay + hot-patch sequence
+    buf1 = torch.empty((4, 64), dtype=torch.bfloat16)
+    buf2 = torch.empty((4, 64), dtype=torch.bfloat16)
+    with torch.gaudi.Comm(0, 2, lambda b: b + b[::-1], device=2) as comm:
+        assert comm.rank == 0 and comm.world_size == 2 and comm.device_index == 2
+        comm.register_buffer(buf1)
+        comm.register_buffer(buf2)
+
+        with torch.gaudi.graph(device=2) as g:
+            slot = g.mark_param(buf1)
+            ev_fork = torch.gaudi.record_event(2)
+            comm.wait_event(ev_fork)
+            comm.all_reduce(buf1, on_comm_stream=True)
+            ev_join = comm.record_event()
+            torch.gaudi.wait_event(ev_join, 2)
+
+        assert g.is_compiled
+        assert g.stats.num_mme_ops == 2
+        g.set_tensor(slot, buf2)
+        g.replay()
+        ev_join.synchronize()
+        ev_fork.close()
+        ev_join.close()
+
+        # Closed event & wrong type rejected cleanly
+        with pytest.raises(RuntimeError, match="closed"):
+            torch.gaudi.wait_event(ev_join, 2)
+        with pytest.raises(TypeError, match="GaudiEvent"):
+            comm.wait_event(42)  # type: ignore[arg-type]
+
+        # Capture rollback on exception
+        with pytest.raises(RuntimeError, match="boom"):
+            with torch.gaudi.graph(device=2):
+                raise RuntimeError("boom")
+        assert calls[-1] == ("cap_abort", 2)
+
+        g.close()
+        comm.unregister_buffer(buf2)
+        comm.unregister_buffer(buf1)
+
+    assert ("comm_close", 2) in calls
+    assert any(c[0] == "ar" and c[4] is True for c in calls)

@@ -1,7 +1,10 @@
 build/
-build-*/
-__pycache__/
-*.py[cod]
+build-host/
+build_host/
 *.so
-*.egg-info/
+*.o
+__pycache__/
+*.pyc
 .pytest_cache/
+*.egg-info/
+dist/

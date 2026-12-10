@@ -40,6 +40,7 @@ def _load_ext() -> ModuleType:
 _C = _load_ext()
 
 from . import device as _device_mod  # noqa: E402
+from .comm import GaudiComm, GaudiEvent  # noqa: E402
 from .graph import GaudiGraph, GraphSlot, GraphStats  # noqa: E402
 from . import ops  # noqa: E402
 
@@ -63,6 +64,8 @@ _register_backend()
 
 # Re-export core device & graph APIs at top level as well as `torch.gaudi.*`
 from .device import (  # noqa: E402
+    Comm,
+    Event,
     borrow_grt_context,
     context_id,
     current_device,
@@ -70,19 +73,26 @@ from .device import (  # noqa: E402
     graph,
     grt_context_handle,
     handle_count,
+    has_device_support,
     is_available,
     is_capturing,
     last_submit_seq,
     max_memory_allocated,
     memory_allocated,
     moe_plan,
+    record_event,
     set_device,
     sram_capacity,
     sram_used,
     synchronize,
+    wait_event,
 )
 
 __all__ = [
+    "Comm",
+    "Event",
+    "GaudiComm",
+    "GaudiEvent",
     "GaudiGraph",
     "GraphSlot",
     "GraphStats",
@@ -93,6 +103,7 @@ __all__ = [
     "graph",
     "grt_context_handle",
     "handle_count",
+    "has_device_support",
     "is_available",
     "is_capturing",
     "last_submit_seq",
@@ -100,8 +111,10 @@ __all__ = [
     "memory_allocated",
     "moe_plan",
     "ops",
+    "record_event",
     "set_device",
     "sram_capacity",
     "sram_used",
     "synchronize",
+    "wait_event",
 ]

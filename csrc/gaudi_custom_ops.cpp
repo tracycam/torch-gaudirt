@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // Demand-driven PyTorch custom ops (`torch.ops.gaudi.*`) backed directly by GaudiRT L1/L2,
 // with BOTH PrivateUse1 execution kernels AND Meta (FakeTensor / torch.compile) registrations.
+#if TORCH_GAUDIRT_WITH_DEVICE
 #include "gaudi_runtime.hpp"
+#else
+#include <ATen/ATen.h>
+#endif
 
 #include <torch/library.h>
 
 #include <algorithm>
 #include <cctype>
+#include <optional>
 #include <string>
 
 namespace torch_gaudirt {
 
 namespace {
+
+#if TORCH_GAUDIRT_WITH_DEVICE
 
 std::string lower_str(const std::string& s) {
   std::string out = s;
@@ -665,6 +672,7 @@ at::Tensor& moe_block_out_impl(
            plan.sram_workspace_bytes);
   return out;
 }
+#endif  // TORCH_GAUDIRT_WITH_DEVICE
 
 // -----------------------------------------------------------------------------
 // Meta / FakeTensor Implementations (for torch.compile / Dynamo tracing)
@@ -755,6 +763,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("moe_block_out(Tensor x, Tensor w_router, Tensor w13, Tensor w2, Tensor(o!) out, int top_k, Tensor? correction_bias=None, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? residual=None, Tensor? hbm_workspace=None, int local_begin=0, int local_experts=0, str quant_mode='bf16', str scoring_mode='softmax', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, bool renormalize=True, float routed_scale=1.0, float clamp_limit=0.0) -> Tensor(o!)");
 }
 
+#if TORCH_GAUDIRT_WITH_DEVICE
 TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("gemm_out", TORCH_FN(gemm_out_impl));
   m.impl("edma_copy_2d_", TORCH_FN(edma_copy_2d_impl));
@@ -773,6 +782,7 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("delta_rule_prefill_wy_out", TORCH_FN(delta_rule_prefill_wy_out_impl));
   m.impl("moe_block_out", TORCH_FN(moe_block_out_impl));
 }
+#endif  // TORCH_GAUDIRT_WITH_DEVICE
 
 TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("gemm_out", TORCH_FN(gemm_out_meta));

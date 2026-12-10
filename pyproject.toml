@@ -6,8 +6,23 @@ build-backend = "setuptools.build_meta"
 name = "torch-gaudirt"
 version = "0.1.0"
 description = "Thin PyTorch PrivateUse1 ('gaudi') frontend over bare-metal GaudiRT v2.0 (zero Synapse/HCL)"
+readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
+authors = [{ name = "torch-gaudirt contributors" }]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/tracycam/torch-gaudirt"
+Repository = "https://github.com/tracycam/torch-gaudirt"
 
 [tool.setuptools.packages.find]
 include = ["torch_gaudirt*"]

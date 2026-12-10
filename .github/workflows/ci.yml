@@ -1,0 +1,50 @@
+name: torch-gaudirt Host CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  host-unit-tests:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout torch-gaudirt
+        uses: actions/checkout@v4
+        with:
+          path: torch-gaudirt
+
+      - name: Checkout GaudiRT (public headers & host MoE planner)
+        uses: actions/checkout@v4
+        with:
+          repository: tracycam/GaudiRT
+          path: GaudiRT
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build & CPU PyTorch test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+          python -m pip install --upgrade pip pytest numpy
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: Configure and build pure-host Release (zero Gaudi2 SDK required)
+        working-directory: torch-gaudirt
+        run: |
+          cmake -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTORCH_GAUDIRT_BUILD_DEVICE=OFF \
+            -DGAUDIRT_SOURCE_DIR="$PWD/../GaudiRT"
+          cmake --build build-host -j"$(nproc)"
+
+      - name: Run Pure-Host PyTorch Unit Tests
+        working-directory: torch-gaudirt
+        run: |
+          TORCH_GAUDIRT_BUILD_DIR="$PWD/build-host" \
+          PYTHONPATH="$PWD" \
+          pytest -v tests/test_host_unit.py

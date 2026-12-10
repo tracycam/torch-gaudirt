@@ -6,6 +6,9 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(TORCH_GAUDIRT_BUILD_DEVICE
+       "Link against GaudiRT device libraries (libgaudirt_c/ops/core.so) for Gaudi2 execution" ON)
+
 set(GAUDIRT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../GaudiRT" CACHE PATH
     "Path to GaudiRT v2.0 source tree (public headers only)")
 set(GAUDIRT_BUILD_DIR "${GAUDIRT_SOURCE_DIR}/build" CACHE PATH
@@ -30,64 +33,98 @@ list(GET _TORCH_LIST 1 TORCH_API_INC_DIR)
 list(GET _TORCH_LIST 2 TORCH_LIB_DIR)
 list(GET _TORCH_LIST 3 TORCH_CXX11_ABI)
 
-find_library(GAUDIRT_CORE_LIB NAMES gaudirt PATHS "${GAUDIRT_BUILD_DIR}" NO_DEFAULT_PATH REQUIRED)
-find_library(GAUDIRT_OPS_LIB NAMES gaudirt_ops PATHS "${GAUDIRT_BUILD_DIR}" NO_DEFAULT_PATH REQUIRED)
-find_library(GAUDIRT_C_LIB NAMES gaudirt_c PATHS "${GAUDIRT_BUILD_DIR}" NO_DEFAULT_PATH REQUIRED)
-
 find_library(TORCH_LIB NAMES torch PATHS "${TORCH_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
 find_library(TORCH_CPU_LIB NAMES torch_cpu PATHS "${TORCH_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
 find_library(TORCH_PYTHON_LIB NAMES torch_python PATHS "${TORCH_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
 find_library(C10_LIB NAMES c10 PATHS "${TORCH_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
 
-add_library(_C MODULE
-  csrc/gaudi_runtime.cpp
-  csrc/gaudi_aten_ops.cpp
-  csrc/gaudi_custom_ops.cpp
-  csrc/gaudi_pybind.cpp
-)
-set_target_properties(_C PROPERTIES
-  PREFIX ""
-  OUTPUT_NAME "_C"
-  BUILD_RPATH "${GAUDIRT_BUILD_DIR};${TORCH_LIB_DIR}"
-  INSTALL_RPATH "${GAUDIRT_BUILD_DIR};${TORCH_LIB_DIR}"
-)
-target_compile_definitions(_C PRIVATE
-  _GLIBCXX_USE_CXX11_ABI=${TORCH_CXX11_ABI}
-)
-target_include_directories(_C PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/csrc"
-  "${GAUDIRT_SOURCE_DIR}/include"
-)
+enable_testing()
+
+if(TORCH_GAUDIRT_BUILD_DEVICE)
+  find_library(GAUDIRT_CORE_LIB NAMES gaudirt PATHS "${GAUDIRT_BUILD_DIR}" NO_DEFAULT_PATH REQUIRED)
+  find_library(GAUDIRT_OPS_LIB NAMES gaudirt_ops PATHS "${GAUDIRT_BUILD_DIR}" NO_DEFAULT_PATH REQUIRED)
+  find_library(GAUDIRT_C_LIB NAMES gaudirt_c PATHS "${GAUDIRT_BUILD_DIR}" NO_DEFAULT_PATH REQUIRED)
+
+  add_library(_C MODULE
+    csrc/gaudi_runtime.cpp
+    csrc/gaudi_aten_ops.cpp
+    csrc/gaudi_custom_ops.cpp
+    csrc/gaudi_comm.cpp
+    csrc/gaudi_pybind.cpp
+  )
+  set_target_properties(_C PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "_C"
+    BUILD_RPATH "${GAUDIRT_BUILD_DIR};${TORCH_LIB_DIR}"
+    INSTALL_RPATH "${GAUDIRT_BUILD_DIR};${TORCH_LIB_DIR}"
+  )
+  target_compile_definitions(_C PRIVATE
+    TORCH_GAUDIRT_WITH_DEVICE=1
+    _GLIBCXX_USE_CXX11_ABI=${TORCH_CXX11_ABI}
+  )
+  target_include_directories(_C PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc"
+    "${GAUDIRT_SOURCE_DIR}/include"
+  )
+  target_link_libraries(_C PRIVATE
+    "${GAUDIRT_C_LIB}"
+    "${GAUDIRT_OPS_LIB}"
+    "${GAUDIRT_CORE_LIB}"
+    "${TORCH_PYTHON_LIB}"
+    "${TORCH_LIB}"
+    "${TORCH_CPU_LIB}"
+    "${C10_LIB}"
+  )
+
+  # Strict peer-frontend boundary guard:
+  #   - ZERO Synapse, HCL, TPCFuser, ComplexGuid
+  #   - ZERO FlashInferGaudi dependency (true sibling peer over libgaudirt_c.so!)
+  #   - ZERO direct SCAL or hl-thunk linkage
+  #   - Direct linkage ONLY to libgaudirt_c.so + libgaudirt_ops.so + libgaudirt.so (+ libtorch)
+  add_test(
+    NAME test_00_ldd_peer_boundary
+    COMMAND sh "${GAUDIRT_SOURCE_DIR}/tests/check_elf_deps.sh"
+      $<TARGET_FILE:_C>
+      --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libflashinfer_gaudi"
+      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libflashinfer_gaudi|libscal|libhl-thunk"
+      --require-needed "libgaudirt_c\\.so"
+      --require-needed "libgaudirt_ops\\.so"
+      --require-needed "libgaudirt\\.so"
+  )
+else()
+  # Pure-host build (zero Gaudi2 SDK / SCAL / hl-thunk): compiles Meta/FakeTensor custom ops
+  # and the exact GaudiRT C++ MoE planner for CPU-only CI verification.
+  add_library(_C MODULE
+    csrc/gaudi_custom_ops.cpp
+    csrc/gaudi_pybind.cpp
+    "${GAUDIRT_SOURCE_DIR}/src/ops/moe_plan.cpp"
+  )
+  set_target_properties(_C PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "_C"
+    BUILD_RPATH "${TORCH_LIB_DIR}"
+    INSTALL_RPATH "${TORCH_LIB_DIR}"
+  )
+  target_compile_definitions(_C PRIVATE
+    TORCH_GAUDIRT_WITH_DEVICE=0
+    _GLIBCXX_USE_CXX11_ABI=${TORCH_CXX11_ABI}
+  )
+  target_include_directories(_C PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc"
+    "${GAUDIRT_SOURCE_DIR}/include"
+    "${GAUDIRT_SOURCE_DIR}/src"
+  )
+  target_link_libraries(_C PRIVATE
+    "${TORCH_PYTHON_LIB}"
+    "${TORCH_LIB}"
+    "${TORCH_CPU_LIB}"
+    "${C10_LIB}"
+  )
+endif()
+
 target_include_directories(_C SYSTEM PRIVATE
   "${TORCH_INC_DIR}"
   "${TORCH_API_INC_DIR}"
   "${Python3_INCLUDE_DIRS}"
 )
-target_link_libraries(_C PRIVATE
-  "${GAUDIRT_C_LIB}"
-  "${GAUDIRT_OPS_LIB}"
-  "${GAUDIRT_CORE_LIB}"
-  "${TORCH_PYTHON_LIB}"
-  "${TORCH_LIB}"
-  "${TORCH_CPU_LIB}"
-  "${C10_LIB}"
-)
 target_compile_options(_C PRIVATE -Wall -Wextra -Wno-unused-parameter)
-
-enable_testing()
-
-# Strict peer-frontend boundary guard:
-#   - ZERO Synapse, HCL, TPCFuser, ComplexGuid
-#   - ZERO FlashInferGaudi dependency (true sibling peer over libgaudirt_c.so!)
-#   - ZERO direct SCAL or hl-thunk linkage
-#   - Direct linkage ONLY to libgaudirt_c.so + libgaudirt_ops.so + libgaudirt.so (+ libtorch)
-add_test(
-  NAME test_00_ldd_peer_boundary
-  COMMAND sh "${GAUDIRT_SOURCE_DIR}/tests/check_elf_deps.sh"
-    $<TARGET_FILE:_C>
-    --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libflashinfer_gaudi"
-    --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libflashinfer_gaudi|libscal|libhl-thunk"
-    --require-needed "libgaudirt_c\\.so"
-    --require-needed "libgaudirt_ops\\.so"
-    --require-needed "libgaudirt\\.so"
-)
