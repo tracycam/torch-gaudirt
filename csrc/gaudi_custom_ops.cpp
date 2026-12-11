@@ -1725,24 +1725,37 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
            align256(static_cast<size_t>(cm) * N * 4u);
   };
   const size_t avail_sram = sram.remaining() & ~size_t{255u};
-  uint32_t tile_m = 0u;
-  if (tile_sram_bytes(M) <= avail_sram) {
-    tile_m = M;
-  } else {
-    // Choose largest aligned tile fitting 48 MiB on-chip SRAM (zero HBM scratch for ANY M!).
+  auto fit_tile_m = [&](size_t budget, uint32_t cap_m) -> uint32_t {
+    if (tile_sram_bytes(cap_m) <= budget) return cap_m;
     const size_t per_row_est = static_cast<size_t>(K) + 4u + static_cast<size_t>(N) * 4u;
-    uint32_t max_cm = (avail_sram > 768u && per_row_est > 0u)
-                          ? static_cast<uint32_t>((avail_sram - 768u) / per_row_est)
+    uint32_t max_cm = (budget > 768u && per_row_est > 0u)
+                          ? static_cast<uint32_t>((budget - 768u) / per_row_est)
                           : 0u;
-    max_cm = std::min(max_cm, M);
+    max_cm = std::min(max_cm, cap_m);
     if (max_cm >= 64u) max_cm &= ~63u;
-    while (max_cm > 0u && tile_sram_bytes(max_cm) > avail_sram) {
+    while (max_cm > 0u && tile_sram_bytes(max_cm) > budget) {
       max_cm = (max_cm > 64u) ? (max_cm - 64u) : (max_cm - 1u);
     }
-    tile_m = max_cm;
-  }
+    return max_cm;
+  };
+
+  uint32_t tile_m = fit_tile_m(avail_sram, M);
   TORCH_CHECK(tile_m > 0u,
               "gaudi::fp8_linear_out: single row scratch exceeds remaining 48 MiB SRAM");
+
+  // 2-slot SRAM ping-pong for prefill (M >= 512): overlaps 24xTPC quant/epilogue of
+  // adjacent tiles behind 2xMME GEMMs via HazardEngine Virtual SOBs in both Eager
+  // (Stream::run_batched) and Capture with zero HBM scratch.
+  bool use_ping_pong = false;
+  if (M >= 512u && avail_sram >= 2u * 768u) {
+    const size_t half_sram = (avail_sram / 2u) & ~size_t{255u};
+    const uint32_t pp_cap = std::min<uint32_t>(M / 2u, 1024u);
+    const uint32_t pp_tile = fit_tile_m(half_sram, pp_cap);
+    if (pp_tile >= 128u && M > pp_tile) {
+      tile_m = pp_tile;
+      use_ping_pong = true;
+    }
+  }
 
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t wa = resolve_tensor_addr(dev, w_fp8);
@@ -1769,7 +1782,8 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
     if (!same_res) st.require_disjoint(o_ref, tensor_nbytes(out), r_ref, tensor_nbytes(*residual_opt));
   }
 
-  const size_t sram_bytes = tile_sram_bytes(tile_m);
+  const size_t slot_bytes = align256(tile_sram_bytes(tile_m));
+  const size_t sram_bytes = use_ping_pong ? (2u * slot_bytes) : slot_bytes;
   const size_t mark = sram.mark();
   struct SramRestore {
     gaudirt::SramArena& a;
@@ -1779,20 +1793,42 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
   const gaudirt::SramSlice sram_base = sram.alloc(sram_bytes, 256u);
   const size_t off_sc = align256(static_cast<size_t>(tile_m) * K);
   const size_t off_acc = off_sc + align256(static_cast<size_t>(tile_m) * 4u);
-  const gaudirt::AddrRef x_fp8_sram = gaudirt::AddrRef(sram_base);
-  const gaudirt::AddrRef x_sc_sram = gaudirt::AddrRef(sram_base) + static_cast<int64_t>(off_sc);
-  const gaudirt::AddrRef acc_sram = gaudirt::AddrRef(sram_base) + static_cast<int64_t>(off_acc);
 
+  struct LinearSlot {
+    gaudirt::AddrRef x_fp8;
+    gaudirt::AddrRef x_sc;
+    gaudirt::AddrRef acc;
+  };
+  auto make_slot = [&](size_t byte_off) -> LinearSlot {
+    const gaudirt::AddrRef base = gaudirt::AddrRef(sram_base) + static_cast<int64_t>(byte_off);
+    return LinearSlot{
+        base,
+        base + static_cast<int64_t>(off_sc),
+        base + static_cast<int64_t>(off_acc),
+    };
+  };
+  const LinearSlot s0 = make_slot(0u);
+  const LinearSlot s1 = use_ping_pong ? make_slot(slot_bytes) : s0;
+
+  std::vector<uint32_t> offs;
+  std::vector<uint32_t> lens;
+  offs.reserve((M + tile_m - 1u) / tile_m);
+  lens.reserve((M + tile_m - 1u) / tile_m);
   for (uint32_t r0 = 0u; r0 < M; r0 += tile_m) {
-    const uint32_t cm = std::min(tile_m, M - r0);
-    const int64_t x_off = static_cast<int64_t>(r0) * K * 2ll;
-    const int64_t o_off = static_cast<int64_t>(r0) * N * 2ll;
-    gaudirt::ops::fp8_row_quant(st, kc, x_ref + x_off, x_fp8_sram, x_sc_sram,
+    offs.push_back(r0);
+    lens.push_back(std::min(tile_m, M - r0));
+  }
+  const size_t num_tiles = offs.size();
+
+  auto emit_quant_and_gemm = [&](size_t t, const LinearSlot& sl) {
+    const uint32_t cm = lens[t];
+    const int64_t x_off = static_cast<int64_t>(offs[t]) * K * 2ll;
+    gaudirt::ops::fp8_row_quant(st, kc, x_ref + x_off, sl.x_fp8, sl.x_sc,
                                 cm, K, static_cast<float>(fp8_max));
     gaudirt::GemmParams gp{};
-    gp.addr_a = x_fp8_sram;
+    gp.addr_a = sl.x_fp8;
     gp.addr_b = w_ref;
-    gp.addr_c = acc_sram;
+    gp.addr_c = sl.acc;
     gp.M = cm;
     gp.N = N;
     gp.K = K;
@@ -1800,12 +1836,35 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
     gp.dtype_out = gaudirt::DType::FP32;
     gp.trans_b = true;
     st.gemm(gp);
+  };
+  auto emit_epilogue = [&](size_t t, const LinearSlot& sl) {
+    const uint32_t cm = lens[t];
+    const int64_t o_off = static_cast<int64_t>(offs[t]) * N * 2ll;
     gaudirt::ops::bias_scale_residual_epilogue(
-        st, kc, acc_sram, x_sc_sram, ws_ref, b_ref,
+        st, kc, sl.acc, sl.x_sc, ws_ref, b_ref,
         has_res ? (r_ref + o_off) : gaudirt::AddrRef{},
         o_ref + o_off, cm, N,
         gaudirt::DType::FP32, gaudirt::DType::BF16, bias_dt);
-  }
+  };
+
+  st.run_batched([&] {
+    if (!use_ping_pong || num_tiles < 2u) {
+      for (size_t t = 0u; t < num_tiles; ++t) {
+        emit_quant_and_gemm(t, s0);
+        emit_epilogue(t, s0);
+      }
+      return;
+    }
+    auto slot_for = [&](size_t t) -> const LinearSlot& { return (t & 1u) ? s1 : s0; };
+    emit_quant_and_gemm(0u, slot_for(0u));
+    emit_quant_and_gemm(1u, slot_for(1u));
+    for (size_t t = 0u; t < num_tiles; ++t) {
+      emit_epilogue(t, slot_for(t));
+      if (t + 2u < num_tiles) {
+        emit_quant_and_gemm(t + 2u, slot_for(t + 2u));
+      }
+    }
+  });
 
   std::vector<TensorSpan> reads = {
       {xa, tensor_nbytes(x)}, {wa, tensor_nbytes(w_fp8)}, {wsa, tensor_nbytes(w_scale)}};

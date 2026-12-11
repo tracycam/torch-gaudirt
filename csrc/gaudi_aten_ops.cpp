@@ -2770,19 +2770,33 @@ at::Tensor& gaudi_index_select_out(const at::Tensor& self, int64_t dim,
     track_op(ctx, {{sa, tensor_nbytes(src)}, {ia, tensor_nbytes(idx_2d)}}, {{oa, tensor_nbytes(out)}});
     return out;
   }
-  // General dim: move dim `d` to 0, run row_gather, move back.
-  std::vector<int64_t> to_front = {d};
-  for (int64_t i = 0; i < ndim; ++i) {
-    if (i != d) to_front.push_back(i);
+  // General dim `0 < d < ndim`: zero-transpose row gather along `d` (avoids copying entire
+  // outer*dim*inner tensor into a transposed temporary, e.g. multi-GB Mamba/KV state pools).
+  int64_t outer = 1;
+  for (int64_t i = 0; i < d; ++i) outer *= src.size(i);
+  int64_t inner = 1;
+  for (int64_t i = d + 1; i < ndim; ++i) inner *= src.size(i);
+  const int64_t dim_sz = src.size(d);
+  const int64_t k_sel = idx_1d.numel();
+
+  if (outer > 256 && src.numel() <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+      out.numel() <= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+    at::Tensor o_base = gaudi_mul_scalar(
+        at::arange(0, outer, idx_1d.options()), at::Scalar(dim_sz));
+    at::Tensor flat_idx = gaudi_add_tensor(
+        o_base.unsqueeze(1), idx_1d.unsqueeze(0), at::Scalar(1)).reshape({-1});
+    at::Tensor flat_out = out.view({outer * k_sel, inner});
+    launch_row_gather_tensor(dev, src.view({outer * dim_sz, inner}), flat_idx, flat_out);
+    return out;
   }
-  at::Tensor moved = src.permute(to_front).contiguous();
-  std::vector<int64_t> moved_out_sz = moved.sizes().vec();
-  moved_out_sz[0] = idx_1d.numel();
-  at::Tensor moved_out = at::empty(moved_out_sz, moved.options());
-  launch_row_gather_tensor(dev, moved, idx_1d, moved_out);
-  std::vector<int64_t> inv_perm(static_cast<size_t>(ndim));
-  for (int64_t i = 0; i < ndim; ++i) inv_perm[static_cast<size_t>(to_front[static_cast<size_t>(i)])] = i;
-  gaudi_copy_from(moved_out.permute(inv_perm), out, false);
+
+  at::Tensor src_view = src.view({outer, dim_sz, inner});
+  at::Tensor out_view = out.view({outer, k_sel, inner});
+  for (int64_t o = 0; o < outer; ++o) {
+    at::Tensor sub_src = src_view.select(0, o);
+    at::Tensor sub_out = out_view.select(0, o);
+    launch_row_gather_tensor(dev, sub_src, idx_1d, sub_out);
+  }
   return out;
 }
 
@@ -3368,8 +3382,11 @@ std::tuple<at::Tensor, at::Tensor> gaudi_min_dim(const at::Tensor& self, int64_t
 // Tier 1 Arange, Cat, Embedding & MME GEMM / BMM / AddMM
 // -----------------------------------------------------------------------------
 
-void gaudi_record_stream(at::Tensor& self, c10::Stream /*s*/) {
-  require_gaudi_device(self, "gaudi::record_stream");
+void gaudi_record_stream(at::Tensor& self, c10::Stream s) {
+  const int dev = require_gaudi_device(self, "gaudi::record_stream");
+  if (s.id() != 0 && self.storage().data() != nullptr) {
+    mark_block_deferred_free(dev, reinterpret_cast<uint64_t>(self.storage().data()));
+  }
 }
 
 at::Tensor& gaudi_arange_start_out(const at::Scalar& start,

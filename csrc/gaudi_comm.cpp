@@ -22,6 +22,7 @@
 #include <torch/extension.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -142,6 +143,14 @@ grt_comm_t* require_live_comm(const TorchGaudiCommHandle& c, const char* what) {
 // =============================================================================
 // Standard PyTorch c10d::Work, Symmetric Collective Allocator & ProcessGroupGaudi
 // =============================================================================
+bool blocking_wait_enabled() noexcept {
+  static const bool enabled = []() {
+    const char* v = std::getenv("TORCH_GAUDIRT_BLOCKING_WAIT");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return enabled;
+}
+
 class GaudiWork final : public c10d::Work {
  public:
   GaudiWork(grt_event_t* ev, std::vector<at::Tensor> outputs,
@@ -156,8 +165,14 @@ class GaudiWork final : public c10d::Work {
   }
 
   bool isCompleted() override {
-    if (ev_ == nullptr) return true;
-    return completed_;
+    if (ev_ == nullptr || completed_) return true;
+    const int32_t rc = grt_event_query(ev_);
+    if (rc > 0) {
+      grt_event_destroy(std::exchange(ev_, nullptr));
+      completed_ = true;
+      return true;
+    }
+    return false;
   }
 
   bool isSuccess() const override { return true; }
@@ -165,11 +180,18 @@ class GaudiWork final : public c10d::Work {
   std::vector<at::Tensor> result() override { return outputs_; }
 
   void synchronize() override {
-    // Compute-stream collectives are already ordered FIFO on the device's Compute Stream.
+    // Compute-stream collectives are already hardware-ordered FIFO on the device's
+    // Compute Stream (Compute -> Comm and Comm -> Compute Long-SO fences).
   }
 
   bool wait(std::chrono::milliseconds /*timeout*/ = kNoTimeout) override {
-    if (ev_ != nullptr && !completed_) {
+    // Match PyTorch ProcessGroupNCCL non-blocking wait semantics: order subsequent
+    // device compute via synchronize() without stalling the host CPU on every
+    // collective (unless TORCH_GAUDIRT_BLOCKING_WAIT=1 is explicitly set).
+    // Any host readback (.cpu(), .item(), synchronize(), dist.barrier()) drains
+    // in-flight collectives automatically via GaudiRT's stream/buffer tracking.
+    synchronize();
+    if (blocking_wait_enabled() && ev_ != nullptr && !completed_) {
       check_grt(grt_event_sync(ev_), "GaudiWork::wait");
       grt_event_destroy(std::exchange(ev_, nullptr));
       completed_ = true;
@@ -869,6 +891,9 @@ void register_comm_bindings(py::module_& m) {
         if (grt_context_is_capturing(ctx) == 1) {
           if (s_addr.patch_id == 0u) pin_addr_for_capture(c.device_idx, s_addr.addr);
           if (r_addr.patch_id == 0u) pin_addr_for_capture(c.device_idx, r_addr.addr);
+        } else if (on_comm_stream) {
+          mark_block_deferred_free(c.device_idx, s_addr.addr);
+          mark_block_deferred_free(c.device_idx, r_addr.addr);
         }
         const size_t count = static_cast<size_t>(send.numel());
 
@@ -902,6 +927,9 @@ void register_comm_bindings(py::module_& m) {
         if (grt_context_is_capturing(ctx) == 1) {
           if (s_addr.patch_id == 0u) pin_addr_for_capture(c.device_idx, s_addr.addr);
           if (r_addr.patch_id == 0u) pin_addr_for_capture(c.device_idx, r_addr.addr);
+        } else if (on_comm_stream) {
+          mark_block_deferred_free(c.device_idx, s_addr.addr);
+          mark_block_deferred_free(c.device_idx, r_addr.addr);
         }
         const size_t recv_count = static_cast<size_t>(recv.numel());
         int32_t rc = GRT_OK;
@@ -933,6 +961,9 @@ void register_comm_bindings(py::module_& m) {
         if (grt_context_is_capturing(ctx) == 1) {
           if (s_addr.patch_id == 0u) pin_addr_for_capture(c.device_idx, s_addr.addr);
           if (r_addr.patch_id == 0u) pin_addr_for_capture(c.device_idx, r_addr.addr);
+        } else if (on_comm_stream) {
+          mark_block_deferred_free(c.device_idx, s_addr.addr);
+          mark_block_deferred_free(c.device_idx, r_addr.addr);
         }
         const size_t send_count = static_cast<size_t>(send.numel()) * mult;
         int32_t rc = GRT_OK;
@@ -988,6 +1019,8 @@ void register_comm_bindings(py::module_& m) {
         const grt_addr_t addr = resolve_tensor_addr(c.device_idx, tensor);
         if (grt_context_is_capturing(ctx) == 1 && addr.patch_id == 0u) {
           pin_addr_for_capture(c.device_idx, addr.addr);
+        } else if (on_comm_stream) {
+          mark_block_deferred_free(c.device_idx, addr.addr);
         }
         const size_t count = static_cast<size_t>(tensor.numel()) * mult;
         int32_t rc = GRT_OK;

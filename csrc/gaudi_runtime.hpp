@@ -57,6 +57,9 @@ void reset_peak_memory_stats(int device_idx);
 void pin_addr_for_capture(int device_idx, uint64_t addr);
 // Marks a cached block non-cacheable (bypass pool on free) when explicitly RDMA-registered.
 void mark_block_bypass_cache(int device_idx, uint64_t addr);
+// Marks a cached block as touched by a secondary stream (e.g. Comm::stream()) so
+// freeing it defers reuse until hardware completion rather than Compute-stream FIFO reuse.
+void mark_block_deferred_free(int device_idx, uint64_t addr);
 // Acquires an optional external pin token `(opaque, release_fn)` for binding a tensor to a
 // GraphExec PatchSlot via `grt_graph_set_addr_checked` so cached blocks cannot be recycled
 // while bound to the slot or referenced by in-flight graph replays.

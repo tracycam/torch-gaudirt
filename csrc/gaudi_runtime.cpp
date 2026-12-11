@@ -4,6 +4,7 @@
 #include "gaudi_runtime.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <deque>
 #include <map>
@@ -42,8 +43,10 @@ struct CachedBlock {
   size_t size = 0;
   // All fields below are guarded by `DeviceCachePool::mu`.
   uint32_t pin_count = 0;
+  uint64_t last_free_seq = 0;
   bool freed_by_torch = false;
   bool bypass_cache = false;
+  bool require_hw_drain_on_free = false;
 };
 
 struct PendingBlock {
@@ -64,8 +67,10 @@ struct DeviceCachePool {
   std::map<uint64_t, std::shared_ptr<CachedBlock>> live_by_addr;
   // Re-usable blocks whose prior GPU uses have already completed on hardware.
   std::multimap<size_t, std::shared_ptr<CachedBlock>> ready_pool;
-  // Freed blocks waiting for hardware `completed_seq >= free_seq` before moving to `ready_pool`.
+  // Freed blocks waiting for hardware `completed_seq >= free_seq` before moving to `ready_pool`
+  // (used for blocks touched by secondary streams or released from captured graphs).
   std::deque<PendingBlock> deferred_queue;
+  std::atomic<bool> has_deferred{false};
   // Deduplicates `grt_context_pin_external` per capture session.
   std::unordered_set<uint64_t> pinned_this_capture;
 
@@ -94,9 +99,12 @@ struct DeviceCachePool {
       deferred_queue.pop_front();
       if (!blk) continue;
       deferred_bytes = (deferred_bytes >= blk->size) ? (deferred_bytes - blk->size) : 0u;
+      blk->require_hw_drain_on_free = false;
+      blk->last_free_seq = done_seq;
       ready_bytes += blk->size;
       ready_pool.emplace(blk->size, std::move(blk));
     }
+    has_deferred.store(!deferred_queue.empty(), std::memory_order_relaxed);
   }
 
   void update_peaks_locked(uint64_t hbm_total_ctx) {
@@ -192,8 +200,10 @@ void release_pinned_block(void* opaque) {
         blk->buf = nullptr;
       } else {
         const uint64_t seq = grt_context_last_submit_seq(pool->ctx);
+        blk->last_free_seq = seq;
         pool->deferred_bytes += blk->size;
         pool->deferred_queue.push_back(PendingBlock{std::move(blk), seq});
+        pool->has_deferred.store(true, std::memory_order_relaxed);
       }
     }
   }
@@ -249,8 +259,19 @@ void cached_block_deleter(void* opaque) {
       } else {
         pool->live_by_addr.erase(blk->addr);
         const uint64_t seq = grt_context_last_submit_seq(pool->ctx);
-        pool->deferred_bytes += blk->size;
-        pool->deferred_queue.push_back(PendingBlock{std::move(blk), seq});
+        blk->last_free_seq = seq;
+        if (blk->require_hw_drain_on_free) {
+          pool->deferred_bytes += blk->size;
+          pool->deferred_queue.push_back(PendingBlock{std::move(blk), seq});
+          pool->has_deferred.store(true, std::memory_order_relaxed);
+        } else {
+          // Stream-ordered FIFO reuse on the Compute Stream (matching PyTorch
+          // CUDACachingAllocator): subsequent Compute ops are strictly ordered
+          // after prior Compute/DMA uses without waiting for hardware drain.
+          // Unmapping via `grt_buffer_free` still enforces `last_free_seq <= done_seq`.
+          pool->ready_bytes += blk->size;
+          pool->ready_pool.emplace(blk->size, std::move(blk));
+        }
       }
     }
   }
@@ -304,13 +325,20 @@ class GaudiCachingAllocator final : public c10::Allocator {
     auto pool = get_device_pool(dev, ctx);
     const size_t bucket = round_cache_size(n);
 
-    // 1. Poll hardware completions outside `pool->mu` (prevents any ExternalPin callback deadlock).
-    const uint64_t done_seq = grt_context_poll_completed_seq(ctx);
+    // 1. Poll hardware completions outside `pool->mu` only when deferred secondary-stream
+    //    blocks exist (zero SCAL poll overhead on the common Compute-stream hit fast path).
+    uint64_t done_seq = 0ull;
+    const bool polled = pool->has_deferred.load(std::memory_order_relaxed);
+    if (polled) {
+      done_seq = grt_context_poll_completed_seq(ctx);
+    }
 
     std::shared_ptr<CachedBlock> hit;
     {
       std::lock_guard<std::mutex> lk(pool->mu);
-      pool->promote_completed_locked(done_seq);
+      if (polled) {
+        pool->promote_completed_locked(done_seq);
+      }
       auto it = pool->ready_pool.lower_bound(bucket);
       const size_t max_accept = std::max(bucket * 2u, bucket + 65536u);
       if (it != pool->ready_pool.end() && it->first <= max_accept) {
@@ -333,25 +361,29 @@ class GaudiCachingAllocator final : public c10::Allocator {
     grt_buffer_t* raw_buf = nullptr;
     int32_t rc = grt_buffer_alloc(ctx, bucket, &raw_buf);
     if (rc != GRT_OK) {
-      // Stage 1: release all ready cached blocks back to driver and retry.
+      // Stage 1: release only hardware-completed ready blocks back to driver (no host sync).
+      const uint64_t stage1_done = grt_context_poll_completed_seq(ctx);
       std::vector<grt_buffer_t*> to_free;
       {
         std::lock_guard<std::mutex> lk(pool->mu);
-        to_free.reserve(pool->ready_pool.size());
-        for (auto& kv : pool->ready_pool) {
-          if (kv.second && kv.second->buf) {
-            to_free.push_back(kv.second->buf);
-            kv.second->buf = nullptr;
+        pool->promote_completed_locked(stage1_done);
+        for (auto it = pool->ready_pool.begin(); it != pool->ready_pool.end();) {
+          auto& blk = it->second;
+          if (blk && blk->buf && blk->last_free_seq <= stage1_done) {
+            pool->ready_bytes = (pool->ready_bytes >= blk->size) ? (pool->ready_bytes - blk->size) : 0u;
+            to_free.push_back(blk->buf);
+            blk->buf = nullptr;
+            it = pool->ready_pool.erase(it);
+          } else {
+            ++it;
           }
         }
-        pool->ready_pool.clear();
-        pool->ready_bytes = 0u;
       }
       drain_buffers_unlocked(to_free);
       rc = grt_buffer_alloc(ctx, bucket, &raw_buf);
     }
     if (rc != GRT_OK && grt_context_is_capturing(ctx) == 0) {
-      // Stage 2: synchronize Compute Stream to drain all deferred blocks, free them, and retry.
+      // Stage 2: synchronize Compute Stream to drain all in-flight cached & deferred blocks.
       (void)grt_context_sync(ctx);
       std::vector<grt_buffer_t*> to_free;
       {
@@ -373,6 +405,7 @@ class GaudiCachingAllocator final : public c10::Allocator {
         }
         pool->deferred_queue.clear();
         pool->deferred_bytes = 0u;
+        pool->has_deferred.store(false, std::memory_order_relaxed);
       }
       drain_buffers_unlocked(to_free);
       rc = grt_buffer_alloc(ctx, bucket, &raw_buf);
@@ -642,16 +675,24 @@ void empty_cache(int device_idx) {
   if (!ctx || !pool) return;
 
   const bool capturing = (grt_context_is_capturing(ctx) == 1);
+  uint64_t done_seq = grt_context_poll_completed_seq(ctx);
   if (!capturing) {
-    bool has_deferred = false;
+    bool needs_sync = false;
     {
       std::lock_guard<std::mutex> lk(pool->mu);
-      has_deferred = !pool->deferred_queue.empty();
+      needs_sync = !pool->deferred_queue.empty();
+      if (!needs_sync) {
+        for (const auto& kv : pool->ready_pool) {
+          if (kv.second && kv.second->last_free_seq > done_seq) {
+            needs_sync = true;
+            break;
+          }
+        }
+      }
     }
-    if (has_deferred) {
+    if (needs_sync) {
       check_grt(grt_context_sync(ctx), "empty_cache grt_context_sync");
-    } else {
-      (void)grt_context_poll_completed_seq(ctx);
+      done_seq = grt_context_last_submit_seq(ctx);
     }
   }
 
@@ -659,14 +700,17 @@ void empty_cache(int device_idx) {
   {
     std::lock_guard<std::mutex> lk(pool->mu);
     to_free.reserve(pool->ready_pool.size() + (capturing ? 0u : pool->deferred_queue.size()));
-    for (auto& kv : pool->ready_pool) {
-      if (kv.second && kv.second->buf) {
-        to_free.push_back(kv.second->buf);
-        kv.second->buf = nullptr;
+    for (auto it = pool->ready_pool.begin(); it != pool->ready_pool.end();) {
+      auto& blk = it->second;
+      if (blk && blk->buf && (!capturing || blk->last_free_seq <= done_seq)) {
+        pool->ready_bytes = (pool->ready_bytes >= blk->size) ? (pool->ready_bytes - blk->size) : 0u;
+        to_free.push_back(blk->buf);
+        blk->buf = nullptr;
+        it = pool->ready_pool.erase(it);
+      } else {
+        ++it;
       }
     }
-    pool->ready_pool.clear();
-    pool->ready_bytes = 0u;
     if (!capturing) {
       for (auto& pb : pool->deferred_queue) {
         if (pb.block && pb.block->buf) {
@@ -676,6 +720,7 @@ void empty_cache(int device_idx) {
       }
       pool->deferred_queue.clear();
       pool->deferred_bytes = 0u;
+      pool->has_deferred.store(false, std::memory_order_relaxed);
     }
   }
   drain_buffers_unlocked(to_free);
@@ -795,6 +840,16 @@ void mark_block_bypass_cache(int device_idx, uint64_t addr) {
   std::lock_guard<std::mutex> lk(pool->mu);
   if (auto blk = pool->find_containing_locked(addr)) {
     blk->bypass_cache = true;
+  }
+}
+
+void mark_block_deferred_free(int device_idx, uint64_t addr) {
+  if (addr == 0ull) return;
+  auto pool = find_device_pool(device_idx);
+  if (!pool) return;
+  std::lock_guard<std::mutex> lk(pool->mu);
+  if (auto blk = pool->find_containing_locked(addr)) {
+    blk->require_hw_drain_on_free = true;
   }
 }
 
