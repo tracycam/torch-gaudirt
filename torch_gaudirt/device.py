@@ -49,16 +49,27 @@ class DeviceProperties:
     uuid: str
 
 
-class Stream:
+class Stream(torch.Stream):
     """Logical execution stream bound to a Gaudi2 device's shared Compute Stream."""
+
+    def __new__(
+        cls,
+        device: Optional[Union[int, str, torch.device]] = None,
+        priority: int = 0,
+    ) -> "Stream":
+        idx = _normalize_device_index(device)
+        obj = super().__new__(cls, device=f"gaudi:{idx}", priority=int(priority))
+        obj._device_idx = idx
+        obj._priority = int(priority)
+        return obj
 
     def __init__(
         self,
         device: Optional[Union[int, str, torch.device]] = None,
         priority: int = 0,
     ) -> None:
-        self._device_idx = _normalize_device_index(device)
-        self._priority = int(priority)
+        # Constructed in `__new__` for `torch.Stream` C-extension compatibility.
+        pass
 
     @property
     def device_index(self) -> int:

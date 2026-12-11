@@ -3368,21 +3368,71 @@ std::tuple<at::Tensor, at::Tensor> gaudi_min_dim(const at::Tensor& self, int64_t
 // Tier 1 Arange, Cat, Embedding & MME GEMM / BMM / AddMM
 // -----------------------------------------------------------------------------
 
+void gaudi_record_stream(at::Tensor& self, c10::Stream /*s*/) {
+  require_gaudi_device(self, "gaudi::record_stream");
+}
+
 at::Tensor& gaudi_arange_start_out(const at::Scalar& start,
                                    const at::Scalar& end,
                                    const at::Scalar& step,
                                    at::Tensor& out) {
   const int dev = require_gaudi_device(out, "gaudi::arange");
   grt_context_t* ctx = get_context(dev);
-  TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
-              "gaudi::arange: host-initialized arange is not supported during torch.gaudi.graph capture");
   at::Tensor cpu_t = at::arange(start, end, step, out.options().device(at::kCPU));
   if (out.sizes() != cpu_t.sizes()) {
     out.resize_(cpu_t.sizes());
   }
   TORCH_CHECK(out.is_contiguous(), "gaudi::arange: output tensor must be contiguous");
-  if (cpu_t.numel() > 0) {
+  const int64_t n = cpu_t.numel();
+  if (n == 0) {
+    return out;
+  }
+  if (grt_context_is_capturing(ctx) == 0) {
     gaudi_copy_from(cpu_t, out, false);
+    return out;
+  }
+
+  // Capture-safe on-device arange (zero H2D copy):
+  // fill(step) -> exclusive cumsum -> add(start).
+  if (n == 1) {
+    return gaudi_fill_scalar_(out, start);
+  }
+  const auto st = out.scalar_type();
+  if (st == at::kLong) {
+    const int64_t s0 = start.toLong();
+    const int64_t d0 = step.toLong();
+    const int64_t s_last = s0 + (n - 1) * d0;
+    TORCH_CHECK(std::abs(s0) <= (1ll << 24) && std::abs(d0) <= (1ll << 24) &&
+                    s_last >= std::numeric_limits<int32_t>::min() &&
+                    s_last <= std::numeric_limits<int32_t>::max(),
+                "gaudi::arange: captured int64 arange out of int32 exact range");
+    at::Tensor i32 = at::empty({n}, out.options().dtype(at::kInt));
+    gaudi_arange_start_out(start, end, step, i32);
+    gaudi_copy_from(cast_i32_to_i64_device(i32), out, false);
+    return out;
+  }
+  if (st == at::kHalf) {
+    at::Tensor f32 = at::empty({n}, out.options().dtype(at::kFloat));
+    gaudi_arange_start_out(start, end, step, f32);
+    gaudi_copy_from(gaudi_cast_same_device(f32, at::kHalf), out, false);
+    return out;
+  }
+  TORCH_CHECK(st == at::kInt || st == at::kFloat || st == at::kBFloat16,
+              "gaudi::arange: captured arange unsupported dtype ", st);
+  TORCH_CHECK(n <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::arange: length exceeds INT32_MAX");
+  at::Tensor tmp = at::empty({n}, out.options());
+  gaudi_fill_scalar_(tmp, step);
+  const grt_addr_t ta = resolve_tensor_addr(dev, tmp);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  gaudirt::ops::cumsum_last_dim(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(ta), gaudirt::capi::to_addr_ref(oa),
+      1u, static_cast<uint32_t>(n), to_gaudirt_dtype(st, "gaudi::arange"),
+      /*exclusive=*/true);
+  track_op(ctx, {{ta, tensor_nbytes(tmp)}}, {{oa, tensor_nbytes(out)}});
+  if (start.toDouble() != 0.0) {
+    gaudi_add_scalar_inplace(out, start, at::Scalar(1));
   }
   return out;
 }
@@ -4253,6 +4303,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("sort.values", TORCH_FN(gaudi_sort_values));
 
   // Core Arange, Linspace, Unfold, LayerNorm, Cat, Embedding & MME GEMM / BMM / AddMM
+  m.impl("record_stream", TORCH_FN(gaudi_record_stream));
   m.impl("arange.start_out", TORCH_FN(gaudi_arange_start_out));
   m.impl("linspace.out", TORCH_FN(gaudi_linspace_out));
   m.impl("unfold", TORCH_FN(gaudi_unfold));

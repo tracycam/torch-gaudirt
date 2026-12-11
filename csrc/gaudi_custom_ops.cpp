@@ -536,6 +536,84 @@ at::Tensor& causal_conv1d_update_out_impl(
   return out;
 }
 
+at::Tensor& causal_conv1d_verify_out_impl(
+    const at::Tensor& x, const at::Tensor& weight, const std::optional<at::Tensor>& bias_opt,
+    const at::Tensor& state_indices, const at::Tensor& conv_state,
+    at::Tensor& inter_conv, at::Tensor& out,
+    const std::optional<at::Tensor>& parent_idx_opt,
+    bool apply_silu, int64_t pad_slot_id) {
+  const int dev = require_gaudi_device(x, "causal_conv1d_verify x");
+  require_gaudi_device(weight, "causal_conv1d_verify weight", dev);
+  require_gaudi_device(state_indices, "causal_conv1d_verify state_indices", dev);
+  require_gaudi_device(conv_state, "causal_conv1d_verify conv_state", dev);
+  require_gaudi_device(inter_conv, "causal_conv1d_verify inter_conv", dev);
+  require_gaudi_device(out, "causal_conv1d_verify out", dev);
+  TORCH_CHECK(x.dim() == 2 && weight.is_contiguous() && state_indices.is_contiguous() &&
+                  conv_state.is_contiguous() && inter_conv.is_contiguous() && out.is_contiguous(),
+              "gaudi::causal_conv1d_verify: contiguous weight/state_indices/conv_state/inter_conv/out required");
+  TORCH_CHECK(inter_conv.dim() == 4,
+              "gaudi::causal_conv1d_verify: inter_conv must be 4D [inter_slots, draft_tokens, state_len, dim]");
+  const uint32_t batch_size = static_cast<uint32_t>(state_indices.size(0));
+  const uint32_t draft_tokens = static_cast<uint32_t>(inter_conv.size(1));
+  const uint32_t inter_slots = static_cast<uint32_t>(inter_conv.size(0));
+  TORCH_CHECK(static_cast<uint64_t>(x.size(0)) == static_cast<uint64_t>(batch_size) * draft_tokens &&
+                  out.sizes() == x.sizes(),
+              "gaudi::causal_conv1d_verify: x/out rows must equal batch_size * draft_tokens");
+  TORCH_CHECK(inter_conv.size(2) == conv_state.size(1) && inter_conv.size(3) == x.size(1),
+              "gaudi::causal_conv1d_verify: inter_conv trailing shape mismatch");
+
+  gaudirt::ops::CausalConv1dConfig ccfg{};
+  ccfg.dim = static_cast<uint32_t>(x.size(1));
+  ccfg.width = static_cast<uint32_t>(weight.size(0));
+  ccfg.state_len = static_cast<uint32_t>(conv_state.size(1));
+  ccfg.num_slots = static_cast<uint32_t>(conv_state.size(0));
+  ccfg.apply_silu = apply_silu;
+  ccfg.pad_slot_id = static_cast<int32_t>(pad_slot_id);
+  ccfg.weight_dtype = to_gaudirt_dtype(weight.scalar_type(), "causal_conv1d_verify");
+  const uint32_t x_row_stride = resolve_2d_row_stride(
+      x, static_cast<uint32_t>(x.size(0)), ccfg.dim, "gaudi::causal_conv1d_verify x");
+
+  grt_context_t* ctx = get_context(dev);
+  const grt_addr_t xa = resolve_tensor_addr(dev, x);
+  const grt_addr_t wa = resolve_tensor_addr(dev, weight);
+  grt_addr_t ba{0ull, 0ull, 0u, 0ll};
+  size_t bnb = 0u;
+  if (bias_opt.has_value() && bias_opt->defined()) {
+    require_gaudi_device(*bias_opt, "causal_conv1d_verify bias", dev);
+    TORCH_CHECK(bias_opt->is_contiguous(), "gaudi::causal_conv1d_verify: contiguous bias required");
+    ba = resolve_tensor_addr(dev, *bias_opt);
+    bnb = tensor_nbytes(*bias_opt);
+  }
+  grt_addr_t pa{0ull, 0ull, 0u, 0ll};
+  size_t pnb = 0u;
+  if (parent_idx_opt.has_value() && parent_idx_opt->defined()) {
+    require_gaudi_device(*parent_idx_opt, "causal_conv1d_verify parent_idx", dev);
+    TORCH_CHECK(parent_idx_opt->is_contiguous() && parent_idx_opt->scalar_type() == at::kInt &&
+                    parent_idx_opt->dim() == 2 && parent_idx_opt->size(0) == batch_size &&
+                    parent_idx_opt->size(1) == draft_tokens,
+                "gaudi::causal_conv1d_verify: parent_idx must be contiguous INT32 [batch_size, draft_tokens]");
+    pa = resolve_tensor_addr(dev, *parent_idx_opt);
+    pnb = tensor_nbytes(*parent_idx_opt);
+  }
+  const grt_addr_t sia = resolve_tensor_addr(dev, state_indices);
+  const grt_addr_t sta = resolve_tensor_addr(dev, conv_state);
+  const grt_addr_t ica = resolve_tensor_addr(dev, inter_conv);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+
+  gaudirt::ops::causal_conv1d_verify(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), ccfg,
+      gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(wa), gaudirt::capi::to_addr_ref(ba),
+      gaudirt::capi::to_addr_ref(sia), gaudirt::capi::to_addr_ref(sta),
+      gaudirt::capi::to_addr_ref(ica), gaudirt::capi::to_addr_ref(oa),
+      gaudirt::capi::to_addr_ref(pa),
+      batch_size, draft_tokens, inter_slots, x_row_stride);
+  track_op(ctx,
+           {{xa, tensor_view_span_bytes(x)}, {wa, tensor_nbytes(weight)}, {ba, bnb},
+            {sia, tensor_nbytes(state_indices)}, {sta, tensor_nbytes(conv_state)}, {pa, pnb}},
+           {{ica, tensor_nbytes(inter_conv)}, {oa, tensor_nbytes(out)}});
+  return out;
+}
+
 void delta_rule_prepare_gates_out_impl(
     const at::Tensor& a_raw, const at::Tensor& b_raw,
     const at::Tensor& a_log, const at::Tensor& dt_bias,
@@ -693,6 +771,168 @@ at::Tensor& delta_rule_prefill_wy_out_impl(
   return delta_rule_dispatch(true, q, k, v, log_decay, beta, query_start_loc,
                              cache_indices, has_initial_state, ssm_state, out,
                              "scalar", l2_norm_qk, q_scale_opt, pad_slot_id);
+}
+
+at::Tensor& delta_rule_verify_out_impl(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    const at::Tensor& log_decay, const at::Tensor& beta,
+    const at::Tensor& cache_indices, const at::Tensor& ssm_state,
+    at::Tensor& inter_ssm, at::Tensor& out,
+    const std::optional<at::Tensor>& parent_idx_opt,
+    const std::string& decay_mode, bool l2_norm_qk, std::optional<double> q_scale_opt,
+    int64_t pad_slot_id) {
+  const int dev = require_gaudi_device(q, "delta_rule_verify q");
+  require_gaudi_device(k, "delta_rule_verify k", dev);
+  require_gaudi_device(v, "delta_rule_verify v", dev);
+  require_gaudi_device(log_decay, "delta_rule_verify log_decay", dev);
+  require_gaudi_device(beta, "delta_rule_verify beta", dev);
+  require_gaudi_device(cache_indices, "delta_rule_verify cache_indices", dev);
+  require_gaudi_device(ssm_state, "delta_rule_verify ssm_state", dev);
+  require_gaudi_device(inter_ssm, "delta_rule_verify inter_ssm", dev);
+  require_gaudi_device(out, "delta_rule_verify out", dev);
+  TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3 &&
+                  log_decay.is_contiguous() && beta.is_contiguous() &&
+                  cache_indices.is_contiguous() && ssm_state.is_contiguous() &&
+                  inter_ssm.is_contiguous() && out.is_contiguous(),
+              "gaudi::delta_rule_verify: expected 3D q/k/v and contiguous gates/metadata/states/out");
+  TORCH_CHECK(inter_ssm.dim() == 5 && inter_ssm.scalar_type() == ssm_state.scalar_type(),
+              "gaudi::delta_rule_verify: inter_ssm must be 5D [inter_slots, draft_tokens, HV, V, K] matching ssm_state dtype");
+  const uint32_t batch_size = static_cast<uint32_t>(cache_indices.size(0));
+  const uint32_t inter_slots = static_cast<uint32_t>(inter_ssm.size(0));
+  const uint32_t draft_tokens = static_cast<uint32_t>(inter_ssm.size(1));
+  TORCH_CHECK(static_cast<uint64_t>(q.size(0)) == static_cast<uint64_t>(batch_size) * draft_tokens &&
+                  out.sizes() == v.sizes(),
+              "gaudi::delta_rule_verify: q/out token count must equal batch_size * draft_tokens");
+  const uint32_t q_tok_stride = resolve_3d_tok_stride(q, "gaudi::delta_rule_verify q");
+  const uint32_t k_tok_stride = resolve_3d_tok_stride(k, "gaudi::delta_rule_verify k");
+  const uint32_t v_tok_stride = resolve_3d_tok_stride(v, "gaudi::delta_rule_verify v");
+
+  gaudirt::ops::DeltaRuleConfig dcfg{};
+  dcfg.num_k_heads = static_cast<uint32_t>(q.size(1));
+  dcfg.num_v_heads = static_cast<uint32_t>(v.size(1));
+  dcfg.head_k_dim = static_cast<uint32_t>(q.size(2));
+  dcfg.head_v_dim = static_cast<uint32_t>(v.size(2));
+  dcfg.num_slots = static_cast<uint32_t>(ssm_state.size(0));
+  dcfg.decay_mode = parse_decay_mode(decay_mode);
+  dcfg.state_dtype = to_gaudirt_dtype(ssm_state.scalar_type(), "delta_rule_verify");
+  dcfg.l2_norm_qk = l2_norm_qk;
+  if (q_scale_opt.has_value()) dcfg.q_scale = static_cast<float>(*q_scale_opt);
+  dcfg.pad_slot_id = static_cast<int32_t>(pad_slot_id);
+
+  grt_context_t* ctx = get_context(dev);
+  const grt_addr_t qa = resolve_tensor_addr(dev, q);
+  const grt_addr_t ka = resolve_tensor_addr(dev, k);
+  const grt_addr_t va = resolve_tensor_addr(dev, v);
+  const grt_addr_t ga = resolve_tensor_addr(dev, log_decay);
+  const grt_addr_t ba = resolve_tensor_addr(dev, beta);
+  const grt_addr_t cia = resolve_tensor_addr(dev, cache_indices);
+  const grt_addr_t sta = resolve_tensor_addr(dev, ssm_state);
+  const grt_addr_t isa = resolve_tensor_addr(dev, inter_ssm);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  grt_addr_t pa{0ull, 0ull, 0u, 0ll};
+  size_t pnb = 0u;
+  if (parent_idx_opt.has_value() && parent_idx_opt->defined()) {
+    require_gaudi_device(*parent_idx_opt, "delta_rule_verify parent_idx", dev);
+    TORCH_CHECK(parent_idx_opt->is_contiguous() && parent_idx_opt->scalar_type() == at::kInt &&
+                    parent_idx_opt->dim() == 2 && parent_idx_opt->size(0) == batch_size &&
+                    parent_idx_opt->size(1) == draft_tokens,
+                "gaudi::delta_rule_verify: parent_idx must be contiguous INT32 [batch_size, draft_tokens]");
+    pa = resolve_tensor_addr(dev, *parent_idx_opt);
+    pnb = tensor_nbytes(*parent_idx_opt);
+  }
+
+  gaudirt::ops::delta_rule_verify(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), dcfg,
+      gaudirt::capi::to_addr_ref(qa), gaudirt::capi::to_addr_ref(ka), gaudirt::capi::to_addr_ref(va),
+      gaudirt::capi::to_addr_ref(ga), gaudirt::capi::to_addr_ref(ba),
+      gaudirt::capi::to_addr_ref(cia), gaudirt::capi::to_addr_ref(sta),
+      gaudirt::capi::to_addr_ref(isa), gaudirt::capi::to_addr_ref(oa),
+      gaudirt::capi::to_addr_ref(pa),
+      batch_size, draft_tokens, inter_slots,
+      q_tok_stride, k_tok_stride, v_tok_stride);
+  track_op(ctx,
+           {{qa, tensor_view_span_bytes(q)}, {ka, tensor_view_span_bytes(k)},
+            {va, tensor_view_span_bytes(v)}, {ga, tensor_nbytes(log_decay)},
+            {ba, tensor_nbytes(beta)}, {cia, tensor_nbytes(cache_indices)},
+            {sta, tensor_nbytes(ssm_state)}, {pa, pnb}},
+           {{isa, tensor_nbytes(inter_ssm)}, {oa, tensor_nbytes(out)}});
+  return out;
+}
+
+at::Tensor& state_pool_spec_commit_impl(
+    at::Tensor& dst_pool, const at::Tensor& src_inter,
+    const at::Tensor& dst_slots, const at::Tensor& src_steps,
+    const std::optional<at::Tensor>& track_dst_slots_opt,
+    const std::optional<at::Tensor>& track_src_steps_opt,
+    int64_t pad_slot_id) {
+  const int dev = require_gaudi_device(dst_pool, "state_pool_spec_commit dst_pool");
+  require_gaudi_device(src_inter, "state_pool_spec_commit src_inter", dev);
+  require_gaudi_device(dst_slots, "state_pool_spec_commit dst_slots", dev);
+  require_gaudi_device(src_steps, "state_pool_spec_commit src_steps", dev);
+  TORCH_CHECK(dst_pool.is_contiguous() && src_inter.is_contiguous() &&
+                  dst_slots.is_contiguous() && src_steps.is_contiguous(),
+              "gaudi::state_pool_spec_commit_: contiguous tensors required");
+  TORCH_CHECK(dst_pool.dim() >= 3 && src_inter.dim() == dst_pool.dim() + 1 &&
+                  dst_pool.size(0) == src_inter.size(0) &&
+                  dst_pool.scalar_type() == src_inter.scalar_type(),
+              "gaudi::state_pool_spec_commit_: dst_pool [L, S, ...] vs src_inter [L, BS_max, K, ...] mismatch");
+  TORCH_CHECK(dst_slots.dim() == 1 && src_steps.dim() == 1 &&
+                  dst_slots.size(0) == src_steps.size(0) &&
+                  dst_slots.scalar_type() == at::kInt && src_steps.scalar_type() == at::kInt,
+              "gaudi::state_pool_spec_commit_: dst_slots and src_steps must be 1D INT32 [batch_size]");
+  int64_t state_elems = 1;
+  for (int64_t d = 2; d < dst_pool.dim(); ++d) {
+    TORCH_CHECK(dst_pool.size(d) == src_inter.size(d + 1),
+                "gaudi::state_pool_spec_commit_: trailing state shape mismatch at dim ", d);
+    state_elems *= dst_pool.size(d);
+  }
+  const int64_t state_bytes64 = state_elems * static_cast<int64_t>(dst_pool.element_size());
+  TORCH_CHECK(state_bytes64 > 0 && state_bytes64 <= std::numeric_limits<uint32_t>::max(),
+              "gaudi::state_pool_spec_commit_: state_bytes out of range");
+
+  const uint32_t num_layers = static_cast<uint32_t>(dst_pool.size(0));
+  const uint32_t dst_num_slots = static_cast<uint32_t>(dst_pool.size(1));
+  const uint32_t inter_num_slots = static_cast<uint32_t>(src_inter.size(1));
+  const uint32_t draft_tokens = static_cast<uint32_t>(src_inter.size(2));
+  const uint32_t batch_size = static_cast<uint32_t>(dst_slots.size(0));
+  if (num_layers == 0u || batch_size == 0u) return dst_pool;
+
+  grt_context_t* ctx = get_context(dev);
+  const grt_addr_t da = resolve_tensor_addr(dev, dst_pool);
+  const grt_addr_t sa = resolve_tensor_addr(dev, src_inter);
+  const grt_addr_t sla = resolve_tensor_addr(dev, dst_slots);
+  const grt_addr_t sta = resolve_tensor_addr(dev, src_steps);
+  grt_addr_t tsla{0ull, 0ull, 0u, 0ll};
+  grt_addr_t tsta{0ull, 0ull, 0u, 0ll};
+  size_t tsl_nb = 0u, tst_nb = 0u;
+  if (track_dst_slots_opt.has_value() && track_dst_slots_opt->defined() &&
+      track_src_steps_opt.has_value() && track_src_steps_opt->defined()) {
+    require_gaudi_device(*track_dst_slots_opt, "state_pool_spec_commit track_dst_slots", dev);
+    require_gaudi_device(*track_src_steps_opt, "state_pool_spec_commit track_src_steps", dev);
+    TORCH_CHECK(track_dst_slots_opt->is_contiguous() && track_src_steps_opt->is_contiguous() &&
+                    track_dst_slots_opt->scalar_type() == at::kInt &&
+                    track_src_steps_opt->scalar_type() == at::kInt &&
+                    track_dst_slots_opt->numel() == batch_size &&
+                    track_src_steps_opt->numel() == batch_size,
+                "gaudi::state_pool_spec_commit_: track tensors must be contiguous INT32 [batch_size]");
+    tsla = resolve_tensor_addr(dev, *track_dst_slots_opt);
+    tsta = resolve_tensor_addr(dev, *track_src_steps_opt);
+    tsl_nb = tensor_nbytes(*track_dst_slots_opt);
+    tst_nb = tensor_nbytes(*track_src_steps_opt);
+  }
+
+  gaudirt::ops::state_pool_spec_commit(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(da), gaudirt::capi::to_addr_ref(sa),
+      gaudirt::capi::to_addr_ref(sla), gaudirt::capi::to_addr_ref(sta),
+      gaudirt::capi::to_addr_ref(tsla), gaudirt::capi::to_addr_ref(tsta),
+      num_layers, dst_num_slots, inter_num_slots, draft_tokens,
+      static_cast<uint32_t>(state_bytes64), batch_size, static_cast<int32_t>(pad_slot_id));
+  track_op(ctx,
+           {{sa, tensor_nbytes(src_inter)}, {sla, tensor_nbytes(dst_slots)},
+            {sta, tensor_nbytes(src_steps)}, {tsla, tsl_nb}, {tsta, tst_nb}},
+           {{da, tensor_nbytes(dst_pool)}});
+  return dst_pool;
 }
 
 at::Tensor& moe_block_out_impl(
@@ -2008,6 +2248,24 @@ at::Tensor& row_scatter_inplace_meta(const std::optional<at::Tensor>&, const at:
                                      at::Tensor& dst, bool) {
   return dst;
 }
+at::Tensor& causal_conv1d_verify_out_meta(
+    const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
+    const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor& out,
+    const std::optional<at::Tensor>&, bool, int64_t) {
+  return out;
+}
+at::Tensor& delta_rule_verify_out_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, at::Tensor&, at::Tensor& out,
+    const std::optional<at::Tensor>&, const std::string&, bool, std::optional<double>, int64_t) {
+  return out;
+}
+at::Tensor& state_pool_spec_commit_meta(
+    at::Tensor& dst_pool, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, int64_t) {
+  return dst_pool;
+}
 
 }  // namespace
 
@@ -2024,9 +2282,12 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("gated_mul_add_out(Tensor x, Tensor gate, Tensor(o!) out, Tensor? residual=None, bool sigmoid_gate=True, bool gate_is_row_scalar=False) -> Tensor(o!)");
   m.def("causal_conv1d_prefill_out(Tensor x, Tensor weight, Tensor? bias, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor(s!) conv_state, Tensor(o!) out, bool apply_silu=True, int pad_slot_id=-1) -> Tensor(o!)");
   m.def("causal_conv1d_update_out(Tensor x, Tensor weight, Tensor? bias, Tensor state_indices, Tensor(s!) conv_state, Tensor(o!) out, bool apply_silu=True, int pad_slot_id=-1) -> Tensor(o!)");
+  m.def("causal_conv1d_verify_out(Tensor x, Tensor weight, Tensor? bias, Tensor state_indices, Tensor conv_state, Tensor(i!) inter_conv, Tensor(o!) out, Tensor? parent_idx=None, bool apply_silu=True, int pad_slot_id=-1) -> Tensor(o!)");
   m.def("delta_rule_prepare_gates_out(Tensor a_raw, Tensor b_raw, Tensor a_log, Tensor dt_bias, Tensor(g!) out_log_decay, Tensor(b!) out_beta) -> ()");
   m.def("delta_rule_recurrent_out(Tensor q, Tensor k, Tensor v, Tensor log_decay, Tensor beta, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor(s!) ssm_state, Tensor(o!) out, str decay_mode='scalar', bool l2_norm_qk=True, float? q_scale=None, int pad_slot_id=-1) -> Tensor(o!)");
   m.def("delta_rule_prefill_wy_out(Tensor q, Tensor k, Tensor v, Tensor log_decay, Tensor beta, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor(s!) ssm_state, Tensor(o!) out, bool l2_norm_qk=True, float? q_scale=None, int pad_slot_id=-1) -> Tensor(o!)");
+  m.def("delta_rule_verify_out(Tensor q, Tensor k, Tensor v, Tensor log_decay, Tensor beta, Tensor cache_indices, Tensor ssm_state, Tensor(i!) inter_ssm, Tensor(o!) out, Tensor? parent_idx=None, str decay_mode='scalar', bool l2_norm_qk=True, float? q_scale=None, int pad_slot_id=-1) -> Tensor(o!)");
+  m.def("state_pool_spec_commit_(Tensor(d!) dst_pool, Tensor src_inter, Tensor dst_slots, Tensor src_steps, Tensor? track_dst_slots=None, Tensor? track_src_steps=None, int pad_slot_id=-1) -> Tensor(d!)");
   m.def("moe_block_out(Tensor x, Tensor w_router, Tensor w13, Tensor w2, Tensor(o!) out, int top_k, Tensor? correction_bias=None, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? residual=None, Tensor? hbm_workspace=None, int local_begin=0, int local_experts=0, str quant_mode='bf16', str scoring_mode='softmax', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, bool renormalize=True, float routed_scale=1.0, float clamp_limit=0.0) -> Tensor(o!)");
   m.def("moe_router_topk_out(Tensor logits, Tensor(w!) out_weights, Tensor(i!) out_ids, int top_k, Tensor? correction_bias=None, str scoring_mode='softmax', bool renormalize=True, float routed_scale=1.0) -> (Tensor, Tensor)");
   m.def("moe_routed_experts_out(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor w13, Tensor w2, Tensor(o!) out, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? hbm_workspace=None, int num_experts=0, int local_begin=0, int local_experts=0, str quant_mode='bf16', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, float clamp_limit=0.0) -> Tensor(o!)");
@@ -2058,9 +2319,12 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("gated_mul_add_out", TORCH_FN(gated_mul_add_out_impl));
   m.impl("causal_conv1d_prefill_out", TORCH_FN(causal_conv1d_prefill_out_impl));
   m.impl("causal_conv1d_update_out", TORCH_FN(causal_conv1d_update_out_impl));
+  m.impl("causal_conv1d_verify_out", TORCH_FN(causal_conv1d_verify_out_impl));
   m.impl("delta_rule_prepare_gates_out", TORCH_FN(delta_rule_prepare_gates_out_impl));
   m.impl("delta_rule_recurrent_out", TORCH_FN(delta_rule_recurrent_out_impl));
   m.impl("delta_rule_prefill_wy_out", TORCH_FN(delta_rule_prefill_wy_out_impl));
+  m.impl("delta_rule_verify_out", TORCH_FN(delta_rule_verify_out_impl));
+  m.impl("state_pool_spec_commit_", TORCH_FN(state_pool_spec_commit_impl));
   m.impl("moe_block_out", TORCH_FN(moe_block_out_impl));
   m.impl("moe_router_topk_out", TORCH_FN(moe_router_topk_out_impl));
   m.impl("moe_routed_experts_out", TORCH_FN(moe_routed_experts_out_impl));
@@ -2092,9 +2356,12 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("gated_mul_add_out", TORCH_FN(gated_mul_add_out_meta));
   m.impl("causal_conv1d_prefill_out", TORCH_FN(causal_conv1d_prefill_out_meta));
   m.impl("causal_conv1d_update_out", TORCH_FN(causal_conv1d_update_out_meta));
+  m.impl("causal_conv1d_verify_out", TORCH_FN(causal_conv1d_verify_out_meta));
   m.impl("delta_rule_prepare_gates_out", TORCH_FN(delta_rule_prepare_gates_out_meta));
   m.impl("delta_rule_recurrent_out", TORCH_FN(delta_rule_recurrent_out_meta));
   m.impl("delta_rule_prefill_wy_out", TORCH_FN(delta_rule_prefill_wy_out_meta));
+  m.impl("delta_rule_verify_out", TORCH_FN(delta_rule_verify_out_meta));
+  m.impl("state_pool_spec_commit_", TORCH_FN(state_pool_spec_commit_meta));
   m.impl("moe_block_out", TORCH_FN(moe_block_out_meta));
   m.impl("moe_router_topk_out", TORCH_FN(moe_router_topk_out_meta));
   m.impl("moe_routed_experts_out", TORCH_FN(moe_routed_experts_out_meta));

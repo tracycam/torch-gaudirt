@@ -458,8 +458,16 @@ struct GaudiDeviceGuardImpl final : public c10::impl::DeviceGuardImplInterface {
     return getStream(d);
   }
 
+  c10::Stream getNewStream(c10::Device d, int /*priority*/ = 0) const override {
+    return getStream(d);
+  }
+
   c10::Stream exchangeStream(c10::Stream s) const noexcept override {
     return s;
+  }
+
+  bool queryStream(const c10::Stream& /*stream*/) const override {
+    return true;
   }
 
   c10::DeviceIndex deviceCount() const noexcept override {
