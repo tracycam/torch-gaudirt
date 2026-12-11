@@ -5,9 +5,11 @@
 #include "gaudi_runtime.hpp"
 #else
 #include "gaudirt/ops/ops.hpp"
+#include <c10/core/impl/DeviceGuardImplInterface.h>
 #endif
 
 #include <ATen/detail/PrivateUse1HooksInterface.h>
+#include <c10/core/CPUAllocator.h>
 #include <torch/extension.h>
 
 #include <algorithm>
@@ -31,12 +33,92 @@ int resolve_dev(int device_idx) {
   return (device_idx < 0) ? current_device() : device_idx;
 }
 #else
+constexpr c10::DeviceType kHostGaudiDeviceType = c10::DeviceType::PrivateUse1;
+constexpr int kHostMaxGaudiDevices = 8;
 thread_local int g_host_current_dev = 0;
 
 [[noreturn]] void throw_no_device(const char* op) {
   throw std::runtime_error(std::string(op) +
                            ": torch-gaudirt built with TORCH_GAUDIRT_BUILD_DEVICE=OFF");
 }
+
+struct HostGaudiDeviceGuardImpl final : public c10::impl::DeviceGuardImplInterface {
+  HostGaudiDeviceGuardImpl() = default;
+
+  c10::DeviceType type() const override {
+    return kHostGaudiDeviceType;
+  }
+
+  c10::Device exchangeDevice(c10::Device d) const override {
+    TORCH_CHECK(d.type() == kHostGaudiDeviceType,
+                "HostGaudiDeviceGuardImpl: unexpected device type");
+    const int prev = g_host_current_dev;
+    if (d.has_index()) {
+      const int idx = static_cast<int>(d.index());
+      TORCH_CHECK(idx >= 0 && idx < kHostMaxGaudiDevices,
+                  "HostGaudiDeviceGuardImpl: device index out of [0, 8)");
+      g_host_current_dev = idx;
+    }
+    return c10::Device(kHostGaudiDeviceType, static_cast<c10::DeviceIndex>(prev));
+  }
+
+  c10::Device getDevice() const override {
+    return c10::Device(kHostGaudiDeviceType,
+                       static_cast<c10::DeviceIndex>(g_host_current_dev));
+  }
+
+  void setDevice(c10::Device d) const override {
+    TORCH_CHECK(d.type() == kHostGaudiDeviceType,
+                "HostGaudiDeviceGuardImpl: unexpected device type");
+    if (d.has_index()) {
+      const int idx = static_cast<int>(d.index());
+      TORCH_CHECK(idx >= 0 && idx < kHostMaxGaudiDevices,
+                  "HostGaudiDeviceGuardImpl: device index out of [0, 8)");
+      g_host_current_dev = idx;
+    }
+  }
+
+  void uncheckedSetDevice(c10::Device d) const noexcept override {
+    if (d.type() == kHostGaudiDeviceType && d.has_index()) {
+      const int idx = static_cast<int>(d.index());
+      if (idx >= 0 && idx < kHostMaxGaudiDevices) {
+        g_host_current_dev = idx;
+      }
+    }
+  }
+
+  c10::Stream getStream(c10::Device d) const noexcept override {
+    const c10::DeviceIndex idx =
+        d.has_index() ? d.index() : static_cast<c10::DeviceIndex>(g_host_current_dev);
+    return c10::Stream(c10::Stream::DEFAULT, c10::Device(kHostGaudiDeviceType, idx));
+  }
+
+  c10::Stream getDefaultStream(c10::Device d) const override {
+    return getStream(d);
+  }
+
+  c10::Stream getNewStream(c10::Device d, int /*priority*/ = 0) const override {
+    return getStream(d);
+  }
+
+  c10::Stream exchangeStream(c10::Stream s) const noexcept override {
+    return s;
+  }
+
+  bool queryStream(const c10::Stream& /*stream*/) const override {
+    return true;
+  }
+
+  c10::DeviceIndex deviceCount() const noexcept override {
+    return 0;
+  }
+
+  void synchronizeDevice(const c10::DeviceIndex /*device_index*/) const override {}
+
+  void synchronizeStream(const c10::Stream& /*stream*/) const override {}
+};
+
+C10_REGISTER_GUARD_IMPL(PrivateUse1, HostGaudiDeviceGuardImpl);
 #endif
 
 std::string lower_str(const std::string& s) {
@@ -109,6 +191,14 @@ struct GaudiHooksInterface final : public at::PrivateUse1HooksInterface {
 
   c10::DeviceIndex maybeExchangeDevice(c10::DeviceIndex device) const override {
     return exchangeDevice(device);
+  }
+
+  bool isPinnedPtr(const void* /*data*/) const override {
+    return false;
+  }
+
+  c10::Allocator* getPinnedMemoryAllocator() const override {
+    return c10::GetCPUAllocator();
   }
 };
 

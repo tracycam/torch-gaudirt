@@ -161,9 +161,13 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     assert torch.ops.gaudi.row_scatter_(st_src_m, ridx_m, st_m, False).shape == (16, 3, 256)
     assert torch.ops.gaudi.row_scatter_(None, ridx_m, st_m, True).shape == (16, 3, 256)
 
-    # Device module PyTorch compatibility surface
+    # Device module PyTorch compatibility surface (including native torch.Stream on host-only builds)
     s = torch.gaudi.current_stream(1)
+    assert isinstance(s, torch.Stream)
     assert s.device == torch.device("gaudi:1")
+    s_def = torch.gaudi.default_stream(2)
+    assert isinstance(s_def, torch.Stream) and s_def.device == torch.device("gaudi:2")
+    assert s.query() is True
     with torch.gaudi.stream(s):
         assert torch.gaudi.current_device() == 1
     with torch.gaudi.device(2):
