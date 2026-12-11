@@ -68,6 +68,65 @@ gaudirt::ops::MoeExecMode parse_moe_exec(const std::string& s) {
   TORCH_CHECK(false, "gaudi::moe_block: invalid exec_mode '", s, "'");
 }
 
+// Compute exact bounding byte span of a non-negative-stride view starting at its data_ptr.
+size_t tensor_view_span_bytes(const at::Tensor& t) {
+  if (t.numel() == 0) return 0u;
+  uint64_t max_off = 0ull;
+  for (int64_t d = 0; d < t.dim(); ++d) {
+    const int64_t sz = t.size(d);
+    const int64_t st = t.stride(d);
+    TORCH_CHECK(st >= 0, "gaudi: negative tensor strides are unsupported");
+    if (sz > 1) {
+      max_off += static_cast<uint64_t>(sz - 1) * static_cast<uint64_t>(st);
+    }
+  }
+  return static_cast<size_t>((max_off + 1ull) * static_cast<uint64_t>(t.element_size()));
+}
+
+// Validate a 2D [rows, cols] (or [rows, 1, cols]) view with contiguous last dim and uniform
+// row stride in [cols, UINT32_MAX]. Returns 0 when contiguous, or row_stride in elements.
+uint32_t resolve_2d_row_stride(const at::Tensor& t, uint32_t rows, uint32_t cols,
+                               const char* where) {
+  if (t.is_contiguous()) return 0u;
+  int64_t s0 = 0;
+  if (t.dim() == 2 && t.size(0) == static_cast<int64_t>(rows) &&
+      t.size(1) == static_cast<int64_t>(cols)) {
+    TORCH_CHECK(cols <= 1u || t.stride(1) == 1,
+                where, ": last dimension must be contiguous (stride == 1)");
+    s0 = t.stride(0);
+  } else if (t.dim() == 3 && t.size(1) == 1 &&
+             t.size(0) == static_cast<int64_t>(rows) &&
+             t.size(2) == static_cast<int64_t>(cols)) {
+    TORCH_CHECK(cols <= 1u || t.stride(2) == 1,
+                where, ": last dimension must be contiguous (stride == 1)");
+    s0 = t.stride(0);
+  } else {
+    TORCH_CHECK(false, where, ": non-contiguous input must be a 2D [rows, cols] view");
+  }
+  if (rows <= 1u) return 0u;
+  TORCH_CHECK(s0 >= static_cast<int64_t>(cols) &&
+                  s0 <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
+              where, ": 2D row stride must be in [cols, UINT32_MAX]");
+  return (s0 == static_cast<int64_t>(cols)) ? 0u : static_cast<uint32_t>(s0);
+}
+
+// Validate a 3D [T, H, D] view with contiguous inner [H, D] and uniform token stride >= H*D.
+// Returns 0 when contiguous, or tok_stride in elements.
+uint32_t resolve_3d_tok_stride(const at::Tensor& t, const char* where) {
+  if (t.is_contiguous()) return 0u;
+  TORCH_CHECK(t.dim() == 3, where, ": non-contiguous input must be a 3D [T, H, D] view");
+  const int64_t T = t.size(0), H = t.size(1), D = t.size(2);
+  TORCH_CHECK((D <= 1 || t.stride(2) == 1) && (H <= 1 || t.stride(1) == D),
+              where, ": inner [H, D] dimensions must be contiguous");
+  if (T <= 1) return 0u;
+  const int64_t inner = H * D;
+  const int64_t s0 = t.stride(0);
+  TORCH_CHECK(s0 >= inner &&
+                  s0 <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
+              where, ": 3D token stride must be in [H*D, UINT32_MAX]");
+  return (s0 == inner) ? 0u : static_cast<uint32_t>(s0);
+}
+
 // -----------------------------------------------------------------------------
 // PrivateUse1 Implementations
 // -----------------------------------------------------------------------------
@@ -147,8 +206,8 @@ at::Tensor& rms_norm_out_impl(const at::Tensor& x, const at::Tensor& gamma, at::
   const int dev = require_gaudi_device(x, "rms_norm x");
   require_gaudi_device(gamma, "rms_norm gamma", dev);
   require_gaudi_device(out, "rms_norm out", dev);
-  TORCH_CHECK(x.is_contiguous() && gamma.is_contiguous() && out.is_contiguous(),
-              "gaudi::rms_norm: contiguous tensors required");
+  TORCH_CHECK(gamma.is_contiguous() && out.is_contiguous(),
+              "gaudi::rms_norm: contiguous gamma and out tensors required");
   TORCH_CHECK(x.scalar_type() == at::kBFloat16 && gamma.scalar_type() == at::kBFloat16 &&
                   out.scalar_type() == at::kBFloat16,
               "gaudi::rms_norm: BF16 tensors required");
@@ -156,6 +215,7 @@ at::Tensor& rms_norm_out_impl(const at::Tensor& x, const at::Tensor& gamma, at::
   TORCH_CHECK(cols > 0u && (x.numel() % cols) == 0 && out.numel() == x.numel(),
               "gaudi::rms_norm: shape mismatch");
   const uint32_t rows = static_cast<uint32_t>(x.numel() / cols);
+  const uint32_t x_row_stride = resolve_2d_row_stride(x, rows, cols, "gaudi::rms_norm x");
 
   grt_context_t* ctx = get_context(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
@@ -165,8 +225,9 @@ at::Tensor& rms_norm_out_impl(const at::Tensor& x, const at::Tensor& gamma, at::
       gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
       gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(ga),
       gaudirt::capi::to_addr_ref(oa), rows, cols,
-      static_cast<float>(eps), static_cast<float>(weight_offset));
-  track_op(ctx, {{xa, tensor_nbytes(x)}, {ga, tensor_nbytes(gamma)}}, {{oa, tensor_nbytes(out)}});
+      static_cast<float>(eps), static_cast<float>(weight_offset), x_row_stride);
+  track_op(ctx, {{xa, tensor_view_span_bytes(x)}, {ga, tensor_nbytes(gamma)}},
+           {{oa, tensor_nbytes(out)}});
   return out;
 }
 
@@ -215,12 +276,15 @@ at::Tensor& rms_norm_gated_out_impl(const at::Tensor& x, const at::Tensor& gate,
   require_gaudi_device(gate, "rms_norm_gated gate", dev);
   require_gaudi_device(gamma, "rms_norm_gated gamma", dev);
   require_gaudi_device(out, "rms_norm_gated out", dev);
-  TORCH_CHECK(x.is_contiguous() && gate.is_contiguous() && gamma.is_contiguous() && out.is_contiguous(),
-              "gaudi::rms_norm_gated: contiguous tensors required");
+  TORCH_CHECK(gamma.is_contiguous() && out.is_contiguous(),
+              "gaudi::rms_norm_gated: contiguous gamma and out tensors required");
   const uint32_t cols = static_cast<uint32_t>(gamma.numel());
   TORCH_CHECK(cols > 0u && (x.numel() % cols) == 0 && gate.numel() == x.numel() && out.numel() == x.numel(),
               "gaudi::rms_norm_gated: shape mismatch");
   const uint32_t rows = static_cast<uint32_t>(x.numel() / cols);
+  const uint32_t x_row_stride = resolve_2d_row_stride(x, rows, cols, "gaudi::rms_norm_gated x");
+  const uint32_t gate_row_stride =
+      resolve_2d_row_stride(gate, rows, cols, "gaudi::rms_norm_gated gate");
   const bool gamma_f32 = (gamma.scalar_type() == at::kFloat);
 
   grt_context_t* ctx = get_context(dev);
@@ -232,9 +296,12 @@ at::Tensor& rms_norm_gated_out_impl(const at::Tensor& x, const at::Tensor& gate,
       gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
       gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(gaa),
       gaudirt::capi::to_addr_ref(gma), gaudirt::capi::to_addr_ref(oa),
-      rows, cols, static_cast<float>(eps), sigmoid_gate, norm_before_gate, gamma_f32);
-  const size_t xnb = tensor_nbytes(x);
-  track_op(ctx, {{xa, xnb}, {gaa, xnb}, {gma, tensor_nbytes(gamma)}}, {{oa, xnb}});
+      rows, cols, static_cast<float>(eps), sigmoid_gate, norm_before_gate, gamma_f32,
+      x_row_stride, gate_row_stride);
+  track_op(ctx,
+           {{xa, tensor_view_span_bytes(x)}, {gaa, tensor_view_span_bytes(gate)},
+            {gma, tensor_nbytes(gamma)}},
+           {{oa, tensor_nbytes(out)}});
   return out;
 }
 
@@ -249,9 +316,11 @@ void rotary_pos_out_impl(const at::Tensor& query, const at::Tensor& key,
   require_gaudi_device(key_out, "rotary_pos key_out", dev);
   TORCH_CHECK(query.dim() == 3 && key.dim() == 3 && positions.dim() == 1 && cos_sin_cache.dim() == 2,
               "gaudi::rotary_pos: expected query[T,Hq,D], key[T,Hkv,D], positions[T], cos_sin[max_pos,rd]");
-  TORCH_CHECK(query.is_contiguous() && key.is_contiguous() && positions.is_contiguous() &&
-                  cos_sin_cache.is_contiguous() && query_out.is_contiguous() && key_out.is_contiguous(),
-              "gaudi::rotary_pos: contiguous tensors required");
+  TORCH_CHECK(positions.is_contiguous() && cos_sin_cache.is_contiguous() &&
+                  query_out.is_contiguous() && key_out.is_contiguous(),
+              "gaudi::rotary_pos: contiguous positions/cos_sin_cache/outputs required");
+  const uint32_t q_tok_stride = resolve_3d_tok_stride(query, "gaudi::rotary_pos query");
+  const uint32_t k_tok_stride = resolve_3d_tok_stride(key, "gaudi::rotary_pos key");
   const uint32_t T = static_cast<uint32_t>(query.size(0));
   const uint32_t Hq = static_cast<uint32_t>(query.size(1));
   const uint32_t D = static_cast<uint32_t>(query.size(2));
@@ -274,9 +343,9 @@ void rotary_pos_out_impl(const at::Tensor& query, const at::Tensor& key,
       gaudirt::capi::to_addr_ref(qa), gaudirt::capi::to_addr_ref(ka),
       gaudirt::capi::to_addr_ref(pa), gaudirt::capi::to_addr_ref(csa),
       gaudirt::capi::to_addr_ref(qoa), gaudirt::capi::to_addr_ref(koa),
-      T, Hq, Hkv, D, rd, max_pos, is_neox);
+      T, Hq, Hkv, D, rd, max_pos, is_neox, q_tok_stride, k_tok_stride);
   track_op(ctx,
-           {{qa, tensor_nbytes(query)}, {ka, tensor_nbytes(key)},
+           {{qa, tensor_view_span_bytes(query)}, {ka, tensor_view_span_bytes(key)},
             {pa, tensor_nbytes(positions)}, {csa, tensor_nbytes(cos_sin_cache)}},
            {{qoa, tensor_nbytes(query_out)}, {koa, tensor_nbytes(key_out)}});
 }
@@ -315,14 +384,20 @@ at::Tensor& gated_mul_add_out_impl(const at::Tensor& x, const at::Tensor& gate, 
   const int dev = require_gaudi_device(x, "gated_mul_add x");
   require_gaudi_device(gate, "gated_mul_add gate", dev);
   require_gaudi_device(out, "gated_mul_add out", dev);
-  TORCH_CHECK(x.is_contiguous() && gate.is_contiguous() && out.is_contiguous(),
-              "gaudi::gated_mul_add: contiguous required");
+  TORCH_CHECK(out.is_contiguous(), "gaudi::gated_mul_add: contiguous out required");
   const uint32_t cols = static_cast<uint32_t>(x.size(-1));
   TORCH_CHECK(cols > 0u && (x.numel() % cols) == 0 && out.numel() == x.numel(),
               "gaudi::gated_mul_add: shape mismatch");
   const uint32_t rows = static_cast<uint32_t>(x.numel() / cols);
   TORCH_CHECK(gate.numel() == (gate_is_row_scalar ? static_cast<int64_t>(rows) : x.numel()),
               "gaudi::gated_mul_add: gate size mismatch");
+  const uint32_t x_row_stride = resolve_2d_row_stride(x, rows, cols, "gaudi::gated_mul_add x");
+  uint32_t gate_row_stride = 0u;
+  if (gate_is_row_scalar) {
+    TORCH_CHECK(gate.is_contiguous(), "gaudi::gated_mul_add: contiguous row-scalar gate required");
+  } else {
+    gate_row_stride = resolve_2d_row_stride(gate, rows, cols, "gaudi::gated_mul_add gate");
+  }
 
   grt_context_t* ctx = get_context(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
@@ -343,8 +418,9 @@ at::Tensor& gated_mul_add_out_impl(const at::Tensor& x, const at::Tensor& gate, 
       gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
       gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(ga),
       gaudirt::capi::to_addr_ref(ra), gaudirt::capi::to_addr_ref(oa),
-      rows, cols, sigmoid_gate, gate_is_row_scalar, dt, gdt);
-  track_op(ctx, {{xa, tensor_nbytes(x)}, {ga, tensor_nbytes(gate)}, {ra, rnb}},
+      rows, cols, sigmoid_gate, gate_is_row_scalar, dt, gdt,
+      x_row_stride, gate_row_stride);
+  track_op(ctx, {{xa, tensor_view_span_bytes(x)}, {ga, tensor_view_span_bytes(gate)}, {ra, rnb}},
            {{oa, tensor_nbytes(out)}});
   return out;
 }
@@ -361,6 +437,10 @@ at::Tensor& causal_conv1d_prefill_out_impl(
   require_gaudi_device(has_initial_state, "causal_conv1d_prefill has_initial_state", dev);
   require_gaudi_device(conv_state, "causal_conv1d_prefill conv_state", dev);
   require_gaudi_device(out, "causal_conv1d_prefill out", dev);
+  TORCH_CHECK(x.dim() == 2 && weight.is_contiguous() && query_start_loc.is_contiguous() &&
+                  cache_indices.is_contiguous() && has_initial_state.is_contiguous() &&
+                  conv_state.is_contiguous() && out.is_contiguous(),
+              "gaudi::causal_conv1d_prefill: contiguous weight/metadata/state/out required");
 
   gaudirt::ops::CausalConv1dConfig ccfg{};
   ccfg.dim = static_cast<uint32_t>(x.size(1));
@@ -370,6 +450,8 @@ at::Tensor& causal_conv1d_prefill_out_impl(
   ccfg.apply_silu = apply_silu;
   ccfg.pad_slot_id = static_cast<int32_t>(pad_slot_id);
   ccfg.weight_dtype = to_gaudirt_dtype(weight.scalar_type(), "causal_conv1d_prefill");
+  const uint32_t x_row_stride = resolve_2d_row_stride(
+      x, static_cast<uint32_t>(x.size(0)), ccfg.dim, "gaudi::causal_conv1d_prefill x");
 
   grt_context_t* ctx = get_context(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
@@ -378,6 +460,7 @@ at::Tensor& causal_conv1d_prefill_out_impl(
   size_t bnb = 0u;
   if (bias_opt.has_value() && bias_opt->defined()) {
     require_gaudi_device(*bias_opt, "causal_conv1d_prefill bias", dev);
+    TORCH_CHECK(bias_opt->is_contiguous(), "gaudi::causal_conv1d_prefill: contiguous bias required");
     ba = resolve_tensor_addr(dev, *bias_opt);
     bnb = tensor_nbytes(*bias_opt);
   }
@@ -392,9 +475,10 @@ at::Tensor& causal_conv1d_prefill_out_impl(
       gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(wa), gaudirt::capi::to_addr_ref(ba),
       gaudirt::capi::to_addr_ref(qsla), gaudirt::capi::to_addr_ref(cia), gaudirt::capi::to_addr_ref(hisa),
       gaudirt::capi::to_addr_ref(sta), gaudirt::capi::to_addr_ref(oa),
-      static_cast<uint32_t>(x.size(0)), static_cast<uint32_t>(cache_indices.size(0)));
+      static_cast<uint32_t>(x.size(0)), static_cast<uint32_t>(cache_indices.size(0)),
+      x_row_stride);
   track_op(ctx,
-           {{xa, tensor_nbytes(x)}, {wa, tensor_nbytes(weight)}, {ba, bnb},
+           {{xa, tensor_view_span_bytes(x)}, {wa, tensor_nbytes(weight)}, {ba, bnb},
             {qsla, tensor_nbytes(query_start_loc)}, {cia, tensor_nbytes(cache_indices)},
             {hisa, tensor_nbytes(has_initial_state)}},
            {{sta, tensor_nbytes(conv_state)}, {oa, tensor_nbytes(out)}});
@@ -410,6 +494,9 @@ at::Tensor& causal_conv1d_update_out_impl(
   require_gaudi_device(state_indices, "causal_conv1d_update state_indices", dev);
   require_gaudi_device(conv_state, "causal_conv1d_update conv_state", dev);
   require_gaudi_device(out, "causal_conv1d_update out", dev);
+  TORCH_CHECK(x.dim() == 2 && weight.is_contiguous() && state_indices.is_contiguous() &&
+                  conv_state.is_contiguous() && out.is_contiguous(),
+              "gaudi::causal_conv1d_update: contiguous weight/state_indices/state/out required");
 
   gaudirt::ops::CausalConv1dConfig ccfg{};
   ccfg.dim = static_cast<uint32_t>(x.size(1));
@@ -419,6 +506,8 @@ at::Tensor& causal_conv1d_update_out_impl(
   ccfg.apply_silu = apply_silu;
   ccfg.pad_slot_id = static_cast<int32_t>(pad_slot_id);
   ccfg.weight_dtype = to_gaudirt_dtype(weight.scalar_type(), "causal_conv1d_update");
+  const uint32_t x_row_stride = resolve_2d_row_stride(
+      x, static_cast<uint32_t>(x.size(0)), ccfg.dim, "gaudi::causal_conv1d_update x");
 
   grt_context_t* ctx = get_context(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
@@ -427,6 +516,7 @@ at::Tensor& causal_conv1d_update_out_impl(
   size_t bnb = 0u;
   if (bias_opt.has_value() && bias_opt->defined()) {
     require_gaudi_device(*bias_opt, "causal_conv1d_update bias", dev);
+    TORCH_CHECK(bias_opt->is_contiguous(), "gaudi::causal_conv1d_update: contiguous bias required");
     ba = resolve_tensor_addr(dev, *bias_opt);
     bnb = tensor_nbytes(*bias_opt);
   }
@@ -438,9 +528,9 @@ at::Tensor& causal_conv1d_update_out_impl(
       gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), ccfg,
       gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(wa), gaudirt::capi::to_addr_ref(ba),
       gaudirt::capi::to_addr_ref(sia), gaudirt::capi::to_addr_ref(sta), gaudirt::capi::to_addr_ref(oa),
-      static_cast<uint32_t>(x.size(0)));
+      static_cast<uint32_t>(x.size(0)), x_row_stride);
   track_op(ctx,
-           {{xa, tensor_nbytes(x)}, {wa, tensor_nbytes(weight)}, {ba, bnb},
+           {{xa, tensor_view_span_bytes(x)}, {wa, tensor_nbytes(weight)}, {ba, bnb},
             {sia, tensor_nbytes(state_indices)}},
            {{sta, tensor_nbytes(conv_state)}, {oa, tensor_nbytes(out)}});
   return out;
@@ -463,6 +553,15 @@ void delta_rule_prepare_gates_out_impl(
                   out_beta.scalar_type() == at::kFloat &&
                   out_log_decay.sizes() == a_raw.sizes() && out_beta.sizes() == a_raw.sizes(),
               "gaudi::delta_rule_prepare_gates: shape/dtype mismatch (outputs must be FP32 [T, Hv])");
+  TORCH_CHECK(a_log.is_contiguous() && dt_bias.is_contiguous() &&
+                  out_log_decay.is_contiguous() && out_beta.is_contiguous(),
+              "gaudi::delta_rule_prepare_gates: contiguous params and outputs required");
+  const uint32_t T = static_cast<uint32_t>(a_raw.size(0));
+  const uint32_t Hv = static_cast<uint32_t>(a_raw.size(1));
+  const uint32_t a_row_stride = resolve_2d_row_stride(
+      a_raw, T, Hv, "gaudi::delta_rule_prepare_gates a_raw");
+  const uint32_t b_row_stride = resolve_2d_row_stride(
+      b_raw, T, Hv, "gaudi::delta_rule_prepare_gates b_raw");
 
   grt_context_t* ctx = get_context(dev);
   const grt_addr_t ara = resolve_tensor_addr(dev, a_raw);
@@ -476,11 +575,12 @@ void delta_rule_prepare_gates_out_impl(
       gaudirt::capi::to_addr_ref(ara), gaudirt::capi::to_addr_ref(bra),
       gaudirt::capi::to_addr_ref(ala), gaudirt::capi::to_addr_ref(dta),
       gaudirt::capi::to_addr_ref(ga), gaudirt::capi::to_addr_ref(bea),
-      static_cast<uint32_t>(a_raw.size(0)), static_cast<uint32_t>(a_raw.size(1)),
+      T, Hv,
       to_gaudirt_dtype(a_raw.scalar_type(), "delta_rule_prepare_gates"),
-      to_gaudirt_dtype(a_log.scalar_type(), "delta_rule_prepare_gates"));
+      to_gaudirt_dtype(a_log.scalar_type(), "delta_rule_prepare_gates"),
+      a_row_stride, b_row_stride);
   track_op(ctx,
-           {{ara, tensor_nbytes(a_raw)}, {bra, tensor_nbytes(b_raw)},
+           {{ara, tensor_view_span_bytes(a_raw)}, {bra, tensor_view_span_bytes(b_raw)},
             {ala, tensor_nbytes(a_log)}, {dta, tensor_nbytes(dt_bias)}},
            {{ga, tensor_nbytes(out_log_decay)}, {bea, tensor_nbytes(out_beta)}});
 }
@@ -503,6 +603,15 @@ at::Tensor& delta_rule_dispatch(
   require_gaudi_device(has_initial_state, "delta_rule has_initial_state", dev);
   require_gaudi_device(ssm_state, "delta_rule ssm_state", dev);
   require_gaudi_device(out, "delta_rule out", dev);
+  TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3 &&
+                  log_decay.is_contiguous() && beta.is_contiguous() &&
+                  query_start_loc.is_contiguous() && cache_indices.is_contiguous() &&
+                  has_initial_state.is_contiguous() && ssm_state.is_contiguous() &&
+                  out.is_contiguous(),
+              "gaudi::delta_rule: expected 3D q/k/v and contiguous gates/metadata/state/out");
+  const uint32_t q_tok_stride = resolve_3d_tok_stride(q, "gaudi::delta_rule q");
+  const uint32_t k_tok_stride = resolve_3d_tok_stride(k, "gaudi::delta_rule k");
+  const uint32_t v_tok_stride = resolve_3d_tok_stride(v, "gaudi::delta_rule v");
 
   gaudirt::ops::DeltaRuleConfig dcfg{};
   dcfg.num_k_heads = static_cast<uint32_t>(q.size(1));
@@ -540,7 +649,8 @@ at::Tensor& delta_rule_dispatch(
         gaudirt::capi::to_addr_ref(qa), gaudirt::capi::to_addr_ref(ka), gaudirt::capi::to_addr_ref(va),
         gaudirt::capi::to_addr_ref(ga), gaudirt::capi::to_addr_ref(ba),
         gaudirt::capi::to_addr_ref(qsla), gaudirt::capi::to_addr_ref(cia), gaudirt::capi::to_addr_ref(hisa),
-        gaudirt::capi::to_addr_ref(sta), gaudirt::capi::to_addr_ref(oa));
+        gaudirt::capi::to_addr_ref(sta), gaudirt::capi::to_addr_ref(oa),
+        q_tok_stride, k_tok_stride, v_tok_stride);
     sram_bytes = plan.sram_workspace_bytes;
   } else {
     gaudirt::ops::delta_rule_recurrent(
@@ -548,10 +658,12 @@ at::Tensor& delta_rule_dispatch(
         gaudirt::capi::to_addr_ref(qa), gaudirt::capi::to_addr_ref(ka), gaudirt::capi::to_addr_ref(va),
         gaudirt::capi::to_addr_ref(ga), gaudirt::capi::to_addr_ref(ba),
         gaudirt::capi::to_addr_ref(qsla), gaudirt::capi::to_addr_ref(cia), gaudirt::capi::to_addr_ref(hisa),
-        gaudirt::capi::to_addr_ref(sta), gaudirt::capi::to_addr_ref(oa), T, B);
+        gaudirt::capi::to_addr_ref(sta), gaudirt::capi::to_addr_ref(oa), T, B,
+        q_tok_stride, k_tok_stride, v_tok_stride);
   }
   track_op(ctx,
-           {{qa, tensor_nbytes(q)}, {ka, tensor_nbytes(k)}, {va, tensor_nbytes(v)},
+           {{qa, tensor_view_span_bytes(q)}, {ka, tensor_view_span_bytes(k)},
+            {va, tensor_view_span_bytes(v)},
             {ga, tensor_nbytes(log_decay)}, {ba, tensor_nbytes(beta)},
             {qsla, tensor_nbytes(query_start_loc)}, {cia, tensor_nbytes(cache_indices)},
             {hisa, tensor_nbytes(has_initial_state)}},
@@ -693,9 +805,10 @@ void kv_store_inplace_impl(const at::Tensor& key, const at::Tensor& value,
   TORCH_CHECK(key.dim() == 3 && value.sizes() == key.sizes() && slots.dim() == 1 &&
                   k_cache.dim() == 4 && v_cache.sizes() == k_cache.sizes(),
               "gaudi::kv_store_inplace_: invalid tensor dimensions");
-  TORCH_CHECK(key.is_contiguous() && value.is_contiguous() && slots.is_contiguous() &&
-                  k_cache.is_contiguous() && v_cache.is_contiguous(),
-              "gaudi::kv_store_inplace_: contiguous tensors required");
+  TORCH_CHECK(slots.is_contiguous() && k_cache.is_contiguous() && v_cache.is_contiguous(),
+              "gaudi::kv_store_inplace_: contiguous slots/k_cache/v_cache required");
+  const uint32_t k_tok_stride = resolve_3d_tok_stride(key, "gaudi::kv_store_inplace_ key");
+  const uint32_t v_tok_stride = resolve_3d_tok_stride(value, "gaudi::kv_store_inplace_ value");
   TORCH_CHECK(key.scalar_type() == at::kBFloat16 && value.scalar_type() == at::kBFloat16 &&
                   k_cache.scalar_type() == at::kBFloat16 && v_cache.scalar_type() == at::kBFloat16 &&
                   slots.scalar_type() == at::kInt,
@@ -731,10 +844,11 @@ void kv_store_inplace_impl(const at::Tensor& key, const at::Tensor& value,
       gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(kca),
       gaudirt::capi::to_addr_ref(vca),
       nnz, num_kv_heads, head_dim, static_cast<uint32_t>(max_slots64), lay, page_size,
-      logical_slots);
+      logical_slots, k_tok_stride, v_tok_stride);
 
   track_op(ctx,
-           {{ka, tensor_nbytes(key)}, {va, tensor_nbytes(value)}, {sa, tensor_nbytes(slots)}},
+           {{ka, tensor_view_span_bytes(key)}, {va, tensor_view_span_bytes(value)},
+            {sa, tensor_nbytes(slots)}},
            {{kca, tensor_nbytes(k_cache)}, {vca, tensor_nbytes(v_cache)}});
 }
 

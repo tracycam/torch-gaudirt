@@ -25,6 +25,9 @@ def test_privateuse1_registration_and_host_device_spec():
     assert torch.gaudi.current_device() == 0
     with pytest.raises((ValueError, RuntimeError)):
         torch.gaudi.set_device(8)
+    assert dev_mod._parse_cpulist("0-3,8,10-12") == {0, 1, 2, 3, 8, 10, 11, 12}
+    assert dev_mod._parse_cpulist(" 42 \n") == {42}
+    assert dev_mod._parse_cpulist("") == set()
 
 
 def test_moe_plan_sram_budget_semantics():

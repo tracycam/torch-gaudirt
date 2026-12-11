@@ -469,6 +469,27 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool /
     const int dev = require_gaudi_device(self, "copy_from src");
     require_gaudi_device(dst, "copy_from dst", dev);
     if (self.scalar_type() != dst.scalar_type()) {
+      // Zero-allocation direct 2D-EDMA narrowing for contiguous INT64 -> INT32
+      // (little-endian low 32 bits, stride 8B -> 4B; hot path for decode metadata).
+      if (self.scalar_type() == at::kLong && dst.scalar_type() == at::kInt &&
+          self.is_contiguous() && dst.is_contiguous()) {
+        const uint64_t n = static_cast<uint64_t>(self.numel());
+        if (n <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+          grt_context_t* ctx = get_context(dev);
+          const grt_addr_t da = resolve_tensor_addr(dev, dst);
+          const grt_addr_t sa = resolve_tensor_addr(dev, self);
+          gaudirt::EdmaCopy2DParams ep{};
+          ep.dst = gaudirt::capi::to_addr_ref(da);
+          ep.src = gaudirt::capi::to_addr_ref(sa);
+          ep.row_bytes = 4u;
+          ep.rows = static_cast<uint32_t>(n);
+          ep.dst_stride = 4u;
+          ep.src_stride = 8u;
+          gaudirt::capi::stream(ctx).edma_copy_2d(ep);
+          track_op(ctx, {{sa, tensor_nbytes(self)}}, {{da, tensor_nbytes(dst)}});
+          return dst;
+        }
+      }
       at::Tensor casted = gaudi_cast_same_device(self, dst.scalar_type());
       return gaudi_copy_from(casted, dst, false);
     }
@@ -949,7 +970,7 @@ at::Tensor gaudi_to_copy(const at::Tensor& self,
 // -----------------------------------------------------------------------------
 
 enum class UnaryKind {
-  Neg, Abs, Exp, Log, Rcp, Rsqrt, Sqrt, Silu, Sigmoid, Tanh, Relu, GeluErf, GeluTanh
+  Neg, Abs, Exp, Log, Rcp, Rsqrt, Sqrt, Silu, Sigmoid, Tanh, Relu, GeluErf, GeluTanh, Sin, Cos
 };
 
 at::Tensor& launch_gaudi_unary_out(const at::Tensor& self, at::Tensor& out,
@@ -1003,6 +1024,8 @@ at::Tensor& launch_gaudi_unary_out(const at::Tensor& self, at::Tensor& out,
       case UnaryKind::Relu:     y = b.relu(x); break;
       case UnaryKind::GeluErf:  y = b.gelu_erf(x); break;
       case UnaryKind::GeluTanh: y = b.gelu_tanh(x); break;
+      case UnaryKind::Sin:      y = b.sin(x); break;
+      case UnaryKind::Cos:      y = b.cos(x); break;
     }
     b.output(y, dt);
     return b.build();
@@ -1041,6 +1064,8 @@ DEFINE_GAUDI_UNARY(sqrt, Sqrt)
 DEFINE_GAUDI_UNARY(silu, Silu)
 DEFINE_GAUDI_UNARY(sigmoid, Sigmoid)
 DEFINE_GAUDI_UNARY(tanh, Tanh)
+DEFINE_GAUDI_UNARY(sin, Sin)
+DEFINE_GAUDI_UNARY(cos, Cos)
 #undef DEFINE_GAUDI_UNARY
 
 at::Tensor gaudi_relu(const at::Tensor& self) {
@@ -4053,6 +4078,12 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("tanh", TORCH_FN(gaudi_tanh));
   m.impl("tanh.out", TORCH_FN(gaudi_tanh_out));
   m.impl("tanh_", TORCH_FN(gaudi_tanh_inplace));
+  m.impl("sin", TORCH_FN(gaudi_sin));
+  m.impl("sin.out", TORCH_FN(gaudi_sin_out));
+  m.impl("sin_", TORCH_FN(gaudi_sin_inplace));
+  m.impl("cos", TORCH_FN(gaudi_cos));
+  m.impl("cos.out", TORCH_FN(gaudi_cos_out));
+  m.impl("cos_", TORCH_FN(gaudi_cos_inplace));
   m.impl("relu", TORCH_FN(gaudi_relu));
   m.impl("relu_", TORCH_FN(gaudi_relu_inplace));
   m.impl("gelu", TORCH_FN(gaudi_gelu));

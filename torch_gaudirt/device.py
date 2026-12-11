@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import glob
+import os
+import threading
 from typing import Any, Optional, Tuple, Union
 
 import torch
@@ -169,8 +172,71 @@ def current_device() -> int:
     return int(_C.current_device())
 
 
+_NUMA_TLS = threading.local()
+_INITIAL_CPU_AFFINITY: Optional[set[int]] = None
+_INITIAL_CPU_AFFINITY_PID: int = -1
+
+
+def _parse_cpulist(spec: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in spec.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            cpus.update(range(int(lo_s), int(hi_s) + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def _bind_device_numa_affinity(module_id: int) -> None:
+    """Best-effort bind calling thread's CPU affinity to the card's local PCIe NUMA node."""
+    global _INITIAL_CPU_AFFINITY, _INITIAL_CPU_AFFINITY_PID
+    if os.environ.get("GAUDI_DISABLE_NUMA_AFFINITY") == "1":
+        return
+    if not hasattr(os, "sched_setaffinity") or not hasattr(os, "sched_getaffinity"):
+        return
+    pid = os.getpid()
+    if getattr(_NUMA_TLS, "bound_pid", -1) == pid and getattr(_NUMA_TLS, "bound_device", None) == module_id:
+        return
+    try:
+        if _INITIAL_CPU_AFFINITY is None or _INITIAL_CPU_AFFINITY_PID != pid:
+            _INITIAL_CPU_AFFINITY = set(os.sched_getaffinity(0))
+            _INITIAL_CPU_AFFINITY_PID = pid
+        numa_node: Optional[int] = None
+        for mod_path in sorted(glob.glob("/sys/class/accel/accel*/device/module_id")):
+            with open(mod_path, "r", encoding="utf-8") as f:
+                if int(f.read().strip()) != int(module_id):
+                    continue
+            numa_path = os.path.join(os.path.dirname(mod_path), "numa_node")
+            if os.path.exists(numa_path):
+                with open(numa_path, "r", encoding="utf-8") as nf:
+                    val = int(nf.read().strip())
+                if val >= 0:
+                    numa_node = val
+            break
+        if numa_node is None:
+            return
+        cpulist_path = f"/sys/devices/system/node/node{numa_node}/cpulist"
+        if not os.path.exists(cpulist_path):
+            return
+        with open(cpulist_path, "r", encoding="utf-8") as cf:
+            numa_cpus = _parse_cpulist(cf.read())
+        target = numa_cpus & _INITIAL_CPU_AFFINITY
+        if target:
+            os.sched_setaffinity(0, target)
+            _NUMA_TLS.bound_pid = pid
+            _NUMA_TLS.bound_device = module_id
+    except (OSError, ValueError):
+        pass
+
+
 def set_device(device: Union[int, str, torch.device]) -> None:
-    _C.set_device(_normalize_device_index(device))
+    idx = _normalize_device_index(device)
+    _C.set_device(idx)
+    _bind_device_numa_affinity(idx)
 
 
 def synchronize(device: Optional[Union[int, str, torch.device]] = None) -> None:
