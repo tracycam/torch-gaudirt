@@ -63,8 +63,7 @@ class GaudiEvent:
     def query(self) -> bool:
         if self._handle == 0:
             return True
-        self.synchronize()
-        return True
+        return bool(_C.event_query(self._handle))
 
     def elapsed_time(self, end_event: "GaudiEvent") -> float:
         if not self._enable_timing or not end_event._enable_timing:

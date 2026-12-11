@@ -404,6 +404,7 @@ PYBIND11_MODULE(_C, m) {
   m.def("event_record_compute", [](int) -> uint64_t { throw_no_device("event_record_compute"); }, py::arg("device") = -1);
   m.def("stream_wait_event", [](int, uint64_t) { throw_no_device("stream_wait_event"); });
   m.def("event_sync", [](uint64_t) { throw_no_device("event_sync"); });
+  m.def("event_query", [](uint64_t) -> bool { throw_no_device("event_query"); });
   m.def("event_destroy", [](uint64_t) {});
   m.def("comm_create", [](int, int, int, py::object) { throw_no_device("comm_create"); });
   m.def("create_process_group_gaudi",

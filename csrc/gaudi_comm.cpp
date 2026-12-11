@@ -777,6 +777,15 @@ void register_comm_bindings(py::module_& m) {
     check_grt(rc, "grt_event_sync");
   }, py::arg("event_handle"));
 
+  m.def("event_query", [](uint64_t ev_ptr) -> bool {
+    TORCH_CHECK(ev_ptr != 0ull, "event_query: null event");
+    const int32_t rc = grt_event_query(reinterpret_cast<const grt_event_t*>(ev_ptr));
+    if (rc < 0) {
+      check_grt(rc, "grt_event_query");
+    }
+    return rc != 0;
+  }, py::arg("event_handle"));
+
   m.def("event_destroy", [](uint64_t ev_ptr) {
     if (ev_ptr != 0ull) {
       grt_event_destroy(reinterpret_cast<grt_event_t*>(ev_ptr));

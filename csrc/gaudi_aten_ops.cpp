@@ -350,6 +350,13 @@ at::Tensor& gaudi_zero_(at::Tensor& self) {
 
 at::Tensor& gaudi_fill_tensor_(at::Tensor& self, const at::Tensor& value) {
   TORCH_CHECK(value.dim() == 0, "gaudi::fill_.Tensor: value must be a 0-dim scalar tensor");
+  if (value.device().type() == kGaudiDeviceType) {
+    at::Tensor v = (value.scalar_type() == self.scalar_type())
+                       ? value
+                       : gaudi_cast_same_device(value, self.scalar_type());
+    gaudi_copy_from(v.expand(self.sizes()), self, false);
+    return self;
+  }
   return gaudi_fill_scalar_(self, value.item());
 }
 
@@ -414,7 +421,11 @@ size_t compute_strided_span_bytes(const at::Tensor& t) {
   return static_cast<size_t>(max_off + 1) * static_cast<size_t>(t.element_size());
 }
 
-at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool /*non_blocking*/) {
+void release_pinned_cpu_tensor(void* p) noexcept {
+  delete static_cast<at::Tensor*>(p);
+}
+
+at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool non_blocking) {
   TORCH_CHECK(self.sizes() == dst.sizes(),
               "gaudi::_copy_from: shape mismatch ", self.sizes(), " vs ", dst.sizes());
   if (self.numel() == 0) return dst;
@@ -428,18 +439,20 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool /
     TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
                 "gaudi::_copy_from(CPU->Gaudi): host-to-device copy is not supported during torch.gaudi.graph capture");
     at::Tensor src_cpu = self.to(at::kCPU, dst.scalar_type(), /*non_blocking=*/false, /*copy=*/false).contiguous();
+    // Stream-ordered async H2D copies src_cpu into the pinned TX ring before returning
+    // (safe for immediate caller mutation/free) and hardware-orders PDMA on SM3 Long SO.
     if (dst.is_contiguous()) {
       check_grt(
-          grt_copy_h2d(ctx, reinterpret_cast<uint64_t>(dst.data_ptr()),
-                       src_cpu.data_ptr(), tensor_nbytes(dst)),
-          "grt_copy_h2d");
+          grt_copy_h2d_async(ctx, reinterpret_cast<uint64_t>(dst.data_ptr()),
+                             src_cpu.data_ptr(), tensor_nbytes(dst)),
+          "grt_copy_h2d_async");
       return dst;
     }
     at::Tensor tmp = at::empty(dst.sizes(), dst.options());
     check_grt(
-        grt_copy_h2d(ctx, reinterpret_cast<uint64_t>(tmp.data_ptr()),
-                     src_cpu.data_ptr(), tensor_nbytes(tmp)),
-        "grt_copy_h2d");
+        grt_copy_h2d_async(ctx, reinterpret_cast<uint64_t>(tmp.data_ptr()),
+                           src_cpu.data_ptr(), tensor_nbytes(tmp)),
+        "grt_copy_h2d_async");
     return gaudi_copy_from(tmp, dst, false);
   }
 
@@ -450,10 +463,21 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool /
                 "gaudi::_copy_from(Gaudi->CPU): device-to-host readback is not supported during torch.gaudi.graph capture");
     at::Tensor src_c = self.is_contiguous() ? self : self.contiguous();
     if (dst.scalar_type() == src_c.scalar_type() && dst.is_contiguous()) {
-      check_grt(
-          grt_copy_d2h(ctx, dst.data_ptr(),
-                       reinterpret_cast<uint64_t>(src_c.data_ptr()), tensor_nbytes(src_c)),
-          "grt_copy_d2h");
+      if (non_blocking) {
+        auto* dst_pin = new at::Tensor(dst);
+        const int32_t rc = grt_copy_d2h_async(
+            ctx, dst.data_ptr(), reinterpret_cast<uint64_t>(src_c.data_ptr()),
+            tensor_nbytes(src_c), dst_pin, &release_pinned_cpu_tensor);
+        if (rc != GRT_OK) {
+          delete dst_pin;
+          check_grt(rc, "grt_copy_d2h_async");
+        }
+      } else {
+        check_grt(
+            grt_copy_d2h(ctx, dst.data_ptr(),
+                         reinterpret_cast<uint64_t>(src_c.data_ptr()), tensor_nbytes(src_c)),
+            "grt_copy_d2h");
+      }
     } else {
       at::Tensor tmp = at::empty(src_c.sizes(), src_c.options().device(at::kCPU));
       check_grt(
@@ -2172,12 +2196,20 @@ at::Tensor gaudi_masked_fill_scalar(const at::Tensor& self, const at::Tensor& ma
 at::Tensor& gaudi_masked_fill_tensor_inplace(at::Tensor& self, const at::Tensor& mask,
                                              const at::Tensor& value) {
   TORCH_CHECK(value.dim() == 0, "gaudi::masked_fill_: value must be a 0-dim scalar tensor");
+  if (value.device().type() == kGaudiDeviceType) {
+    at::Tensor res = gaudi_where_self(mask, value, self);
+    gaudi_copy_from(res, self, false);
+    return self;
+  }
   return gaudi_masked_fill_scalar_inplace(self, mask, value.item());
 }
 
 at::Tensor gaudi_masked_fill_tensor(const at::Tensor& self, const at::Tensor& mask,
                                     const at::Tensor& value) {
   TORCH_CHECK(value.dim() == 0, "gaudi::masked_fill: value must be a 0-dim scalar tensor");
+  if (value.device().type() == kGaudiDeviceType) {
+    return gaudi_where_self(mask, value, self);
+  }
   return gaudi_masked_fill_scalar(self, mask, value.item());
 }
 
@@ -2854,6 +2886,11 @@ at::Tensor& gaudi_index_put_impl_(at::Tensor& self,
   // Case 1: Boolean mask assignment `self[mask] = scalar` (dispatches to masked_fill_!).
   if (active.size() == 1u && active[0].first == 0 &&
       active[0].second.scalar_type() == at::kBool && values.numel() == 1) {
+    if (values.device().type() == kGaudiDeviceType) {
+      at::Tensor res = gaudi_where_self(active[0].second, values.reshape({}), self);
+      gaudi_copy_from(res, self, false);
+      return self;
+    }
     at::Scalar sv = values.item();
     return gaudi_masked_fill_scalar_inplace(self, active[0].second, sv);
   }
@@ -2881,8 +2918,8 @@ at::Tensor& gaudi_index_put_impl_(at::Tensor& self,
     if (val_dev.scalar_type() != self.scalar_type()) {
       val_dev = gaudi_cast_same_device(val_dev, self.scalar_type());
     }
-    at::Tensor val_c = (val_dev.numel() == 1)
-                           ? at::empty(expected_sz, self.options()).fill_(val_dev.item())
+    at::Tensor val_c = (values.numel() == 1 && values.device().is_cpu())
+                           ? at::empty(expected_sz, self.options()).fill_(values.item())
                            : val_dev.expand(expected_sz).contiguous();
     launch_row_scatter_tensor(dev, val_c, flat_idx, self, /*fill_zero=*/false);
     return self;
@@ -2968,8 +3005,8 @@ at::Tensor& gaudi_index_put_impl_(at::Tensor& self,
     if (val_dev.scalar_type() != self.scalar_type()) {
       val_dev = gaudi_cast_same_device(val_dev, self.scalar_type());
     }
-    at::Tensor val_c = (val_dev.numel() == 1)
-                           ? at::empty(expected_sz, self.options()).fill_(val_dev.item())
+    at::Tensor val_c = (values.numel() == 1 && values.device().is_cpu())
+                           ? at::empty(expected_sz, self.options()).fill_(values.item())
                            : val_dev.expand(expected_sz).contiguous();
     launch_row_scatter_tensor(dev, val_c, flat_idx, flat_dst, /*fill_zero=*/false);
     return self;
