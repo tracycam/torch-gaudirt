@@ -785,6 +785,188 @@ at::Tensor& moe_block_out_impl(
   return out;
 }
 
+std::tuple<at::Tensor, at::Tensor> moe_router_topk_out_impl(
+    const at::Tensor& logits,
+    at::Tensor& out_weights,
+    at::Tensor& out_ids,
+    int64_t top_k,
+    const std::optional<at::Tensor>& correction_bias_opt,
+    const std::string& scoring_mode,
+    bool renormalize,
+    double routed_scale) {
+  const int dev = require_gaudi_device(logits, "moe_router_topk logits");
+  require_gaudi_device(out_weights, "moe_router_topk out_weights", dev);
+  require_gaudi_device(out_ids, "moe_router_topk out_ids", dev);
+  TORCH_CHECK(logits.dim() == 2 && logits.is_contiguous() &&
+                  (logits.scalar_type() == at::kFloat || logits.scalar_type() == at::kBFloat16),
+              "gaudi::moe_router_topk_out: logits must be contiguous 2D [T, E] FP32 or BF16");
+  const uint32_t rows = static_cast<uint32_t>(logits.size(0));
+  const uint32_t num_experts = static_cast<uint32_t>(logits.size(1));
+  TORCH_CHECK(top_k > 0 && static_cast<uint32_t>(top_k) <= num_experts,
+              "gaudi::moe_router_topk_out: invalid top_k=", top_k, " for num_experts=", num_experts);
+  TORCH_CHECK(out_weights.sizes() == at::IntArrayRef({rows, top_k}) &&
+                  out_weights.is_contiguous() && out_weights.scalar_type() == at::kFloat,
+              "gaudi::moe_router_topk_out: out_weights must be contiguous [T, K] FP32");
+  TORCH_CHECK(out_ids.sizes() == at::IntArrayRef({rows, top_k}) &&
+                  out_ids.is_contiguous() && out_ids.scalar_type() == at::kInt,
+              "gaudi::moe_router_topk_out: out_ids must be contiguous [T, K] INT32");
+  if (rows == 0u) return {out_weights, out_ids};
+
+  const bool has_cb = correction_bias_opt.has_value() && correction_bias_opt->defined();
+  size_t cb_nb = 0u;
+  grt_addr_t cba{0ull, 0ull, 0u, 0ll};
+  if (has_cb) {
+    require_gaudi_device(*correction_bias_opt, "moe_router_topk correction_bias", dev);
+    TORCH_CHECK(correction_bias_opt->sizes() == at::IntArrayRef({num_experts}) &&
+                    correction_bias_opt->is_contiguous() &&
+                    correction_bias_opt->scalar_type() == at::kFloat,
+                "gaudi::moe_router_topk_out: correction_bias must be contiguous [E] FP32");
+    cb_nb = tensor_nbytes(*correction_bias_opt);
+    cba = resolve_tensor_addr(dev, *correction_bias_opt);
+  }
+
+  grt_context_t* ctx = get_context(dev);
+  const grt_addr_t la = resolve_tensor_addr(dev, logits);
+  const grt_addr_t wa = resolve_tensor_addr(dev, out_weights);
+  const grt_addr_t ia = resolve_tensor_addr(dev, out_ids);
+
+  gaudirt::ops::moe_router_topk(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(la),
+      has_cb ? gaudirt::capi::to_addr_ref(cba) : gaudirt::AddrRef{},
+      gaudirt::capi::to_addr_ref(wa),
+      gaudirt::capi::to_addr_ref(ia),
+      rows, num_experts, static_cast<uint32_t>(top_k),
+      parse_moe_scoring(scoring_mode),
+      renormalize,
+      static_cast<float>(routed_scale),
+      to_gaudirt_dtype(logits.scalar_type(), "moe_router_topk"));
+
+  std::vector<TensorSpan> reads = {{la, tensor_nbytes(logits)}};
+  if (has_cb) reads.push_back({cba, cb_nb});
+  track_op(ctx, reads, {{wa, tensor_nbytes(out_weights)}, {ia, tensor_nbytes(out_ids)}});
+  return {out_weights, out_ids};
+}
+
+at::Tensor& moe_routed_experts_out_impl(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& w13,
+    const at::Tensor& w2,
+    at::Tensor& out,
+    const std::optional<at::Tensor>& w13_scale_opt,
+    const std::optional<at::Tensor>& w2_scale_opt,
+    const std::optional<at::Tensor>& hbm_workspace_opt,
+    int64_t num_experts,
+    int64_t local_begin,
+    int64_t local_experts,
+    const std::string& quant_mode,
+    const std::string& act_mode,
+    const std::string& exec_mode,
+    int64_t mme_capacity,
+    double clamp_limit) {
+  const int dev = require_gaudi_device(x, "moe_routed_experts x");
+  require_gaudi_device(topk_ids, "moe_routed_experts topk_ids", dev);
+  require_gaudi_device(topk_weights, "moe_routed_experts topk_weights", dev);
+  require_gaudi_device(w13, "moe_routed_experts w13", dev);
+  require_gaudi_device(w2, "moe_routed_experts w2", dev);
+  require_gaudi_device(out, "moe_routed_experts out", dev);
+  TORCH_CHECK(x.dim() == 2 && x.is_contiguous() && x.scalar_type() == at::kBFloat16,
+              "gaudi::moe_routed_experts_out: x must be contiguous 2D [T, H] BF16");
+  TORCH_CHECK(topk_ids.dim() == 2 && topk_ids.is_contiguous() && topk_ids.scalar_type() == at::kInt &&
+                  topk_ids.size(0) == x.size(0),
+              "gaudi::moe_routed_experts_out: topk_ids must be contiguous [T, K] INT32");
+  TORCH_CHECK(topk_weights.sizes() == topk_ids.sizes() && topk_weights.is_contiguous() &&
+                  topk_weights.scalar_type() == at::kFloat,
+              "gaudi::moe_routed_experts_out: topk_weights must be contiguous [T, K] FP32");
+  TORCH_CHECK(w13.dim() == 3 && w2.dim() == 3 && w13.is_contiguous() && w2.is_contiguous(),
+              "gaudi::moe_routed_experts_out: w13 and w2 must be contiguous 3D");
+  TORCH_CHECK(out.sizes() == x.sizes() && out.is_contiguous() &&
+                  (out.scalar_type() == at::kBFloat16 || out.scalar_type() == at::kFloat),
+              "gaudi::moe_routed_experts_out: out must be contiguous [T, H] BF16 or FP32");
+  if (x.size(0) == 0) return out;
+
+  const uint32_t eff_local = (local_experts > 0) ? static_cast<uint32_t>(local_experts)
+                                                 : static_cast<uint32_t>(w13.size(0));
+  const uint32_t eff_begin = static_cast<uint32_t>(local_begin);
+  const uint32_t eff_total = (num_experts > 0) ? static_cast<uint32_t>(num_experts)
+                                               : (eff_begin + eff_local);
+
+  gaudirt::ops::MoeConfig mcfg{};
+  mcfg.num_tokens = static_cast<uint32_t>(x.size(0));
+  mcfg.hidden_dim = static_cast<uint32_t>(x.size(1));
+  mcfg.inter_dim = static_cast<uint32_t>(w2.size(1));
+  mcfg.num_experts = eff_total;
+  mcfg.top_k = static_cast<uint32_t>(topk_ids.size(1));
+  mcfg.local_begin = eff_begin;
+  mcfg.local_experts = eff_local;
+  mcfg.quant_mode = parse_moe_quant(quant_mode);
+  mcfg.act_mode = parse_moe_act(act_mode);
+  mcfg.exec_mode = parse_moe_exec(exec_mode);
+  mcfg.mme_capacity = static_cast<uint32_t>(mme_capacity);
+  mcfg.clamp_limit = static_cast<float>(clamp_limit);
+  mcfg.out_dtype = to_gaudirt_dtype(out.scalar_type(), "moe_routed_experts");
+
+  grt_context_t* ctx = get_context(dev);
+  auto& sram = gaudirt::capi::sram_arena(ctx);
+  const size_t aligned_used = (sram.used() + 255u) & ~size_t(255u);
+  const size_t aligned_rem = (aligned_used <= sram.capacity()) ? (sram.capacity() - aligned_used) : 0u;
+  const auto plan = gaudirt::ops::MoePlan::plan(mcfg, aligned_rem);
+
+  auto opt_addr = [&](const std::optional<at::Tensor>& opt, const char* nm, size_t& nb) -> grt_addr_t {
+    if (opt.has_value() && opt->defined()) {
+      require_gaudi_device(*opt, nm, dev);
+      nb = tensor_nbytes(*opt);
+      return resolve_tensor_addr(dev, *opt);
+    }
+    nb = 0u;
+    return grt_addr_t{0ull, 0ull, 0u, 0ll};
+  };
+
+  size_t w13s_nb = 0u, w2s_nb = 0u, ws_nb = 0u;
+  const grt_addr_t xa = resolve_tensor_addr(dev, x);
+  const grt_addr_t ida = resolve_tensor_addr(dev, topk_ids);
+  const grt_addr_t twa = resolve_tensor_addr(dev, topk_weights);
+  const grt_addr_t w13a = resolve_tensor_addr(dev, w13);
+  const grt_addr_t w13sa = opt_addr(w13_scale_opt, "moe_routed_experts w13_scale", w13s_nb);
+  const grt_addr_t w2a = resolve_tensor_addr(dev, w2);
+  const grt_addr_t w2sa = opt_addr(w2_scale_opt, "moe_routed_experts w2_scale", w2s_nb);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+
+  at::Tensor auto_ws;
+  grt_addr_t wsa = opt_addr(hbm_workspace_opt, "moe_routed_experts hbm_workspace", ws_nb);
+  if (!plan.fits_in_sram) {
+    if (ws_nb == 0u) {
+      auto_ws = at::empty({static_cast<int64_t>(plan.workspace_bytes)},
+                          x.options().dtype(at::kByte));
+      ws_nb = tensor_nbytes(auto_ws);
+      wsa = resolve_tensor_addr(dev, auto_ws);
+    } else {
+      TORCH_CHECK(ws_nb >= plan.workspace_bytes,
+                  "gaudi::moe_routed_experts_out: hbm_workspace too small (have ", ws_nb,
+                  " bytes, need >= ", plan.workspace_bytes, " bytes)");
+    }
+  }
+
+  gaudirt::ops::moe_routed_experts(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram, plan,
+      gaudirt::capi::to_addr_ref(xa),
+      gaudirt::capi::to_addr_ref(ida), gaudirt::capi::to_addr_ref(twa),
+      gaudirt::capi::to_addr_ref(w13a), gaudirt::capi::to_addr_ref(w13sa),
+      gaudirt::capi::to_addr_ref(w2a), gaudirt::capi::to_addr_ref(w2sa),
+      gaudirt::capi::to_addr_ref(oa),
+      gaudirt::capi::to_addr_ref(wsa));
+
+  track_op(ctx,
+           {{xa, tensor_nbytes(x)}, {ida, tensor_nbytes(topk_ids)}, {twa, tensor_nbytes(topk_weights)},
+            {w13a, tensor_nbytes(w13)}, {w13sa, w13s_nb},
+            {w2a, tensor_nbytes(w2)}, {w2sa, w2s_nb}},
+           {{oa, tensor_nbytes(out)}, {wsa, plan.fits_in_sram ? 0u : plan.workspace_bytes}},
+           plan.sram_workspace_bytes);
+  return out;
+}
+
 gaudirt::ops::KvLayout parse_kv_layout(const std::string& s, const char* op_name) {
   const std::string k = lower_str(s);
   if (k == "nhd") return gaudirt::ops::KvLayout::NHD;
@@ -1393,6 +1575,95 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
   return out;
 }
 
+at::Tensor& block_fp8_linear_out_impl(const at::Tensor& x,
+                                      const at::Tensor& w_fp8,
+                                      const at::Tensor& w_scale,
+                                      at::Tensor& out,
+                                      const std::optional<at::Tensor>& bias_opt,
+                                      const std::optional<at::Tensor>& residual_opt,
+                                      int64_t block_n,
+                                      int64_t block_k,
+                                      double fp8_max) {
+  const int dev = require_gaudi_device(x, "block_fp8_linear x");
+  require_gaudi_device(w_fp8, "block_fp8_linear w_fp8", dev);
+  require_gaudi_device(w_scale, "block_fp8_linear w_scale", dev);
+  require_gaudi_device(out, "block_fp8_linear out", dev);
+  TORCH_CHECK(x.dim() >= 2 && x.is_contiguous() && x.scalar_type() == at::kBFloat16,
+              "gaudi::block_fp8_linear_out: x must be contiguous >=2D BF16");
+  TORCH_CHECK(w_fp8.dim() == 2 && w_fp8.is_contiguous() &&
+                  (w_fp8.scalar_type() == at::kFloat8_e4m3fn || w_fp8.scalar_type() == at::kByte),
+              "gaudi::block_fp8_linear_out: w_fp8 must be contiguous 2D [N, K] float8_e4m3fn or uint8");
+  const uint32_t N = static_cast<uint32_t>(w_fp8.size(0));
+  const uint32_t K = static_cast<uint32_t>(w_fp8.size(1));
+  TORCH_CHECK(static_cast<uint32_t>(x.size(-1)) == K,
+              "gaudi::block_fp8_linear_out: K mismatch x=", x.size(-1), " vs w_fp8=", K);
+  TORCH_CHECK(block_n > 0 && block_k == 128,
+              "gaudi::block_fp8_linear_out: requires block_n > 0 and block_k == 128");
+  const int64_t exp_nb = (static_cast<int64_t>(N) + block_n - 1) / block_n;
+  const int64_t exp_kb = (static_cast<int64_t>(K) + block_k - 1) / block_k;
+  TORCH_CHECK(w_scale.dim() == 2 && w_scale.size(0) == exp_nb && w_scale.size(1) == exp_kb &&
+                  w_scale.is_contiguous() && w_scale.scalar_type() == at::kFloat,
+              "gaudi::block_fp8_linear_out: w_scale must be contiguous [", exp_nb, ", ", exp_kb, "] FP32");
+  const int64_t M64 = x.numel() / static_cast<int64_t>(K);
+  TORCH_CHECK(out.is_contiguous() && out.scalar_type() == at::kBFloat16 &&
+                  out.dim() == x.dim() && out.size(-1) == N &&
+                  out.numel() == M64 * static_cast<int64_t>(N),
+              "gaudi::block_fp8_linear_out: out shape/dtype mismatch");
+  for (int64_t i = 0; i + 1 < x.dim(); ++i) {
+    TORCH_CHECK(out.size(i) == x.size(i),
+                "gaudi::block_fp8_linear_out: leading dimensions of out must match x");
+  }
+  if (M64 == 0 || N == 0 || K == 0) return out;
+  const uint32_t M = static_cast<uint32_t>(M64);
+
+  const bool has_bias = bias_opt.has_value() && bias_opt->defined();
+  const bool has_res = residual_opt.has_value() && residual_opt->defined();
+  gaudirt::DType bias_dt = gaudirt::DType::BF16;
+  if (has_bias) {
+    require_gaudi_device(*bias_opt, "block_fp8_linear bias", dev);
+    TORCH_CHECK(bias_opt->dim() == 1 && bias_opt->size(0) == N && bias_opt->is_contiguous() &&
+                    (bias_opt->scalar_type() == at::kBFloat16 || bias_opt->scalar_type() == at::kFloat),
+                "gaudi::block_fp8_linear_out: bias must be contiguous 1D [N] BF16 or FP32");
+    bias_dt = to_gaudirt_dtype(bias_opt->scalar_type(), "block_fp8_linear bias");
+  }
+  if (has_res) {
+    require_gaudi_device(*residual_opt, "block_fp8_linear residual", dev);
+    TORCH_CHECK(residual_opt->sizes() == out.sizes() && residual_opt->is_contiguous() &&
+                    residual_opt->scalar_type() == at::kBFloat16,
+                "gaudi::block_fp8_linear_out: residual must match out shape and BF16 dtype");
+  }
+
+  grt_context_t* ctx = get_context(dev);
+  auto& sram = gaudirt::capi::sram_arena(ctx);
+  const grt_addr_t xa = resolve_tensor_addr(dev, x);
+  const grt_addr_t wa = resolve_tensor_addr(dev, w_fp8);
+  const grt_addr_t wsa = resolve_tensor_addr(dev, w_scale);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  const grt_addr_t ba = has_bias ? resolve_tensor_addr(dev, *bias_opt) : grt_addr_t{};
+  const grt_addr_t ra = has_res ? resolve_tensor_addr(dev, *residual_opt) : grt_addr_t{};
+
+  gaudirt::ops::block_fp8_linear(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
+      gaudirt::capi::to_addr_ref(xa),
+      gaudirt::capi::to_addr_ref(wa),
+      gaudirt::capi::to_addr_ref(wsa),
+      has_bias ? gaudirt::capi::to_addr_ref(ba) : gaudirt::AddrRef{},
+      has_res ? gaudirt::capi::to_addr_ref(ra) : gaudirt::AddrRef{},
+      gaudirt::capi::to_addr_ref(oa),
+      M, N, K,
+      static_cast<uint32_t>(block_n),
+      static_cast<uint32_t>(block_k),
+      bias_dt,
+      static_cast<float>(fp8_max));
+
+  std::vector<TensorSpan> reads = {
+      {xa, tensor_nbytes(x)}, {wa, tensor_nbytes(w_fp8)}, {wsa, tensor_nbytes(w_scale)}};
+  if (has_bias) reads.push_back({ba, tensor_nbytes(*bias_opt)});
+  if (has_res) reads.push_back({ra, tensor_nbytes(*residual_opt)});
+  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, sram.remaining());
+  return out;
+}
+
 at::Tensor& fp8_mlp_sram_out_impl(const at::Tensor& x,
                                   const at::Tensor& gamma,
                                   const at::Tensor& w_gate_up_fp8,
@@ -1672,6 +1943,19 @@ at::Tensor& moe_block_out_meta(
     int64_t, bool, double, double) {
   return out;
 }
+std::tuple<at::Tensor, at::Tensor> moe_router_topk_out_meta(
+    const at::Tensor&, at::Tensor& out_weights, at::Tensor& out_ids,
+    int64_t, const std::optional<at::Tensor>&, const std::string&, bool, double) {
+  return {out_weights, out_ids};
+}
+at::Tensor& moe_routed_experts_out_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, at::Tensor& out,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, int64_t, int64_t, int64_t,
+    const std::string&, const std::string&, const std::string&, int64_t, double) {
+  return out;
+}
 void kv_store_inplace_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                            at::Tensor&, at::Tensor&, const std::string&, bool) {}
 at::Tensor& paged_attention_dynamic_out_meta(
@@ -1703,6 +1987,11 @@ std::tuple<at::Tensor, at::Tensor> fp8_row_quant_out_meta(const at::Tensor&,
 at::Tensor& fp8_linear_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                                 at::Tensor& out, const std::optional<at::Tensor>&,
                                 const std::optional<at::Tensor>&, double) {
+  return out;
+}
+at::Tensor& block_fp8_linear_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                                      at::Tensor& out, const std::optional<at::Tensor>&,
+                                      const std::optional<at::Tensor>&, int64_t, int64_t, double) {
   return out;
 }
 at::Tensor& fp8_mlp_sram_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
@@ -1739,6 +2028,8 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("delta_rule_recurrent_out(Tensor q, Tensor k, Tensor v, Tensor log_decay, Tensor beta, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor(s!) ssm_state, Tensor(o!) out, str decay_mode='scalar', bool l2_norm_qk=True, float? q_scale=None, int pad_slot_id=-1) -> Tensor(o!)");
   m.def("delta_rule_prefill_wy_out(Tensor q, Tensor k, Tensor v, Tensor log_decay, Tensor beta, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor(s!) ssm_state, Tensor(o!) out, bool l2_norm_qk=True, float? q_scale=None, int pad_slot_id=-1) -> Tensor(o!)");
   m.def("moe_block_out(Tensor x, Tensor w_router, Tensor w13, Tensor w2, Tensor(o!) out, int top_k, Tensor? correction_bias=None, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? residual=None, Tensor? hbm_workspace=None, int local_begin=0, int local_experts=0, str quant_mode='bf16', str scoring_mode='softmax', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, bool renormalize=True, float routed_scale=1.0, float clamp_limit=0.0) -> Tensor(o!)");
+  m.def("moe_router_topk_out(Tensor logits, Tensor(w!) out_weights, Tensor(i!) out_ids, int top_k, Tensor? correction_bias=None, str scoring_mode='softmax', bool renormalize=True, float routed_scale=1.0) -> (Tensor, Tensor)");
+  m.def("moe_routed_experts_out(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor w13, Tensor w2, Tensor(o!) out, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? hbm_workspace=None, int num_experts=0, int local_begin=0, int local_experts=0, str quant_mode='bf16', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, float clamp_limit=0.0) -> Tensor(o!)");
   m.def("kv_store_inplace_(Tensor key, Tensor value, Tensor slots, Tensor(k!) k_cache, Tensor(v!) v_cache, str kv_layout='nhd', bool logical_slots=False) -> ()");
   m.def("paged_attention_dynamic_out(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_tables, Tensor seq_lens, Tensor(o!) out, int kv_bucket_len=0, str kv_layout='nhd', bool causal=True, int window_left=-1, float softcap=0.0, float? sm_scale=None, int tile_q=0, int tile_k=0, bool derive_q_start=True, int q_start_offset=0) -> Tensor(o!)");
   m.def("embedding_out(Tensor weight, Tensor indices, Tensor(o!) out) -> Tensor(o!)");
@@ -1747,6 +2038,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("sample_vocab_out(Tensor logits, Tensor temperatures, Tensor top_ps, Tensor top_ks, Tensor min_ps, Tensor seeds, Tensor(o!) out_ids, bool nan_to_neg_inf=True) -> Tensor(o!)");
   m.def("fp8_row_quant_out(Tensor x, Tensor(f!) out_fp8, Tensor(s!) out_scale, float fp8_max=240.0) -> (Tensor, Tensor)");
   m.def("fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, float fp8_max=240.0) -> Tensor(o!)");
+  m.def("block_fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, int block_n=128, int block_k=128, float fp8_max=240.0) -> Tensor(o!)");
   m.def("fp8_mlp_sram_out(Tensor x, Tensor gamma, Tensor w_gate_up_fp8, Tensor w_gate_up_scale, Tensor w_down_fp8, Tensor w_down_scale, Tensor(o!) out, Tensor? residual=None, float eps=1e-6, float weight_offset=0.0, float fp8_max=240.0) -> Tensor(o!)");
   m.def("row_gather_out(Tensor src, Tensor indices, Tensor(o!) out, bool skip_negative=False, int src_col_stride=1, int rshift_i32=0) -> Tensor(o!)");
   m.def("row_scatter_(Tensor? src, Tensor indices, Tensor(d!) dst, bool fill_zero=False) -> Tensor(d!)");
@@ -1770,6 +2062,8 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("delta_rule_recurrent_out", TORCH_FN(delta_rule_recurrent_out_impl));
   m.impl("delta_rule_prefill_wy_out", TORCH_FN(delta_rule_prefill_wy_out_impl));
   m.impl("moe_block_out", TORCH_FN(moe_block_out_impl));
+  m.impl("moe_router_topk_out", TORCH_FN(moe_router_topk_out_impl));
+  m.impl("moe_routed_experts_out", TORCH_FN(moe_routed_experts_out_impl));
   m.impl("kv_store_inplace_", TORCH_FN(kv_store_inplace_impl));
   m.impl("paged_attention_dynamic_out", TORCH_FN(paged_attention_dynamic_out_impl));
   m.impl("embedding_out", TORCH_FN(embedding_out_impl));
@@ -1778,6 +2072,7 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("sample_vocab_out", TORCH_FN(sample_vocab_out_impl));
   m.impl("fp8_row_quant_out", TORCH_FN(fp8_row_quant_out_impl));
   m.impl("fp8_linear_out", TORCH_FN(fp8_linear_out_impl));
+  m.impl("block_fp8_linear_out", TORCH_FN(block_fp8_linear_out_impl));
   m.impl("fp8_mlp_sram_out", TORCH_FN(fp8_mlp_sram_out_impl));
   m.impl("row_gather_out", TORCH_FN(row_gather_out_impl));
   m.impl("row_scatter_", TORCH_FN(row_scatter_inplace_impl));
@@ -1801,6 +2096,8 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("delta_rule_recurrent_out", TORCH_FN(delta_rule_recurrent_out_meta));
   m.impl("delta_rule_prefill_wy_out", TORCH_FN(delta_rule_prefill_wy_out_meta));
   m.impl("moe_block_out", TORCH_FN(moe_block_out_meta));
+  m.impl("moe_router_topk_out", TORCH_FN(moe_router_topk_out_meta));
+  m.impl("moe_routed_experts_out", TORCH_FN(moe_routed_experts_out_meta));
   m.impl("kv_store_inplace_", TORCH_FN(kv_store_inplace_meta));
   m.impl("paged_attention_dynamic_out", TORCH_FN(paged_attention_dynamic_out_meta));
   m.impl("embedding_out", TORCH_FN(embedding_out_meta));
@@ -1809,6 +2106,7 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("sample_vocab_out", TORCH_FN(sample_vocab_out_meta));
   m.impl("fp8_row_quant_out", TORCH_FN(fp8_row_quant_out_meta));
   m.impl("fp8_linear_out", TORCH_FN(fp8_linear_out_meta));
+  m.impl("block_fp8_linear_out", TORCH_FN(block_fp8_linear_out_meta));
   m.impl("fp8_mlp_sram_out", TORCH_FN(fp8_mlp_sram_out_meta));
   m.impl("row_gather_out", TORCH_FN(row_gather_out_meta));
   m.impl("row_scatter_", TORCH_FN(row_scatter_inplace_meta));

@@ -426,8 +426,12 @@ void release_pinned_cpu_tensor(void* p) noexcept {
 }
 
 at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool non_blocking) {
-  TORCH_CHECK(self.sizes() == dst.sizes(),
-              "gaudi::_copy_from: shape mismatch ", self.sizes(), " vs ", dst.sizes());
+  if (self.sizes() != dst.sizes()) {
+    if (self.numel() == 1 && dst.numel() == 1) {
+      return gaudi_copy_from(self.reshape(dst.sizes()), dst, non_blocking);
+    }
+    return gaudi_copy_from(self.expand(dst.sizes()), dst, non_blocking);
+  }
   if (self.numel() == 0) return dst;
 
   const bool src_gaudi = (self.device().type() == kGaudiDeviceType);
@@ -2599,6 +2603,23 @@ at::Tensor gaudi_argmax(const at::Tensor& self, std::optional<int64_t> dim_opt, 
   return gaudi_argmax_out(self, dim_opt, keepdim, out);
 }
 
+at::Tensor gaudi_count_nonzero_dim_intlist(const at::Tensor& self, at::IntArrayRef dim) {
+  require_gaudi_device(self, "gaudi::count_nonzero");
+  at::Tensor mask_i64 = (self.scalar_type() == at::kBool ? self : self.ne(0)).to(at::kLong);
+  if (dim.empty()) {
+    return gaudi_sum_all(mask_i64, at::kLong);
+  }
+  return gaudi_sum_dim(mask_i64, dim, /*keepdim=*/false, at::kLong);
+}
+
+at::Tensor gaudi_count_nonzero_dim(const at::Tensor& self, std::optional<int64_t> dim_opt) {
+  if (!dim_opt.has_value()) {
+    return gaudi_count_nonzero_dim_intlist(self, at::IntArrayRef{});
+  }
+  int64_t d = *dim_opt;
+  return gaudi_count_nonzero_dim_intlist(self, at::IntArrayRef(&d, 1));
+}
+
 // -----------------------------------------------------------------------------
 // Tier 2 Pure-VLIW Indexing & Sequence Ops
 // (index_select, index.Tensor, _index_put_impl_, gather, scatter_, cumsum, topk, sort)
@@ -4209,6 +4230,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("all.out", TORCH_FN(gaudi_all_out));
   m.impl("argmax", TORCH_FN(gaudi_argmax));
   m.impl("argmax.out", TORCH_FN(gaudi_argmax_out));
+  m.impl("count_nonzero.dim_IntList", TORCH_FN(gaudi_count_nonzero_dim_intlist));
+  m.impl("count_nonzero", TORCH_FN(gaudi_count_nonzero_dim));
   m.impl("equal", TORCH_FN(gaudi_equal));
 
   // Pure-VLIW Indexing & Sequence Ops
