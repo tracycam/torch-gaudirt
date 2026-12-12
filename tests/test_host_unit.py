@@ -159,6 +159,41 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     ws_512 = torch.empty((512,), dtype=torch.float32, device="meta")
     assert torch.ops.gaudi.fp8_linear_out(xm, w_f8, ws_512, om, None, None, 240.0).shape == (4, 512)
 
+    ws_u8 = torch.empty((16, 8), dtype=torch.uint8, device="meta")
+    assert torch.ops.gaudi.block_fp8_ue8m0_linear_out(
+        xm, w_f8, ws_u8, om, None, None, 32, 32
+    ).shape == (4, 512)
+
+    # Clamped SwiGLU + multi-stream residual mixing + normalized-dot gated residual
+    assert torch.ops.gaudi.swiglu_out(om, o256, 10.0).shape == (4, 256)
+    ms_x = torch.empty((4, 4, 256), dtype=torch.bfloat16, device="meta")
+    ms_w = torch.empty((4, 4), dtype=torch.float32, device="meta")
+    ms_comb = torch.empty((4, 4, 4), dtype=torch.float32, device="meta")
+    assert torch.ops.gaudi.stream_mix_combine_out(ms_x, ms_w, o256).shape == (4, 256)
+    ms_out = torch.empty((4, 4, 256), dtype=torch.bfloat16, device="meta")
+    assert torch.ops.gaudi.stream_mix_post_out(o256, ms_x, ms_w, ms_comb, ms_out).shape == (4, 4, 256)
+    ms_mix = torch.empty((4, 24), dtype=torch.float32, device="meta")
+    ms_sc = torch.empty((3,), dtype=torch.float32, device="meta")
+    ms_bs = torch.empty((24,), dtype=torch.float32, device="meta")
+    ms_fn = torch.empty((24, 1024), dtype=torch.float32, device="meta")
+    p_m, q_m, c_m = torch.ops.gaudi.stream_mix_sinkhorn_out(
+        ms_mix, ms_sc, ms_bs, ms_w, ms_w, ms_comb, 20, 1e-6
+    )
+    assert p_m.shape == (4, 4) and q_m.shape == (4, 4) and c_m.shape == (4, 4, 4)
+    p2_m, q2_m, c2_m = torch.ops.gaudi.stream_mix_stats_out(
+        ms_x, ms_fn, ms_sc, ms_bs, ms_w, ms_w, ms_comb, 20, 1e-20, 1e-6
+    )
+    assert p2_m.shape == (4, 4) and q2_m.shape == (4, 4) and c2_m.shape == (4, 4, 4)
+    gn_kv = torch.empty((4, 5, 256), dtype=torch.bfloat16, device="meta")
+    gn_qw = torch.empty((4, 256), dtype=torch.bfloat16, device="meta")
+    assert torch.ops.gaudi.gated_norm_residual_out(
+        ms_x, gn_kv, gn_qw, gn_qw, ms_out, ids_m, 1e-20, 1e-6, 999
+    ).shape == (4, 4, 256)
+    assert torch.ops.gaudi.quantized_embedding_gather_out(
+        ew_m, torch.empty((1024, 8), dtype=torch.uint8, device="meta"),
+        idx_m, o256, 1024, 256, 0, "fp8_e4m3fn_ue8m0"
+    ).shape == (4, 256)
+
     wd_f8 = torch.empty((256, 256), dtype=torch.float8_e4m3fn, device="meta")
     ws_256 = torch.empty((256,), dtype=torch.float32, device="meta")
     assert torch.ops.gaudi.fp8_mlp_sram_out(xm, gm, w_f8, ws_512, wd_f8, ws_256, o256, rm).shape == (4, 256)
