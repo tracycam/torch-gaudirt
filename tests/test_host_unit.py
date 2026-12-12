@@ -194,6 +194,22 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
         idx_m, o256, 1024, 256, 0, "fp8_e4m3fn_ue8m0"
     ).shape == (4, 256)
 
+    # Complex tail-slice RoPE + dual-source sparse indexed KV attention
+    rt_x = torch.empty((4, 16, 512), dtype=torch.bfloat16, device="meta")
+    rt_f = torch.empty((1024, 64), dtype=torch.float32, device="meta")
+    rt_p = torch.empty((4,), dtype=torch.int64, device="meta")
+    assert torch.ops.gaudi.rotary_pos_tail_out(rt_x, rt_f, rt_p, rt_x, True).shape == (4, 16, 512)
+    sp_ka = torch.empty((256, 512), dtype=torch.bfloat16, device="meta")
+    sp_ia = torch.empty((4, 128), dtype=torch.int32, device="meta")
+    sp_la = torch.empty((4,), dtype=torch.int32, device="meta")
+    sp_kb = torch.empty((1024, 512), dtype=torch.bfloat16, device="meta")
+    sp_ib = torch.empty((4, 512), dtype=torch.int32, device="meta")
+    sp_sink = torch.empty((16,), dtype=torch.float32, device="meta")
+    sp_out = torch.empty((4, 16, 512), dtype=torch.bfloat16, device="meta")
+    assert torch.ops.gaudi.sparse_kv_attention_sram_out(
+        rt_x, sp_ka, sp_ia, sp_out, sp_la, sp_kb, sp_ib, sp_la, sp_sink, None
+    ).shape == (4, 16, 512)
+
     wd_f8 = torch.empty((256, 256), dtype=torch.float8_e4m3fn, device="meta")
     ws_256 = torch.empty((256,), dtype=torch.float32, device="meta")
     assert torch.ops.gaudi.fp8_mlp_sram_out(xm, gm, w_f8, ws_512, wd_f8, ws_256, o256, rm).shape == (4, 256)

@@ -39,6 +39,8 @@ at::Tensor gaudi_to_copy(const at::Tensor& self,
                          bool non_blocking,
                          std::optional<at::MemoryFormat> memory_format_opt);
 at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st);
+void launch_gaudi_gemm(const at::Tensor& a, const at::Tensor& b, at::Tensor& out,
+                       bool accumulate, const char* op_name);
 
 template <typename BuildFn>
 const gaudirt::ops::CodegenKernelSpec* get_cached_aten_spec(
@@ -2371,32 +2373,69 @@ at::Tensor& launch_gaudi_row_reduce_out(const at::Tensor& self,
     return out;
   }
 
-  // Non-last-dim reduction: fold cleanly along dim==0 when size(0) <= 16, or permute dim to last.
+  // Non-last-dim reduction on contiguous [Outer, R, Inner] along axis 1 (R = size(red_dim)).
   if (!reduce_all && red_dim != self.dim() - 1) {
-    if (red_dim == 0 && self.size(0) <= 16) {
-      at::Tensor acc = gaudi_cast_same_device(self.select(0, 0), out.scalar_type());
-      for (int64_t i = 1; i < self.size(0); ++i) {
-        at::Tensor sl = gaudi_cast_same_device(self.select(0, i), out.scalar_type());
+    int64_t outer = 1, inner = 1;
+    for (int64_t i = 0; i < red_dim; ++i) outer *= self.size(i);
+    const int64_t R = self.size(red_dim);
+    for (int64_t i = red_dim + 1; i < self.dim(); ++i) inner *= self.size(i);
+
+    at::Tensor self_c = self.is_contiguous() ? self : self.contiguous();
+    at::Tensor x3 = self_c.view({outer, R, inner});
+
+    if (R == 1) {
+      at::Tensor sq = (self_c.scalar_type() == out.scalar_type())
+          ? x3.select(1, 0)
+          : gaudi_cast_same_device(x3.select(1, 0), out.scalar_type());
+      gaudi_copy_from(sq.view(out.sizes()), out, false);
+      return out;
+    }
+
+    // Fast path 1: 2xMME single-call broadcast BMM for floating-point Sum/Mean with aligned R.
+    const auto st_in = self_c.scalar_type();
+    const auto st_out = out.scalar_type();
+    const bool mme_in_ok = (st_in == at::kBFloat16 || st_in == at::kHalf || st_in == at::kFloat);
+    const bool mme_out_ok = (st_out == st_in) || (st_out == at::kFloat && st_in != at::kFloat);
+    if ((kind == ReduceKind::Sum || kind == ReduceKind::Mean) &&
+        mme_in_ok && mme_out_ok && (R % 8 == 0) &&
+        outer <= std::numeric_limits<uint32_t>::max() &&
+        inner <= std::numeric_limits<uint32_t>::max() &&
+        R <= std::numeric_limits<uint32_t>::max()) {
+      at::Tensor w = at::empty({1, 1, R}, self_c.options());
+      const double scale = (kind == ReduceKind::Mean) ? (1.0 / static_cast<double>(R)) : 1.0;
+      gaudi_fill_scalar_(w, at::Scalar(scale));
+      at::Tensor out3 = out.view({outer, 1, inner});
+      launch_gaudi_gemm(w.expand({outer, 1, R}), x3, out3, /*accumulate=*/false, tag);
+      return out;
+    }
+
+    // Fast path 2: direct slice folding along R (each select(1, i) is a single 2D EDMA copy).
+    if (R <= 16 || outer * inner > 4096) {
+      const at::ScalarType acc_st =
+          (out.scalar_type() == at::kBFloat16 || out.scalar_type() == at::kHalf)
+              ? at::kFloat
+              : out.scalar_type();
+      at::Tensor acc = gaudi_cast_same_device(x3.select(1, 0).contiguous(), acc_st);
+      for (int64_t i = 1; i < R; ++i) {
+        at::Tensor sl = gaudi_cast_same_device(x3.select(1, i).contiguous(), acc_st);
         if (kind == ReduceKind::Sum || kind == ReduceKind::Mean) acc.add_(sl);
         else if (kind == ReduceKind::Max) acc = gaudi_maximum(acc, sl);
         else if (kind == ReduceKind::Min) acc = gaudi_minimum(acc, sl);
         else if (kind == ReduceKind::Any) acc = gaudi_logical_or(acc, sl);
         else if (kind == ReduceKind::All) acc = gaudi_logical_and(acc, sl);
       }
-      if (kind == ReduceKind::Mean) acc.div_(static_cast<double>(self.size(0)));
-      gaudi_copy_from(acc.view(out.sizes()), out, false);
+      if (kind == ReduceKind::Mean) acc.div_(static_cast<double>(R));
+      at::Tensor res = (acc_st == out.scalar_type())
+          ? acc
+          : gaudi_cast_same_device(acc, out.scalar_type());
+      gaudi_copy_from(res.view(out.sizes()), out, false);
       return out;
     }
+
     // General axis reduction: move `red_dim` to last dim via strided D2D transpose + RowReduce.
-    std::vector<int64_t> perm;
-    for (int64_t i = 0; i < self.dim(); ++i) {
-      if (i != red_dim) perm.push_back(i);
-    }
-    perm.push_back(red_dim);
-    at::Tensor moved = self.permute(perm).contiguous();
-    const int64_t last_d = moved.dim() - 1;
+    at::Tensor moved = x3.permute({0, 2, 1}).contiguous();
     at::Tensor tmp_out = at::empty({0}, out.options());
-    launch_gaudi_row_reduce_out(moved, at::IntArrayRef({last_d}), false, kind, tmp_out, tag);
+    launch_gaudi_row_reduce_out(moved, at::IntArrayRef({2}), false, kind, tmp_out, tag);
     gaudi_copy_from(tmp_out.view(out.sizes()), out, false);
     return out;
   }
@@ -2416,6 +2455,14 @@ at::Tensor& launch_gaudi_row_reduce_out(const at::Tensor& self,
     } else {
       gaudi_copy_from(tmp_out, out, false);
     }
+    return out;
+  }
+
+  if (out.scalar_type() == at::kBFloat16 || out.scalar_type() == at::kHalf) {
+    at::Tensor tmp_f32 = at::empty(out.sizes(), out.options().dtype(at::kFloat));
+    launch_gaudi_row_reduce_out(self, dim_opt, keepdim, kind, tmp_f32, tag);
+    at::Tensor casted = gaudi_cast_same_device(tmp_f32, out.scalar_type());
+    gaudi_copy_from(casted, out, false);
     return out;
   }
 
@@ -2696,11 +2743,17 @@ void launch_row_gather_tensor(int dev,
   const int64_t row_elems64 = src_contig.numel() / static_cast<int64_t>(num_src_rows);
   gaudirt::DType dt = gaudirt::DType::BF16;
   uint32_t eff_elems = static_cast<uint32_t>(row_elems64);
-  if (src_contig.scalar_type() == at::kLong) {
+  const auto st = src_contig.scalar_type();
+  if (st == at::kLong || st == at::kDouble || st == at::kComplexFloat) {
     dt = gaudirt::DType::INT32;
     eff_elems *= 2u;
+  } else if (st == at::kComplexDouble) {
+    dt = gaudirt::DType::INT32;
+    eff_elems *= 4u;
+  } else if (st == at::kComplexHalf) {
+    dt = gaudirt::DType::INT32;
   } else {
-    dt = to_gaudirt_dtype(src_contig.scalar_type(), "row_gather");
+    dt = to_gaudirt_dtype(st, "row_gather");
   }
   grt_context_t* ctx = get_context(dev);
   const grt_addr_t sa = resolve_tensor_addr(dev, src_contig);
@@ -2728,11 +2781,17 @@ void launch_row_scatter_tensor(int dev,
   const int64_t row_elems64 = dst_contig.numel() / static_cast<int64_t>(num_dst_rows);
   gaudirt::DType dt = gaudirt::DType::BF16;
   uint32_t eff_elems = static_cast<uint32_t>(row_elems64);
-  if (dst_contig.scalar_type() == at::kLong) {
+  const auto st = dst_contig.scalar_type();
+  if (st == at::kLong || st == at::kDouble || st == at::kComplexFloat) {
     dt = gaudirt::DType::INT32;
     eff_elems *= 2u;
+  } else if (st == at::kComplexDouble) {
+    dt = gaudirt::DType::INT32;
+    eff_elems *= 4u;
+  } else if (st == at::kComplexHalf) {
+    dt = gaudirt::DType::INT32;
   } else {
-    dt = to_gaudirt_dtype(dst_contig.scalar_type(), "row_scatter");
+    dt = to_gaudirt_dtype(st, "row_scatter");
   }
   grt_context_t* ctx = get_context(dev);
   const grt_addr_t ia = resolve_tensor_addr(dev, idx_1d_i32);
@@ -3096,15 +3155,29 @@ at::Tensor& gaudi_gather_out(const at::Tensor& self, int64_t dim, const at::Tens
   if (ndim == 1) {
     return gaudi_index_select_out(self, 0, index, out);
   }
-  TORCH_CHECK(d == ndim - 1, "gaudi::gather: currently supports dim=-1 (or 1D dim=0)");
-  if (self.scalar_type() == at::kLong) {
-    at::Tensor s_i32 = cast_i64_to_i32_device(self);
+  if (d != ndim - 1) {
+    at::Tensor self_m = self.movedim(d, -1);
+    at::Tensor idx_m = index.movedim(d, -1);
+    at::Tensor tmp = at::empty(idx_m.sizes(), out.options());
+    gaudi_gather_out(self_m, ndim - 1, idx_m, false, tmp);
+    gaudi_copy_from(tmp.movedim(-1, d), out, false);
+    return out;
+  }
+  at::Tensor src_view = self;
+  for (int64_t k = 0; k < ndim - 1; ++k) {
+    TORCH_CHECK(index.size(k) <= src_view.size(k), "gaudi::gather: index dim exceeds input dim");
+    if (index.size(k) < src_view.size(k)) {
+      src_view = src_view.narrow(k, 0, index.size(k));
+    }
+  }
+  if (src_view.scalar_type() == at::kLong) {
+    at::Tensor s_i32 = cast_i64_to_i32_device(src_view);
     at::Tensor o_i32 = at::empty(out.sizes(), out.options().dtype(at::kInt));
     gaudi_gather_out(s_i32, d, index, false, o_i32);
     gaudi_copy_from(cast_i32_to_i64_device(o_i32), out, false);
     return out;
   }
-  at::Tensor src = self.is_contiguous() ? self : self.contiguous();
+  at::Tensor src = src_view.is_contiguous() ? src_view : src_view.contiguous();
   at::Tensor idx = index.is_contiguous() ? index : index.contiguous();
   uint32_t rows = 0u, src_cols = 0u;
   flatten_2d_shape(src, rows, src_cols);
@@ -3167,8 +3240,14 @@ at::Tensor& gaudi_scatter_src_inplace(at::Tensor& self, int64_t dim,
   TORCH_CHECK(self.is_contiguous(), "gaudi::scatter_: contiguous target required");
   const int64_t ndim = self.dim();
   const int64_t d = (dim < 0) ? (dim + ndim) : dim;
-  TORCH_CHECK(ndim >= 1 && d == ndim - 1, "gaudi::scatter_: currently supports dim=-1");
+  TORCH_CHECK(ndim >= 1 && d >= 0 && d < ndim, "gaudi::scatter_: dim out of range");
   if (index.numel() == 0) return self;
+  if (ndim > 1 && d != ndim - 1) {
+    at::Tensor self_m = self.movedim(d, -1).contiguous();
+    gaudi_scatter_src_inplace(self_m, ndim - 1, index.movedim(d, -1), src.movedim(d, -1));
+    gaudi_copy_from(self_m.movedim(-1, d), self, false);
+    return self;
+  }
 
   if (ndim == 1) {
     at::Tensor idx_i32 = wrap_neg_indices_i32(index, self.size(0));
@@ -3210,8 +3289,14 @@ at::Tensor& gaudi_scatter_value_inplace(at::Tensor& self, int64_t dim,
   TORCH_CHECK(self.is_contiguous(), "gaudi::scatter_.value: contiguous target required");
   const int64_t ndim = self.dim();
   const int64_t d = (dim < 0) ? (dim + ndim) : dim;
-  TORCH_CHECK(ndim >= 1 && d == ndim - 1, "gaudi::scatter_.value: currently supports dim=-1");
+  TORCH_CHECK(ndim >= 1 && d >= 0 && d < ndim, "gaudi::scatter_.value: dim out of range");
   if (index.numel() == 0) return self;
+  if (ndim > 1 && d != ndim - 1) {
+    at::Tensor self_m = self.movedim(d, -1).contiguous();
+    gaudi_scatter_value_inplace(self_m, ndim - 1, index.movedim(d, -1), value);
+    gaudi_copy_from(self_m.movedim(-1, d), self, false);
+    return self;
+  }
 
   if (self.scalar_type() == at::kLong) {
     at::Tensor dst_i32 = cast_i64_to_i32_device(self);
@@ -3734,6 +3819,29 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> gaudi_unique2(
       u_cpu.to(self.device()),
       return_inverse ? inv_cpu.to(self.device()) : at::empty({0}, self.options().dtype(at::kLong)),
       return_counts ? cnt_cpu.to(self.device()) : at::empty({0}, self.options().dtype(at::kLong)));
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> gaudi_unique_consecutive(
+    const at::Tensor& self, bool return_inverse, bool return_counts, std::optional<int64_t> dim) {
+  const int dev = require_gaudi_device(self, "gaudi::unique_consecutive");
+  grt_context_t* ctx = get_context(dev);
+  TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
+              "gaudi::unique_consecutive: dynamic output shape is not supported during torch.gaudi.graph capture");
+  auto [u_cpu, inv_cpu, cnt_cpu] =
+      at::unique_consecutive(self.to(at::kCPU), return_inverse, return_counts, dim);
+  return std::make_tuple(
+      u_cpu.to(self.device()),
+      return_inverse ? inv_cpu.to(self.device()) : at::empty({0}, self.options().dtype(at::kLong)),
+      return_counts ? cnt_cpu.to(self.device()) : at::empty({0}, self.options().dtype(at::kLong)));
+}
+
+at::Tensor gaudi_repeat_interleave_tensor(const at::Tensor& repeats,
+                                          std::optional<int64_t> output_size) {
+  const int dev = require_gaudi_device(repeats, "gaudi::repeat_interleave");
+  grt_context_t* ctx = get_context(dev);
+  TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
+              "gaudi::repeat_interleave.Tensor: dynamic output shape is not supported during torch.gaudi.graph capture");
+  return at::repeat_interleave(repeats.to(at::kCPU), output_size).to(repeats.device());
 }
 
 at::Tensor gaudi_nonzero(const at::Tensor& self) {
@@ -4358,6 +4466,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("cat", TORCH_FN(gaudi_cat));
   m.impl("cat.out", TORCH_FN(gaudi_cat_out));
   m.impl("_unique2", TORCH_FN(gaudi_unique2));
+  m.impl("unique_consecutive", TORCH_FN(gaudi_unique_consecutive));
+  m.impl("repeat_interleave.Tensor", TORCH_FN(gaudi_repeat_interleave_tensor));
   m.impl("nonzero", TORCH_FN(gaudi_nonzero));
   m.impl("uniform_", TORCH_FN(gaudi_uniform_));
   m.impl("exponential_", TORCH_FN(gaudi_exponential_));

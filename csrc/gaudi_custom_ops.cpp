@@ -2322,6 +2322,161 @@ at::Tensor& gated_norm_residual_out_impl(const at::Tensor& x,
   return out;
 }
 
+at::Tensor& rotary_pos_tail_out_impl(const at::Tensor& x,
+                                     const at::Tensor& freqs_cos_sin,
+                                     const at::Tensor& positions,
+                                     at::Tensor& out,
+                                     bool inverse) {
+  const int dev = require_gaudi_device(x, "rotary_pos_tail x");
+  require_gaudi_device(freqs_cos_sin, "rotary_pos_tail freqs_cos_sin", dev);
+  require_gaudi_device(positions, "rotary_pos_tail positions", dev);
+  require_gaudi_device(out, "rotary_pos_tail out", dev);
+  TORCH_CHECK(x.is_contiguous() && freqs_cos_sin.is_contiguous() &&
+                  positions.is_contiguous() && out.is_contiguous(),
+              "gaudi::rotary_pos_tail_out: contiguous tensors required");
+  TORCH_CHECK(x.scalar_type() == at::kBFloat16 && out.scalar_type() == at::kBFloat16,
+              "gaudi::rotary_pos_tail_out: x and out must be BF16");
+  TORCH_CHECK((x.dim() == 2 || x.dim() == 3) && out.sizes() == x.sizes(),
+              "gaudi::rotary_pos_tail_out: x/out must be 2D [T, D] or 3D [T, H, D] with matching shape");
+  TORCH_CHECK(positions.dim() == 1 && positions.size(0) == x.size(0) &&
+                  (positions.scalar_type() == at::kInt || positions.scalar_type() == at::kLong),
+              "gaudi::rotary_pos_tail_out: positions must be 1D [T] int32 or int64");
+  TORCH_CHECK(freqs_cos_sin.dim() == 2 &&
+                  (freqs_cos_sin.scalar_type() == at::kFloat ||
+                   freqs_cos_sin.scalar_type() == at::kComplexFloat),
+              "gaudi::rotary_pos_tail_out: freqs_cos_sin must be 2D FP32 [max_pos, rope_dim] or complex64 [max_pos, rope_dim/2]");
+
+  const uint32_t T = static_cast<uint32_t>(x.size(0));
+  const uint32_t H = (x.dim() == 3) ? static_cast<uint32_t>(x.size(1)) : 1u;
+  const uint32_t D = static_cast<uint32_t>(x.size(-1));
+  const uint32_t max_pos = static_cast<uint32_t>(freqs_cos_sin.size(0));
+  const uint32_t rope_dim = (freqs_cos_sin.scalar_type() == at::kComplexFloat)
+      ? static_cast<uint32_t>(freqs_cos_sin.size(1) * 2)
+      : static_cast<uint32_t>(freqs_cos_sin.size(1));
+  TORCH_CHECK(rope_dim > 0u && (rope_dim % 2u) == 0u && rope_dim <= D,
+              "gaudi::rotary_pos_tail_out: invalid rope_dim=", rope_dim, " for head_dim=", D);
+  if (T == 0u) return out;
+
+  const bool pos_is_i64 = (positions.scalar_type() == at::kLong);
+  grt_context_t* ctx = get_context(dev);
+  const grt_addr_t xa = resolve_tensor_addr(dev, x);
+  const grt_addr_t fa = resolve_tensor_addr(dev, freqs_cos_sin);
+  const grt_addr_t pa = resolve_tensor_addr(dev, positions);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  gaudirt::ops::rotary_pos_tail(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(fa),
+      gaudirt::capi::to_addr_ref(pa), gaudirt::capi::to_addr_ref(oa),
+      T, H, D, rope_dim, max_pos, inverse, pos_is_i64);
+  track_op(ctx,
+           {{xa, tensor_nbytes(x)}, {fa, tensor_nbytes(freqs_cos_sin)}, {pa, tensor_nbytes(positions)}},
+           {{oa, tensor_nbytes(out)}});
+  return out;
+}
+
+at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
+                                              const std::optional<at::Tensor>& k_cache_a_opt,
+                                              const std::optional<at::Tensor>& indices_a_opt,
+                                              at::Tensor& out,
+                                              const std::optional<at::Tensor>& lengths_a_opt,
+                                              const std::optional<at::Tensor>& k_cache_b_opt,
+                                              const std::optional<at::Tensor>& indices_b_opt,
+                                              const std::optional<at::Tensor>& lengths_b_opt,
+                                              const std::optional<at::Tensor>& attn_sink_opt,
+                                              std::optional<double> sm_scale_opt) {
+  const int dev = require_gaudi_device(q, "sparse_kv_attention_sram q");
+  require_gaudi_device(out, "sparse_kv_attention_sram out", dev);
+  TORCH_CHECK(q.dim() == 3 && q.is_contiguous() && q.scalar_type() == at::kBFloat16,
+              "gaudi::sparse_kv_attention_sram_out: q must be contiguous 3D [T, H_q, D] BF16");
+  TORCH_CHECK(out.sizes() == q.sizes() && out.is_contiguous() && out.scalar_type() == at::kBFloat16,
+              "gaudi::sparse_kv_attention_sram_out: out must match q shape and BF16 dtype");
+
+  const uint32_t T = static_cast<uint32_t>(q.size(0));
+  const uint32_t H = static_cast<uint32_t>(q.size(1));
+  const uint32_t D = static_cast<uint32_t>(q.size(2));
+  TORCH_CHECK((D % 32u) == 0u, "gaudi::sparse_kv_attention_sram_out: head_dim must be a multiple of 32");
+  if (T == 0u) return out;
+
+  const float scale = sm_scale_opt.has_value()
+      ? static_cast<float>(*sm_scale_opt)
+      : (1.0f / std::sqrt(static_cast<float>(D)));
+
+  auto validate_source = [&](const std::optional<at::Tensor>& kc_opt,
+                             const std::optional<at::Tensor>& idx_opt,
+                             const std::optional<at::Tensor>& len_opt,
+                             const char* tag,
+                             grt_addr_t& kc_a, grt_addr_t& idx_a, grt_addr_t& len_a,
+                             uint32_t& num_slots, uint32_t& k_cnt,
+                             std::vector<TensorSpan>& reads) {
+    kc_a = {}; idx_a = {}; len_a = {};
+    num_slots = 0u; k_cnt = 0u;
+    const bool has_kc = kc_opt.has_value() && kc_opt->defined();
+    const bool has_idx = idx_opt.has_value() && idx_opt->defined();
+    if (!has_kc && !has_idx) return;
+    TORCH_CHECK(has_kc && has_idx, "gaudi::sparse_kv_attention_sram_out: ", tag, " cache and indices must both be provided");
+    require_gaudi_device(*kc_opt, tag, dev);
+    require_gaudi_device(*idx_opt, tag, dev);
+    TORCH_CHECK(kc_opt->is_contiguous() && kc_opt->scalar_type() == at::kBFloat16 &&
+                    kc_opt->size(-1) == D,
+                "gaudi::sparse_kv_attention_sram_out: ", tag, " k_cache must be contiguous BF16 [..., D]");
+    TORCH_CHECK(idx_opt->dim() == 2 && idx_opt->is_contiguous() &&
+                    idx_opt->scalar_type() == at::kInt && idx_opt->size(0) == T,
+                "gaudi::sparse_kv_attention_sram_out: ", tag, " indices must be contiguous [T, K] int32");
+    num_slots = static_cast<uint32_t>(kc_opt->numel() / static_cast<int64_t>(D));
+    k_cnt = static_cast<uint32_t>(idx_opt->size(1));
+    if (k_cnt == 0u) return;
+    kc_a = resolve_tensor_addr(dev, *kc_opt);
+    idx_a = resolve_tensor_addr(dev, *idx_opt);
+    reads.push_back({kc_a, tensor_nbytes(*kc_opt)});
+    reads.push_back({idx_a, tensor_nbytes(*idx_opt)});
+    if (len_opt.has_value() && len_opt->defined()) {
+      require_gaudi_device(*len_opt, tag, dev);
+      TORCH_CHECK(len_opt->dim() == 1 && len_opt->is_contiguous() &&
+                      len_opt->scalar_type() == at::kInt && len_opt->size(0) == T,
+                  "gaudi::sparse_kv_attention_sram_out: ", tag, " lengths must be contiguous [T] int32");
+      len_a = resolve_tensor_addr(dev, *len_opt);
+      reads.push_back({len_a, tensor_nbytes(*len_opt)});
+    }
+  };
+
+  grt_context_t* ctx = get_context(dev);
+  auto& sram = gaudirt::capi::sram_arena(ctx);
+  const grt_addr_t qa = resolve_tensor_addr(dev, q);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  std::vector<TensorSpan> reads = {{qa, tensor_nbytes(q)}};
+
+  grt_addr_t kca{}, ia{}, la{}, kcb{}, ib{}, lb{};
+  uint32_t nsa = 0u, ka = 0u, nsb = 0u, kb = 0u;
+  validate_source(k_cache_a_opt, indices_a_opt, lengths_a_opt, "source_a", kca, ia, la, nsa, ka, reads);
+  validate_source(k_cache_b_opt, indices_b_opt, lengths_b_opt, "source_b", kcb, ib, lb, nsb, kb, reads);
+
+  grt_addr_t sinka{};
+  const bool has_sink = attn_sink_opt.has_value() && attn_sink_opt->defined();
+  if (has_sink) {
+    require_gaudi_device(*attn_sink_opt, "sparse_kv_attention_sram attn_sink", dev);
+    TORCH_CHECK(attn_sink_opt->dim() == 1 && attn_sink_opt->is_contiguous() &&
+                    attn_sink_opt->scalar_type() == at::kFloat && attn_sink_opt->size(0) == H,
+                "gaudi::sparse_kv_attention_sram_out: attn_sink must be contiguous [H_q] FP32");
+    sinka = resolve_tensor_addr(dev, *attn_sink_opt);
+    reads.push_back({sinka, tensor_nbytes(*attn_sink_opt)});
+  }
+
+  gaudirt::ops::sparse_kv_attention_sram(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
+      gaudirt::capi::to_addr_ref(qa),
+      ka > 0u ? gaudirt::capi::to_addr_ref(kca) : gaudirt::AddrRef{},
+      ka > 0u ? gaudirt::capi::to_addr_ref(ia) : gaudirt::AddrRef{},
+      la.addr != 0ull ? gaudirt::capi::to_addr_ref(la) : gaudirt::AddrRef{},
+      kb > 0u ? gaudirt::capi::to_addr_ref(kcb) : gaudirt::AddrRef{},
+      kb > 0u ? gaudirt::capi::to_addr_ref(ib) : gaudirt::AddrRef{},
+      lb.addr != 0ull ? gaudirt::capi::to_addr_ref(lb) : gaudirt::AddrRef{},
+      has_sink ? gaudirt::capi::to_addr_ref(sinka) : gaudirt::AddrRef{},
+      gaudirt::capi::to_addr_ref(oa),
+      T, H, D, nsa, ka, nsb, kb, scale);
+  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, sram.remaining());
+  return out;
+}
+
 at::Tensor& fp8_mlp_sram_out_impl(const at::Tensor& x,
                                   const at::Tensor& gamma,
                                   const at::Tensor& w_gate_up_fp8,
@@ -2859,6 +3014,20 @@ at::Tensor& gated_norm_residual_out_meta(const at::Tensor&, const at::Tensor&, c
                                          const std::optional<at::Tensor>&, double, double, int64_t) {
   return out;
 }
+at::Tensor& rotary_pos_tail_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                                     at::Tensor& out, bool) {
+  return out;
+}
+at::Tensor& sparse_kv_attention_sram_out_meta(const at::Tensor&, const std::optional<at::Tensor>&,
+                                              const std::optional<at::Tensor>&, at::Tensor& out,
+                                              const std::optional<at::Tensor>&,
+                                              const std::optional<at::Tensor>&,
+                                              const std::optional<at::Tensor>&,
+                                              const std::optional<at::Tensor>&,
+                                              const std::optional<at::Tensor>&,
+                                              std::optional<double>) {
+  return out;
+}
 at::Tensor& fp8_mlp_sram_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                                   const at::Tensor&, const at::Tensor&, const at::Tensor&,
                                   at::Tensor& out, const std::optional<at::Tensor>&,
@@ -2903,6 +3072,8 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("rms_norm_gated_out(Tensor x, Tensor gate, Tensor gamma, Tensor(o!) out, float eps=1e-6, bool sigmoid_gate=False, bool norm_before_gate=True) -> Tensor(o!)");
   m.def("rotary_pos_out(Tensor query, Tensor key, Tensor positions, Tensor cos_sin_cache, Tensor(qo!) query_out, Tensor(ko!) key_out, bool is_neox=True) -> ()");
   m.def("rotary_pos_(Tensor(q!) query, Tensor(k!) key, Tensor positions, Tensor cos_sin_cache, bool is_neox=True) -> ()");
+  m.def("rotary_pos_tail_out(Tensor x, Tensor freqs_cos_sin, Tensor positions, Tensor(o!) out, bool inverse=False) -> Tensor(o!)");
+  m.def("sparse_kv_attention_sram_out(Tensor q, Tensor? k_cache_a, Tensor? indices_a, Tensor(o!) out, Tensor? lengths_a=None, Tensor? k_cache_b=None, Tensor? indices_b=None, Tensor? lengths_b=None, Tensor? attn_sink=None, float? sm_scale=None) -> Tensor(o!)");
   m.def("swiglu_out(Tensor gate_up, Tensor(o!) out, float clamp_limit=0.0) -> Tensor(o!)");
   m.def("gated_mul_add_out(Tensor x, Tensor gate, Tensor(o!) out, Tensor? residual=None, bool sigmoid_gate=True, bool gate_is_row_scalar=False) -> Tensor(o!)");
   m.def("causal_conv1d_prefill_out(Tensor x, Tensor weight, Tensor? bias, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor(s!) conv_state, Tensor(o!) out, bool apply_silu=True, int pad_slot_id=-1) -> Tensor(o!)");
@@ -2947,6 +3118,8 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("rms_norm_gated_out", TORCH_FN(rms_norm_gated_out_impl));
   m.impl("rotary_pos_out", TORCH_FN(rotary_pos_out_impl));
   m.impl("rotary_pos_", TORCH_FN(rotary_pos_inplace_impl));
+  m.impl("rotary_pos_tail_out", TORCH_FN(rotary_pos_tail_out_impl));
+  m.impl("sparse_kv_attention_sram_out", TORCH_FN(sparse_kv_attention_sram_out_impl));
   m.impl("swiglu_out", TORCH_FN(swiglu_out_impl));
   m.impl("gated_mul_add_out", TORCH_FN(gated_mul_add_out_impl));
   m.impl("causal_conv1d_prefill_out", TORCH_FN(causal_conv1d_prefill_out_impl));
@@ -2991,6 +3164,8 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("rms_norm_gated_out", TORCH_FN(rms_norm_gated_out_meta));
   m.impl("rotary_pos_out", TORCH_FN(rotary_pos_out_meta));
   m.impl("rotary_pos_", TORCH_FN(rotary_pos_inplace_meta));
+  m.impl("rotary_pos_tail_out", TORCH_FN(rotary_pos_tail_out_meta));
+  m.impl("sparse_kv_attention_sram_out", TORCH_FN(sparse_kv_attention_sram_out_meta));
   m.impl("swiglu_out", TORCH_FN(swiglu_out_meta));
   m.impl("gated_mul_add_out", TORCH_FN(gated_mul_add_out_meta));
   m.impl("causal_conv1d_prefill_out", TORCH_FN(causal_conv1d_prefill_out_meta));
