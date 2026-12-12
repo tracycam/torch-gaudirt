@@ -132,13 +132,14 @@ struct DeviceSlot {
 
 std::mutex g_ctx_mu;
 std::unordered_map<int, DeviceSlot> g_devices;
-thread_local int g_current_device = []() {
+std::atomic<int> g_default_device{[]() {
   if (const char* env = std::getenv("TORCH_GAUDIRT_DEFAULT_DEVICE")) {
     const int v = std::atoi(env);
     if (v >= 0 && v < kMaxGaudiDevices) return v;
   }
   return 0;
-}();
+}()};
+thread_local int g_current_device = -1;
 
 const char* env_or_empty(const char* name) noexcept {
   const char* v = std::getenv(name);
@@ -758,13 +759,19 @@ void check_grt(int32_t rc, const char* what) {
 }
 
 int current_device() noexcept {
-  return g_current_device;
+  const int cur = g_current_device;
+  return (cur >= 0) ? cur : g_default_device.load(std::memory_order_relaxed);
 }
 
 void set_current_device(int device_idx) {
   TORCH_CHECK(device_idx >= 0 && device_idx < kMaxGaudiDevices,
               "torch_gaudirt: device index ", device_idx, " out of [0, ", kMaxGaudiDevices, ")");
   g_current_device = device_idx;
+}
+
+void set_default_device(int device_idx) {
+  set_current_device(device_idx);
+  g_default_device.store(device_idx, std::memory_order_relaxed);
 }
 
 grt_context_t* find_context(int device_idx) {

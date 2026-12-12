@@ -166,7 +166,7 @@ struct GaudiHooksInterface final : public at::PrivateUse1HooksInterface {
 
   void setCurrentDevice(c10::DeviceIndex device) const override {
 #if TORCH_GAUDIRT_WITH_DEVICE
-    set_current_device(static_cast<int>(device));
+    set_default_device(static_cast<int>(device));
 #else
     if (device < 0 || device >= 8) {
       throw std::invalid_argument("device index out of [0, 8)");
@@ -225,7 +225,7 @@ PYBIND11_MODULE(_C, m) {
   m.def("has_device_support", []() -> bool { return true; });
   m.def("device_count", []() -> int { return kMaxGaudiDevices; });
   m.def("current_device", &current_device);
-  m.def("set_device", &set_current_device, py::arg("device"));
+  m.def("set_device", &set_default_device, py::arg("device"));
   m.def("init_device", [](int dev) { (void)get_context(resolve_dev(dev)); }, py::arg("device") = -1);
   m.def("synchronize", [](int dev) {
     const int d = resolve_dev(dev);

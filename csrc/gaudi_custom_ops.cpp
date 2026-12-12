@@ -147,7 +147,7 @@ at::Tensor& gemm_out_impl(const at::Tensor& a, const at::Tensor& b, at::Tensor& 
   TORCH_CHECK(K == bK && out.size(0) == M && out.size(1) == N,
               "gaudi::gemm_out: shape mismatch");
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t aa = resolve_tensor_addr(dev, a);
   const grt_addr_t ba = resolve_tensor_addr(dev, b);
   const grt_addr_t ca = resolve_tensor_addr(dev, out);
@@ -176,7 +176,7 @@ at::Tensor& edma_copy_2d_impl(at::Tensor& dst, const at::Tensor& src,
   require_gaudi_device(src, "edma_copy_2d src", dev);
   TORCH_CHECK(row_bytes > 0 && rows > 0 && dst_byte_offset >= 0 && src_byte_offset >= 0,
               "gaudi::edma_copy_2d_: invalid copy parameters");
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   grt_addr_t da = resolve_tensor_addr(dev, dst);
   grt_addr_t sa = resolve_tensor_addr(dev, src);
   da.addr += static_cast<uint64_t>(dst_byte_offset);
@@ -217,7 +217,7 @@ at::Tensor& rms_norm_out_impl(const at::Tensor& x, const at::Tensor& gamma, at::
   const uint32_t rows = static_cast<uint32_t>(x.numel() / cols);
   const uint32_t x_row_stride = resolve_2d_row_stride(x, rows, cols, "gaudi::rms_norm x");
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t ga = resolve_tensor_addr(dev, gamma);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
@@ -253,7 +253,7 @@ void fused_add_rms_norm_out_impl(const at::Tensor& x, const at::Tensor& residual
               "gaudi::fused_add_rms_norm: shape mismatch");
   const uint32_t rows = static_cast<uint32_t>(x.numel() / cols);
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t ra = resolve_tensor_addr(dev, residual);
   const grt_addr_t ga = resolve_tensor_addr(dev, gamma);
@@ -287,7 +287,7 @@ at::Tensor& rms_norm_gated_out_impl(const at::Tensor& x, const at::Tensor& gate,
       resolve_2d_row_stride(gate, rows, cols, "gaudi::rms_norm_gated gate");
   const bool gamma_f32 = (gamma.scalar_type() == at::kFloat);
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t gaa = resolve_tensor_addr(dev, gate);
   const grt_addr_t gma = resolve_tensor_addr(dev, gamma);
@@ -331,7 +331,7 @@ void rotary_pos_out_impl(const at::Tensor& query, const at::Tensor& key,
                   query_out.sizes() == query.sizes() && key_out.sizes() == key.sizes(),
               "gaudi::rotary_pos: shape mismatch");
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t qa = resolve_tensor_addr(dev, query);
   const grt_addr_t ka = resolve_tensor_addr(dev, key);
   const grt_addr_t pa = resolve_tensor_addr(dev, positions);
@@ -367,7 +367,7 @@ at::Tensor& swiglu_out_impl(const at::Tensor& gate_up, at::Tensor& out, double c
   const uint32_t rows = static_cast<uint32_t>(out.numel() / inter_dim);
   const auto dt = to_gaudirt_dtype(out.scalar_type(), "gaudi::swiglu");
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t gua = resolve_tensor_addr(dev, gate_up);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
   gaudirt::ops::swiglu(
@@ -399,7 +399,7 @@ at::Tensor& gated_mul_add_out_impl(const at::Tensor& x, const at::Tensor& gate, 
     gate_row_stride = resolve_2d_row_stride(gate, rows, cols, "gaudi::gated_mul_add gate");
   }
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t ga = resolve_tensor_addr(dev, gate);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
@@ -453,7 +453,7 @@ at::Tensor& causal_conv1d_prefill_out_impl(
   const uint32_t x_row_stride = resolve_2d_row_stride(
       x, static_cast<uint32_t>(x.size(0)), ccfg.dim, "gaudi::causal_conv1d_prefill x");
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t wa = resolve_tensor_addr(dev, weight);
   grt_addr_t ba{0ull, 0ull, 0u, 0ll};
@@ -509,7 +509,7 @@ at::Tensor& causal_conv1d_update_out_impl(
   const uint32_t x_row_stride = resolve_2d_row_stride(
       x, static_cast<uint32_t>(x.size(0)), ccfg.dim, "gaudi::causal_conv1d_update x");
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t wa = resolve_tensor_addr(dev, weight);
   grt_addr_t ba{0ull, 0ull, 0u, 0ll};
@@ -573,7 +573,7 @@ at::Tensor& causal_conv1d_verify_out_impl(
   const uint32_t x_row_stride = resolve_2d_row_stride(
       x, static_cast<uint32_t>(x.size(0)), ccfg.dim, "gaudi::causal_conv1d_verify x");
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t wa = resolve_tensor_addr(dev, weight);
   grt_addr_t ba{0ull, 0ull, 0u, 0ll};
@@ -641,7 +641,7 @@ void delta_rule_prepare_gates_out_impl(
   const uint32_t b_row_stride = resolve_2d_row_stride(
       b_raw, T, Hv, "gaudi::delta_rule_prepare_gates b_raw");
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t ara = resolve_tensor_addr(dev, a_raw);
   const grt_addr_t bra = resolve_tensor_addr(dev, b_raw);
   const grt_addr_t ala = resolve_tensor_addr(dev, a_log);
@@ -706,7 +706,7 @@ at::Tensor& delta_rule_dispatch(
   const uint32_t T = static_cast<uint32_t>(q.size(0));
   const uint32_t B = static_cast<uint32_t>(cache_indices.size(0));
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t qa = resolve_tensor_addr(dev, q);
   const grt_addr_t ka = resolve_tensor_addr(dev, k);
   const grt_addr_t va = resolve_tensor_addr(dev, v);
@@ -819,7 +819,7 @@ at::Tensor& delta_rule_verify_out_impl(
   if (q_scale_opt.has_value()) dcfg.q_scale = static_cast<float>(*q_scale_opt);
   dcfg.pad_slot_id = static_cast<int32_t>(pad_slot_id);
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t qa = resolve_tensor_addr(dev, q);
   const grt_addr_t ka = resolve_tensor_addr(dev, k);
   const grt_addr_t va = resolve_tensor_addr(dev, v);
@@ -897,7 +897,7 @@ at::Tensor& state_pool_spec_commit_impl(
   const uint32_t batch_size = static_cast<uint32_t>(dst_slots.size(0));
   if (num_layers == 0u || batch_size == 0u) return dst_pool;
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t da = resolve_tensor_addr(dev, dst_pool);
   const grt_addr_t sa = resolve_tensor_addr(dev, src_inter);
   const grt_addr_t sla = resolve_tensor_addr(dev, dst_slots);
@@ -973,7 +973,7 @@ at::Tensor& moe_block_out_impl(
   mcfg.clamp_limit = static_cast<float>(clamp_limit);
   mcfg.out_dtype = to_gaudirt_dtype(out.scalar_type(), "moe_block");
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   auto& sram = gaudirt::capi::sram_arena(ctx);
   const size_t aligned_used = (sram.used() + 255u) & ~size_t(255u);
   const size_t aligned_rem = (aligned_used <= sram.capacity()) ? (sram.capacity() - aligned_used) : 0u;
@@ -1065,7 +1065,7 @@ std::tuple<at::Tensor, at::Tensor> moe_router_topk_out_impl(
     cba = resolve_tensor_addr(dev, *correction_bias_opt);
   }
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t la = resolve_tensor_addr(dev, logits);
   const grt_addr_t wa = resolve_tensor_addr(dev, out_weights);
   const grt_addr_t ia = resolve_tensor_addr(dev, out_ids);
@@ -1148,7 +1148,7 @@ at::Tensor& moe_routed_experts_out_impl(
   mcfg.clamp_limit = static_cast<float>(clamp_limit);
   mcfg.out_dtype = to_gaudirt_dtype(out.scalar_type(), "moe_routed_experts");
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   auto& sram = gaudirt::capi::sram_arena(ctx);
   const size_t aligned_used = (sram.used() + 255u) & ~size_t(255u);
   const size_t aligned_rem = (aligned_used <= sram.capacity()) ? (sram.capacity() - aligned_used) : 0u;
@@ -1253,7 +1253,7 @@ void kv_store_inplace_impl(const at::Tensor& key, const at::Tensor& value,
   TORCH_CHECK(max_slots64 <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
               "gaudi::kv_store_inplace_: max_slots exceeds INT32_MAX");
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t ka = resolve_tensor_addr(dev, key);
   const grt_addr_t va = resolve_tensor_addr(dev, value);
   const grt_addr_t sa = resolve_tensor_addr(dev, slots);
@@ -1355,7 +1355,7 @@ at::Tensor& paged_attention_dynamic_out_impl(
   acfg.kv_layout = lay;
   acfg.out_layout = gaudirt::ops::KvLayout::NHD;
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   auto& sram = gaudirt::capi::sram_arena(ctx);
   const size_t rem_sram = sram.remaining();
   const size_t aligned_rem = (rem_sram >= 256u) ? (rem_sram & ~size_t{255u}) : 0u;
@@ -1410,7 +1410,7 @@ at::Tensor& embedding_out_impl(const at::Tensor& weight,
   const int64_t num_tokens = indices.numel();
   if (num_tokens == 0) return out;
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t wa = resolve_tensor_addr(dev, weight);
   const grt_addr_t ia = resolve_tensor_addr(dev, indices);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
@@ -1449,7 +1449,7 @@ at::Tensor& argmax_out_impl(const at::Tensor& logits,
   const uint32_t rows = static_cast<uint32_t>(rows64);
   const auto dt = to_gaudirt_dtype(logits.scalar_type(), "gaudi::argmax_out");
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   auto& st = gaudirt::capi::stream(ctx);
   auto& kc = gaudirt::capi::kernel_cache(ctx);
   auto& sram = gaudirt::capi::sram_arena(ctx);
@@ -1546,7 +1546,7 @@ at::Tensor& apply_vocab_bitmask_out_impl(const at::Tensor& logits,
   const uint32_t eff_active = (active_cols == 0) ? vocab : static_cast<uint32_t>(active_cols);
   if (rows == 0u || vocab == 0u) return out;
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t la = resolve_tensor_addr(dev, logits);
   const grt_addr_t ba = resolve_tensor_addr(dev, bitmask);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
@@ -1597,7 +1597,7 @@ at::Tensor& sample_vocab_out_impl(const at::Tensor& logits,
               "gaudi::sample_vocab_out: invalid sampling parameter shapes or dtypes");
   if (rows == 0 || vocab == 0) return out_ids;
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t la = resolve_tensor_addr(dev, logits);
   const grt_addr_t ta = resolve_tensor_addr(dev, temperatures);
   const grt_addr_t pa = resolve_tensor_addr(dev, top_ps);
@@ -1644,7 +1644,7 @@ std::tuple<at::Tensor, at::Tensor> fp8_row_quant_out_impl(const at::Tensor& x,
               "gaudi::fp8_row_quant_out: out_scale must be contiguous FP32 with numel == rows");
   if (rows64 == 0) return {out_fp8, out_scale};
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t fa = resolve_tensor_addr(dev, out_fp8);
   const grt_addr_t sa = resolve_tensor_addr(dev, out_scale);
@@ -1713,7 +1713,7 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
                 "gaudi::fp8_linear_out: residual must match out shape and BF16 dtype");
   }
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   auto& st = gaudirt::capi::stream(ctx);
   auto& kc = gaudirt::capi::kernel_cache(ctx);
   auto& sram = gaudirt::capi::sram_arena(ctx);
@@ -1932,7 +1932,7 @@ at::Tensor& block_fp8_linear_out_impl(const at::Tensor& x,
                 "gaudi::block_fp8_linear_out: residual must match out shape and BF16 dtype");
   }
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   auto& sram = gaudirt::capi::sram_arena(ctx);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t wa = resolve_tensor_addr(dev, w_fp8);
@@ -2019,7 +2019,7 @@ at::Tensor& block_fp8_ue8m0_linear_out_impl(const at::Tensor& x,
                 "gaudi::block_fp8_ue8m0_linear_out: residual must match out shape and BF16 dtype");
   }
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   auto& sram = gaudirt::capi::sram_arena(ctx);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t wa = resolve_tensor_addr(dev, w_fp8);
@@ -2071,7 +2071,7 @@ at::Tensor& stream_mix_combine_out_impl(const at::Tensor& x,
               "gaudi::stream_mix_combine_out: shape mismatch");
   if (T == 0u || H == 0u) return out;
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t wa = resolve_tensor_addr(dev, weights);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
@@ -2115,7 +2115,7 @@ at::Tensor& stream_mix_post_out_impl(const at::Tensor& y,
               "gaudi::stream_mix_post_out: shape mismatch");
   if (T == 0u || H == 0u) return out;
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t ya = resolve_tensor_addr(dev, y);
   const grt_addr_t ra = resolve_tensor_addr(dev, residual);
   const grt_addr_t pa = resolve_tensor_addr(dev, post_weights);
@@ -2167,7 +2167,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> stream_mix_sinkhorn_out_impl(
               "gaudi::stream_mix_sinkhorn_out: shape mismatch");
   if (T == 0u) return {out_pre, out_post, out_comb};
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t ma = resolve_tensor_addr(dev, mixes);
   const grt_addr_t sa = resolve_tensor_addr(dev, scale);
   const grt_addr_t ba = resolve_tensor_addr(dev, base);
@@ -2228,7 +2228,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> stream_mix_stats_out_impl(
               "gaudi::stream_mix_stats_out: shape mismatch");
   if (T == 0u) return {out_pre, out_post, out_comb};
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   auto& sram = gaudirt::capi::sram_arena(ctx);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t wa = resolve_tensor_addr(dev, proj_weight);
@@ -2300,7 +2300,7 @@ at::Tensor& gated_norm_residual_out_impl(const at::Tensor& x,
     m_nb = tensor_nbytes(*mask_ids_opt);
   }
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t kva = resolve_tensor_addr(dev, kv);
   const grt_addr_t qwa = resolve_tensor_addr(dev, q_weight);
@@ -2358,7 +2358,7 @@ at::Tensor& rotary_pos_tail_out_impl(const at::Tensor& x,
   if (T == 0u) return out;
 
   const bool pos_is_i64 = (positions.scalar_type() == at::kLong);
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t fa = resolve_tensor_addr(dev, freqs_cos_sin);
   const grt_addr_t pa = resolve_tensor_addr(dev, positions);
@@ -2439,7 +2439,7 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
     }
   };
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   auto& sram = gaudirt::capi::sram_arena(ctx);
   const grt_addr_t qa = resolve_tensor_addr(dev, q);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
@@ -2527,7 +2527,7 @@ at::Tensor& fp8_mlp_sram_out_impl(const at::Tensor& x,
   }
   if (rows == 0u) return out;
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   auto& sram = gaudirt::capi::sram_arena(ctx);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t ga = resolve_tensor_addr(dev, gamma);
@@ -2607,7 +2607,7 @@ at::Tensor& row_gather_out_impl(const at::Tensor& src,
     dt = to_gaudirt_dtype(src.scalar_type(), "gaudi::row_gather_out");
   }
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t sa = resolve_tensor_addr(dev, src);
   const grt_addr_t ia = resolve_tensor_addr(dev, indices);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
@@ -2636,8 +2636,8 @@ at::Tensor& row_scatter_inplace_impl(const std::optional<at::Tensor>& src_opt,
   require_gaudi_device(indices, "row_scatter_ indices", dev);
   TORCH_CHECK(dst.dim() >= 1 && indices.dim() == 1,
               "gaudi::row_scatter_: expected >=1D dst and 1D indices");
-  TORCH_CHECK(dst.is_contiguous() && indices.is_contiguous(),
-              "gaudi::row_scatter_: contiguous tensors required");
+  TORCH_CHECK(indices.is_contiguous(),
+              "gaudi::row_scatter_: contiguous indices required");
   TORCH_CHECK(indices.scalar_type() == at::kInt || indices.scalar_type() == at::kLong,
               "gaudi::row_scatter_: indices must be int32 or int64");
 
@@ -2646,6 +2646,22 @@ at::Tensor& row_scatter_inplace_impl(const std::optional<at::Tensor>& src_opt,
   if (num_in_rows == 0u || dst.numel() == 0) return dst;
   TORCH_CHECK(num_dst_rows > 0u, "gaudi::row_scatter_: empty dst");
   const int64_t row_elems64 = dst.numel() / static_cast<int64_t>(num_dst_rows);
+  int64_t dst_row_stride64 = row_elems64;
+  if (!dst.is_contiguous()) {
+    int64_t exp_s = 1;
+    for (int64_t d = dst.dim() - 1; d >= 1; --d) {
+      if (dst.size(d) > 1) {
+        TORCH_CHECK(dst.stride(d) == exp_s,
+                    "gaudi::row_scatter_: dst inner dimensions must be contiguous");
+      }
+      exp_s *= dst.size(d);
+    }
+    if (num_dst_rows > 1u) {
+      dst_row_stride64 = dst.stride(0);
+      TORCH_CHECK(dst_row_stride64 >= row_elems64,
+                  "gaudi::row_scatter_: dst dim-0 stride must be >= row elements");
+    }
+  }
 
   grt_addr_t sa{};
   size_t s_nb = 0u;
@@ -2663,15 +2679,24 @@ at::Tensor& row_scatter_inplace_impl(const std::optional<at::Tensor>& src_opt,
   }
 
   gaudirt::DType dt = gaudirt::DType::BF16;
-  uint32_t eff_row_elems = static_cast<uint32_t>(row_elems64);
+  int64_t scale = 1;
   if (dst.scalar_type() == at::kLong) {
     dt = gaudirt::DType::INT32;
-    eff_row_elems *= 2u;
+    scale = 2;
   } else {
     dt = to_gaudirt_dtype(dst.scalar_type(), "gaudi::row_scatter_");
   }
+  const int64_t eff_elems64 = row_elems64 * scale;
+  const int64_t eff_stride64 = dst_row_stride64 * scale;
+  TORCH_CHECK(eff_stride64 <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::row_scatter_: dst row stride overflows TPC int32");
+  const uint32_t eff_row_elems = static_cast<uint32_t>(eff_elems64);
+  const uint32_t eff_dst_stride = static_cast<uint32_t>(eff_stride64);
+  const size_t dst_span_bytes = static_cast<size_t>(
+      (static_cast<uint64_t>(num_dst_rows - 1u) * eff_dst_stride + eff_row_elems) *
+      static_cast<uint64_t>(gaudirt::dtype_size(dt)));
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t ia = resolve_tensor_addr(dev, indices);
   const grt_addr_t da = resolve_tensor_addr(dev, dst);
   gaudirt::ops::row_scatter(
@@ -2680,12 +2705,82 @@ at::Tensor& row_scatter_inplace_impl(const std::optional<at::Tensor>& src_opt,
       gaudirt::capi::to_addr_ref(ia),
       gaudirt::capi::to_addr_ref(da),
       num_in_rows, num_dst_rows, eff_row_elems, dt,
-      indices.scalar_type() == at::kLong, fill_zero);
+      indices.scalar_type() == at::kLong, fill_zero,
+      (eff_dst_stride == eff_row_elems) ? 0u : eff_dst_stride);
 
   std::vector<TensorSpan> reads = {{ia, tensor_nbytes(indices)}};
   if (!fill_zero && s_nb > 0u) reads.push_back({sa, s_nb});
-  track_op(ctx, reads, {{da, tensor_nbytes(dst)}});
+  track_op(ctx, reads, {{da, dst_span_bytes}});
   return dst;
+}
+
+std::tuple<at::Tensor, at::Tensor> repack_mxfp4_nk_to_kn_out_impl(
+    const at::Tensor& w_nk,
+    const at::Tensor& s_nk,
+    at::Tensor& w_kn,
+    at::Tensor& s_kn,
+    int64_t block_k) {
+  const int dev = require_gaudi_device(w_nk, "repack_mxfp4_nk_to_kn w_nk");
+  require_gaudi_device(w_kn, "repack_mxfp4_nk_to_kn w_kn", dev);
+  TORCH_CHECK(w_nk.is_contiguous() && w_kn.is_contiguous() &&
+                  w_nk.element_size() == 1 && w_kn.element_size() == 1,
+              "gaudi::repack_mxfp4_nk_to_kn_out: w_nk and w_kn must be contiguous 1-byte tensors");
+  TORCH_CHECK(w_nk.dim() >= 2 && w_kn.dim() == w_nk.dim(),
+              "gaudi::repack_mxfp4_nk_to_kn_out: w_nk and w_kn must have matching rank >= 2");
+  const int64_t N = w_nk.size(-2);
+  const int64_t half_k = w_nk.size(-1);
+  const int64_t K = half_k * 2;
+  TORCH_CHECK(N >= 2 && (N % 2) == 0 && half_k >= 1,
+              "gaudi::repack_mxfp4_nk_to_kn_out: N and K must be even >= 2");
+  int64_t batch = 1;
+  for (int64_t d = 0; d < w_nk.dim() - 2; ++d) {
+    TORCH_CHECK(w_kn.size(d) == w_nk.size(d),
+                "gaudi::repack_mxfp4_nk_to_kn_out: leading batch dims mismatch");
+    batch *= w_nk.size(d);
+  }
+  TORCH_CHECK(w_kn.size(-2) == K && w_kn.size(-1) == N / 2,
+              "gaudi::repack_mxfp4_nk_to_kn_out: w_kn shape must be [..., K, N/2]");
+
+  const bool has_scales = (s_nk.numel() > 0 || s_kn.numel() > 0);
+  if (has_scales) {
+    require_gaudi_device(s_nk, "repack_mxfp4_nk_to_kn s_nk", dev);
+    require_gaudi_device(s_kn, "repack_mxfp4_nk_to_kn s_kn", dev);
+    TORCH_CHECK(s_nk.is_contiguous() && s_kn.is_contiguous() &&
+                    s_nk.element_size() == 1 && s_kn.element_size() == 1,
+                "gaudi::repack_mxfp4_nk_to_kn_out: s_nk and s_kn must be contiguous 1-byte tensors");
+    TORCH_CHECK(block_k > 0 && (K % block_k) == 0,
+                "gaudi::repack_mxfp4_nk_to_kn_out: K must be divisible by block_k > 0");
+    const int64_t k_blocks = K / block_k;
+    TORCH_CHECK(s_nk.dim() == w_nk.dim() && s_kn.dim() == w_nk.dim() &&
+                    s_nk.size(-2) == N && s_nk.size(-1) == k_blocks &&
+                    s_kn.size(-2) == k_blocks && s_kn.size(-1) == N &&
+                    s_nk.numel() == batch * N * k_blocks &&
+                    s_kn.numel() == batch * k_blocks * N,
+                "gaudi::repack_mxfp4_nk_to_kn_out: scale shape mismatch");
+  }
+  if (batch == 0) return {w_kn, s_kn};
+
+  ScopedContext ctx(dev);
+  const grt_addr_t wnka = resolve_tensor_addr(dev, w_nk);
+  const grt_addr_t wkna = resolve_tensor_addr(dev, w_kn);
+  grt_addr_t snka{}, skna{};
+  std::vector<TensorSpan> reads = {{wnka, tensor_nbytes(w_nk)}};
+  std::vector<TensorSpan> writes = {{wkna, tensor_nbytes(w_kn)}};
+  if (has_scales) {
+    snka = resolve_tensor_addr(dev, s_nk);
+    skna = resolve_tensor_addr(dev, s_kn);
+    reads.push_back({snka, tensor_nbytes(s_nk)});
+    writes.push_back({skna, tensor_nbytes(s_kn)});
+  }
+  gaudirt::ops::repack_mxfp4_nk_to_kn(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(wnka), gaudirt::capi::to_addr_ref(wkna),
+      static_cast<uint32_t>(batch), static_cast<uint32_t>(N), static_cast<uint32_t>(K),
+      has_scales ? gaudirt::capi::to_addr_ref(snka) : gaudirt::AddrRef{},
+      has_scales ? gaudirt::capi::to_addr_ref(skna) : gaudirt::AddrRef{},
+      static_cast<uint32_t>(block_k));
+  track_op(ctx, reads, writes);
+  return {w_kn, s_kn};
 }
 
 void release_external_cpu_tensor(void* p) {
@@ -2812,7 +2907,7 @@ at::Tensor& quantized_embedding_gather_out_impl(
     sa = resolve_table_operand(scale_opt, scale_dev_addr_opt, scale_bytes, "scale");
   }
 
-  grt_context_t* ctx = get_context(dev);
+  ScopedContext ctx(dev);
   const grt_addr_t ia = resolve_tensor_addr(dev, indices);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
 
@@ -3042,6 +3137,10 @@ at::Tensor& row_scatter_inplace_meta(const std::optional<at::Tensor>&, const at:
                                      at::Tensor& dst, bool) {
   return dst;
 }
+std::tuple<at::Tensor, at::Tensor> repack_mxfp4_nk_to_kn_out_meta(
+    const at::Tensor&, const at::Tensor&, at::Tensor& w_kn, at::Tensor& s_kn, int64_t) {
+  return {w_kn, s_kn};
+}
 at::Tensor& causal_conv1d_verify_out_meta(
     const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
     const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor& out,
@@ -3106,6 +3205,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("fp8_mlp_sram_out(Tensor x, Tensor gamma, Tensor w_gate_up_fp8, Tensor w_gate_up_scale, Tensor w_down_fp8, Tensor w_down_scale, Tensor(o!) out, Tensor? residual=None, float eps=1e-6, float weight_offset=0.0, float fp8_max=240.0) -> Tensor(o!)");
   m.def("row_gather_out(Tensor src, Tensor indices, Tensor(o!) out, bool skip_negative=False, int src_col_stride=1, int rshift_i32=0) -> Tensor(o!)");
   m.def("row_scatter_(Tensor? src, Tensor indices, Tensor(d!) dst, bool fill_zero=False) -> Tensor(d!)");
+  m.def("repack_mxfp4_nk_to_kn_out(Tensor w_nk, Tensor s_nk, Tensor(w!) w_kn, Tensor(s!) s_kn, int block_k=32) -> (Tensor, Tensor)");
 }
 
 #if TORCH_GAUDIRT_WITH_DEVICE
@@ -3152,6 +3252,7 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("fp8_mlp_sram_out", TORCH_FN(fp8_mlp_sram_out_impl));
   m.impl("row_gather_out", TORCH_FN(row_gather_out_impl));
   m.impl("row_scatter_", TORCH_FN(row_scatter_inplace_impl));
+  m.impl("repack_mxfp4_nk_to_kn_out", TORCH_FN(repack_mxfp4_nk_to_kn_out_impl));
 }
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
 
@@ -3198,6 +3299,7 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("fp8_mlp_sram_out", TORCH_FN(fp8_mlp_sram_out_meta));
   m.impl("row_gather_out", TORCH_FN(row_gather_out_meta));
   m.impl("row_scatter_", TORCH_FN(row_scatter_inplace_meta));
+  m.impl("repack_mxfp4_nk_to_kn_out", TORCH_FN(repack_mxfp4_nk_to_kn_out_meta));
 }
 
 }  // namespace torch_gaudirt

@@ -27,12 +27,29 @@ constexpr int kMaxGaudiDevices = 8;
 // Checked grt_* C API call -> throws c10::Error / std::runtime_error on failure.
 void check_grt(int32_t rc, const char* what);
 
-// Thread-local current Gaudi device index (default 0 unless changed via set_current_device).
+// Thread-local current Gaudi device index (inherits process default until explicitly set).
 int current_device() noexcept;
 void set_current_device(int device_idx);
+void set_default_device(int device_idx);
 
 // Returns the shared native `grt_context_t*` for `device_idx` (lazily opening via grt_context_create).
 grt_context_t* get_context(int device_idx);
+
+// Reentrant RAII handle returning a `grt_context_t*` while holding its native ContextLock
+// across `stream(ctx)` / `kernel_cache(ctx)` / `sram_arena(ctx)` submissions and `track_op`.
+class ScopedContext {
+ public:
+  explicit ScopedContext(int device_idx)
+      : ctx_(get_context(device_idx)), lock_(ctx_) {}
+  ScopedContext(const ScopedContext&) = delete;
+  ScopedContext& operator=(const ScopedContext&) = delete;
+  operator grt_context_t*() const noexcept { return ctx_; }
+  grt_context_t* get() const noexcept { return ctx_; }
+
+ private:
+  grt_context_t* ctx_;
+  gaudirt::capi::ContextLock lock_;
+};
 // Returns existing context without opening (nullptr if device_idx has not been initialized).
 grt_context_t* find_context(int device_idx);
 // Attaches an existing `grt_context_t*` owned by a sibling peer frontend (retaining a ref).
