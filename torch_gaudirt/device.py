@@ -400,6 +400,51 @@ def wait_event(
     _C.stream_wait_event(_normalize_device_index(device), event._require_handle())
 
 
+def host_register(
+    ptr_or_tensor: Union[int, torch.Tensor],
+    nbytes: Optional[int] = None,
+    device: Optional[Union[int, str, torch.device]] = None,
+) -> int:
+    """Map caller-owned CPU memory into Gaudi2 PMMU VA space for zero-copy PDMA and TPC reads.
+
+    Accepts either a contiguous CPU `torch.Tensor` (including zero-copy `torch.frombuffer(mmap, ...)`
+    views) or a raw integer host pointer with explicit `nbytes`. Returns the mapped 64-bit Gaudi2
+    PMMU device VA (`0xfff0_...`). Caller must keep the host memory mapped until `host_unregister()`.
+    """
+    if isinstance(ptr_or_tensor, torch.Tensor):
+        if ptr_or_tensor.device.type != "cpu":
+            raise ValueError(
+                f"torch.gaudi.host_register: expected a CPU tensor, got {ptr_or_tensor.device}"
+            )
+        if not ptr_or_tensor.is_contiguous():
+            raise ValueError("torch.gaudi.host_register: CPU tensor must be contiguous")
+        host_ptr = int(ptr_or_tensor.data_ptr())
+        size_b = (
+            int(ptr_or_tensor.numel() * ptr_or_tensor.element_size())
+            if nbytes is None
+            else int(nbytes)
+        )
+    else:
+        if nbytes is None:
+            raise ValueError("torch.gaudi.host_register: nbytes is required for a raw host pointer")
+        host_ptr = int(ptr_or_tensor)
+        size_b = int(nbytes)
+    if host_ptr <= 0 or size_b <= 0:
+        raise ValueError("torch.gaudi.host_register: host_ptr and nbytes must be > 0")
+    return int(_C.host_register(host_ptr, size_b, _normalize_device_index(device)))
+
+
+def host_unregister(
+    dev_addr: int,
+    device: Optional[Union[int, str, torch.device]] = None,
+) -> None:
+    """Drain in-flight work on `device` and unmap a host region registered via `host_register()`."""
+    addr = int(dev_addr)
+    if addr <= 0:
+        raise ValueError("torch.gaudi.host_unregister: dev_addr must be > 0")
+    _C.host_unregister(addr, _normalize_device_index(device))
+
+
 device = _DeviceContext
 
 

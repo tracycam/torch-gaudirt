@@ -102,4 +102,22 @@ inline size_t tensor_nbytes(const at::Tensor& t) noexcept {
 // Singleton PrivateUse1 allocator backed by `grt_buffer_alloc` / `grt_buffer_free`.
 c10::Allocator* get_gaudi_allocator();
 
+// Real Gaudi2 PMMU pinned host memory allocator (`grt_host_alloc_pinned` / `grt_host_free_pinned`)
+// wired into PyTorch's `PrivateUse1HooksInterface::{getPinnedMemoryAllocator, isPinnedPtr}`.
+c10::Allocator* get_gaudi_pinned_allocator();
+bool is_gaudi_pinned_ptr(const void* data) noexcept;
+
+// Resolves a CPU pointer [ptr, ptr + nbytes) to its Gaudi2 PMMU device VA on `device_idx`
+// if it belongs to a GaudiPinnedMemoryAllocator allocation or a `host_register_memory` mapping.
+bool lookup_pinned_host_dev_addr(int device_idx,
+                                 const void* ptr,
+                                 size_t nbytes,
+                                 uint64_t* out_dev_va) noexcept;
+
+// Maps caller-owned host memory [host_ptr, host_ptr + nbytes) into Gaudi2 PMMU VA space on
+// `device_idx` (also registering in the pinned-range table so `is_pinned()` and zero-copy
+// PDMA / direct TPC gathers recognize it automatically). Returns device VA.
+uint64_t host_register_memory(int device_idx, uintptr_t host_ptr, size_t nbytes);
+void host_unregister_memory(int device_idx, uint64_t dev_addr);
+
 }  // namespace torch_gaudirt

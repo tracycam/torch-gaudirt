@@ -193,12 +193,21 @@ struct GaudiHooksInterface final : public at::PrivateUse1HooksInterface {
     return exchangeDevice(device);
   }
 
-  bool isPinnedPtr(const void* /*data*/) const override {
+  bool isPinnedPtr(const void* data) const override {
+#if TORCH_GAUDIRT_WITH_DEVICE
+    return is_gaudi_pinned_ptr(data);
+#else
+    (void)data;
     return false;
+#endif
   }
 
   c10::Allocator* getPinnedMemoryAllocator() const override {
+#if TORCH_GAUDIRT_WITH_DEVICE
+    return get_gaudi_pinned_allocator();
+#else
     return c10::GetCPUAllocator();
+#endif
   }
 };
 
@@ -300,6 +309,19 @@ PYBIND11_MODULE(_C, m) {
     grt_context_t* ctx = find_context(resolve_dev(dev));
     return ctx ? (grt_context_is_capturing(ctx) == 1) : false;
   }, py::arg("device") = -1);
+
+  // Native Host PMMU registration (zero-copy direct TPC PCIe & PDMA access)
+  m.def("host_register", [](uint64_t host_ptr, uint64_t nbytes, int dev) -> uint64_t {
+    const int d = resolve_dev(dev);
+    py::gil_scoped_release nogil;
+    return host_register_memory(d, static_cast<uintptr_t>(host_ptr), static_cast<size_t>(nbytes));
+  }, py::arg("host_ptr"), py::arg("nbytes"), py::arg("device") = -1);
+
+  m.def("host_unregister", [](uint64_t dev_addr, int dev) {
+    const int d = resolve_dev(dev);
+    py::gil_scoped_release nogil;
+    host_unregister_memory(d, dev_addr);
+  }, py::arg("dev_addr"), py::arg("device") = -1);
 #else
   m.def("has_device_support", []() -> bool { return false; });
   m.def("device_count", []() -> int { return 0; });
@@ -329,6 +351,12 @@ PYBIND11_MODULE(_C, m) {
   }, py::arg("device") = -1);
   m.def("is_initialized", [](int) -> bool { return false; }, py::arg("device") = -1);
   m.def("is_capturing", [](int) -> bool { return false; }, py::arg("device") = -1);
+  m.def("host_register", [](uint64_t, uint64_t, int) -> uint64_t {
+    throw_no_device("host_register");
+  }, py::arg("host_ptr"), py::arg("nbytes"), py::arg("device") = -1);
+  m.def("host_unregister", [](uint64_t, int) {
+    throw_no_device("host_unregister");
+  }, py::arg("dev_addr"), py::arg("device") = -1);
 #endif
 
   // Pure-host MoE planner query (for caller HBM scratch sizing).

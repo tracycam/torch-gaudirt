@@ -443,20 +443,36 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
     TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
                 "gaudi::_copy_from(CPU->Gaudi): host-to-device copy is not supported during torch.gaudi.graph capture");
     at::Tensor src_cpu = self.to(at::kCPU, dst.scalar_type(), /*non_blocking=*/false, /*copy=*/false).contiguous();
-    // Stream-ordered async H2D copies src_cpu into the pinned TX ring before returning
-    // (safe for immediate caller mutation/free) and hardware-orders PDMA on SM3 Long SO.
+    constexpr size_t kStagedTxFastLimit = 4u * 1024u * 1024u;  // matches kAsyncTxRingBytes / 2
+    auto copy_h2d_contig = [&](uint64_t dst_addr, size_t nbytes) {
+      uint64_t src_dev_va = 0ull;
+      const bool is_pinned =
+          lookup_pinned_host_dev_addr(dev, src_cpu.data_ptr(), nbytes, &src_dev_va);
+      if (is_pinned && (non_blocking || nbytes > kStagedTxFastLimit)) {
+        auto* src_pin = new at::Tensor(src_cpu);
+        const int32_t rc = grt_copy_h2d_pinned_async(
+            ctx, dst_addr, src_dev_va, nbytes, src_pin, &release_pinned_cpu_tensor);
+        if (rc != GRT_OK) {
+          delete src_pin;
+          check_grt(rc, "grt_copy_h2d_pinned_async");
+        }
+        if (!non_blocking) {
+          // Synchronous copy_(..., non_blocking=False) promises immediate CPU mutation safety.
+          check_grt(grt_context_sync(ctx), "grt_context_sync");
+        }
+        return;
+      }
+      // Stream-ordered async H2D copies src_cpu into the pinned TX ring before returning
+      // (safe for immediate caller mutation/free) and hardware-orders PDMA on SM3 Long SO.
+      check_grt(grt_copy_h2d_async(ctx, dst_addr, src_cpu.data_ptr(), nbytes),
+                "grt_copy_h2d_async");
+    };
     if (dst.is_contiguous()) {
-      check_grt(
-          grt_copy_h2d_async(ctx, reinterpret_cast<uint64_t>(dst.data_ptr()),
-                             src_cpu.data_ptr(), tensor_nbytes(dst)),
-          "grt_copy_h2d_async");
+      copy_h2d_contig(reinterpret_cast<uint64_t>(dst.data_ptr()), tensor_nbytes(dst));
       return dst;
     }
     at::Tensor tmp = at::empty(dst.sizes(), dst.options());
-    check_grt(
-        grt_copy_h2d_async(ctx, reinterpret_cast<uint64_t>(tmp.data_ptr()),
-                           src_cpu.data_ptr(), tensor_nbytes(tmp)),
-        "grt_copy_h2d_async");
+    copy_h2d_contig(reinterpret_cast<uint64_t>(tmp.data_ptr()), tensor_nbytes(tmp));
     return gaudi_copy_from(tmp, dst, false);
   }
 
@@ -467,11 +483,25 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
                 "gaudi::_copy_from(Gaudi->CPU): device-to-host readback is not supported during torch.gaudi.graph capture");
     at::Tensor src_c = self.is_contiguous() ? self : self.contiguous();
     if (dst.scalar_type() == src_c.scalar_type() && dst.is_contiguous()) {
-      if (non_blocking) {
+      const size_t nbytes = tensor_nbytes(src_c);
+      uint64_t dst_dev_va = 0ull;
+      if (lookup_pinned_host_dev_addr(dev, dst.data_ptr(), nbytes, &dst_dev_va)) {
+        auto* dst_pin = new at::Tensor(dst);
+        const int32_t rc = grt_copy_d2h_pinned_async(
+            ctx, dst_dev_va, reinterpret_cast<uint64_t>(src_c.data_ptr()),
+            nbytes, dst_pin, &release_pinned_cpu_tensor);
+        if (rc != GRT_OK) {
+          delete dst_pin;
+          check_grt(rc, "grt_copy_d2h_pinned_async");
+        }
+        if (!non_blocking) {
+          check_grt(grt_context_sync(ctx), "grt_context_sync");
+        }
+      } else if (non_blocking) {
         auto* dst_pin = new at::Tensor(dst);
         const int32_t rc = grt_copy_d2h_async(
             ctx, dst.data_ptr(), reinterpret_cast<uint64_t>(src_c.data_ptr()),
-            tensor_nbytes(src_c), dst_pin, &release_pinned_cpu_tensor);
+            nbytes, dst_pin, &release_pinned_cpu_tensor);
         if (rc != GRT_OK) {
           delete dst_pin;
           check_grt(rc, "grt_copy_d2h_async");
@@ -479,7 +509,7 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
       } else {
         check_grt(
             grt_copy_d2h(ctx, dst.data_ptr(),
-                         reinterpret_cast<uint64_t>(src_c.data_ptr()), tensor_nbytes(src_c)),
+                         reinterpret_cast<uint64_t>(src_c.data_ptr()), nbytes),
             "grt_copy_d2h");
       }
     } else {

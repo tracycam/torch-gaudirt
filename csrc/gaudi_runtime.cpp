@@ -4,9 +4,12 @@
 #include "gaudi_runtime.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -445,6 +448,132 @@ class GaudiCachingAllocator final : public c10::Allocator {
 
 GaudiCachingAllocator g_gaudi_allocator;
 
+// -----------------------------------------------------------------------------
+// Native Host PMMU Pinned Allocator & External Host Memory Registration Table
+// -----------------------------------------------------------------------------
+struct PinnedHostRange {
+  uintptr_t host_base = 0;
+  size_t nbytes = 0;
+  uint64_t dev_addr = 0;
+  int device_idx = 0;
+  grt_host_mapping_t* mapping = nullptr;
+  bool owned = false;  // true: GaudiPinnedMemoryAllocator, false: host_register_memory
+};
+
+struct PinnedAllocDeleterCtx {
+  int device_idx = 0;
+  uintptr_t host_base = 0;
+  grt_host_mapping_t* mapping = nullptr;
+};
+
+std::mutex g_pinned_mu;
+std::array<std::map<uintptr_t, PinnedHostRange>, kMaxGaudiDevices> g_pinned_by_dev;
+std::array<std::unordered_map<uint64_t, uintptr_t>, kMaxGaudiDevices> g_host_reg_by_dev_va;
+
+bool range_contains_locked(const std::map<uintptr_t, PinnedHostRange>& table,
+                           uintptr_t ptr,
+                           size_t nbytes,
+                           uint64_t* out_dev_va) noexcept {
+  if (ptr == 0u || table.empty()) return false;
+  auto it = table.upper_bound(ptr);
+  if (it == table.begin()) return false;
+  --it;
+  const PinnedHostRange& r = it->second;
+  if (ptr < r.host_base) return false;
+  const size_t off = static_cast<size_t>(ptr - r.host_base);
+  if (off >= r.nbytes) return false;
+  if (nbytes > 0u && nbytes > r.nbytes - off) return false;
+  if (out_dev_va) {
+    *out_dev_va = r.dev_addr + static_cast<uint64_t>(off);
+  }
+  return true;
+}
+
+bool ranges_overlap_locked(const std::map<uintptr_t, PinnedHostRange>& table,
+                           uintptr_t base,
+                           size_t nbytes) noexcept {
+  if (nbytes == 0u || table.empty()) return false;
+  const uintptr_t end = (nbytes > std::numeric_limits<uintptr_t>::max() - base)
+                            ? std::numeric_limits<uintptr_t>::max()
+                            : (base + nbytes);
+  auto it = table.upper_bound(base);
+  if (it != table.begin()) {
+    auto prev = std::prev(it);
+    const uintptr_t pe = (prev->second.nbytes > std::numeric_limits<uintptr_t>::max() - prev->first)
+                             ? std::numeric_limits<uintptr_t>::max()
+                             : (prev->first + prev->second.nbytes);
+    if (base < pe) return true;
+  }
+  if (it != table.end() && it->first < end) {
+    return true;
+  }
+  return false;
+}
+
+void pinned_alloc_deleter(void* opaque) {
+  auto* ctx = static_cast<PinnedAllocDeleterCtx*>(opaque);
+  if (!ctx) return;
+  grt_host_mapping_t* mapping = ctx->mapping;
+  const int dev = ctx->device_idx;
+  const uintptr_t base = ctx->host_base;
+  delete ctx;
+  {
+    std::lock_guard<std::mutex> lk(g_pinned_mu);
+    if (dev >= 0 && dev < kMaxGaudiDevices) {
+      auto& tbl = g_pinned_by_dev[static_cast<size_t>(dev)];
+      auto it = tbl.find(base);
+      if (it != tbl.end() && it->second.mapping == mapping) {
+        tbl.erase(it);
+      }
+    }
+  }
+  if (mapping) {
+    grt_host_free_pinned(mapping);
+  }
+}
+
+class GaudiPinnedMemoryAllocator final : public c10::Allocator {
+ public:
+  c10::DataPtr allocate(size_t n) override {
+    const c10::Device cpu_dev(c10::DeviceType::CPU);
+    if (n == 0u) {
+      return c10::DataPtr(nullptr, nullptr, nullptr, cpu_dev);
+    }
+    const int dev = current_device();
+    grt_context_t* ctx = get_context(dev);
+    void* host_ptr = nullptr;
+    uint64_t dev_va = 0ull;
+    grt_host_mapping_t* mapping = nullptr;
+    check_grt(grt_host_alloc_pinned(ctx, n, &host_ptr, &dev_va, &mapping),
+              "grt_host_alloc_pinned");
+    const uintptr_t base = reinterpret_cast<uintptr_t>(host_ptr);
+    try {
+      auto* dctx = new PinnedAllocDeleterCtx{dev, base, mapping};
+      {
+        std::lock_guard<std::mutex> lk(g_pinned_mu);
+        g_pinned_by_dev[static_cast<size_t>(dev)][base] = PinnedHostRange{
+            base, n, dev_va, dev, mapping, /*owned=*/true};
+      }
+      return c10::DataPtr(host_ptr, dctx, &pinned_alloc_deleter, cpu_dev);
+    } catch (...) {
+      grt_host_free_pinned(mapping);
+      throw;
+    }
+  }
+
+  c10::DeleterFnPtr raw_deleter() const override {
+    return &pinned_alloc_deleter;
+  }
+
+  void copy_data(void* dest, const void* src, std::size_t count) const override {
+    if (count > 0u && dest != src) {
+      std::memcpy(dest, src, count);
+    }
+  }
+};
+
+GaudiPinnedMemoryAllocator g_gaudi_pinned_allocator;
+
 struct GaudiDeviceGuardImpl final : public c10::impl::DeviceGuardImplInterface {
   GaudiDeviceGuardImpl() = default;
 
@@ -523,6 +652,98 @@ C10_REGISTER_GUARD_IMPL(PrivateUse1, GaudiDeviceGuardImpl);
 
 c10::Allocator* get_gaudi_allocator() {
   return &g_gaudi_allocator;
+}
+
+c10::Allocator* get_gaudi_pinned_allocator() {
+  return &g_gaudi_pinned_allocator;
+}
+
+bool is_gaudi_pinned_ptr(const void* data) noexcept {
+  if (!data) return false;
+  const uintptr_t p = reinterpret_cast<uintptr_t>(data);
+  const int cur = current_device();
+  std::lock_guard<std::mutex> lk(g_pinned_mu);
+  if (cur >= 0 && cur < kMaxGaudiDevices &&
+      range_contains_locked(g_pinned_by_dev[static_cast<size_t>(cur)], p, 1u, nullptr)) {
+    return true;
+  }
+  for (int d = 0; d < kMaxGaudiDevices; ++d) {
+    if (d == cur) continue;
+    if (range_contains_locked(g_pinned_by_dev[static_cast<size_t>(d)], p, 1u, nullptr)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool lookup_pinned_host_dev_addr(int device_idx,
+                                 const void* ptr,
+                                 size_t nbytes,
+                                 uint64_t* out_dev_va) noexcept {
+  if (!ptr || device_idx < 0 || device_idx >= kMaxGaudiDevices) return false;
+  const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+  std::lock_guard<std::mutex> lk(g_pinned_mu);
+  return range_contains_locked(
+      g_pinned_by_dev[static_cast<size_t>(device_idx)], p, nbytes, out_dev_va);
+}
+
+uint64_t host_register_memory(int device_idx, uintptr_t host_ptr, size_t nbytes) {
+  TORCH_CHECK(device_idx >= 0 && device_idx < kMaxGaudiDevices,
+              "torch_gaudirt::host_register: device index ", device_idx, " out of range");
+  TORCH_CHECK(host_ptr != 0u && nbytes > 0u,
+              "torch_gaudirt::host_register: host_ptr and nbytes must be non-zero");
+  {
+    std::lock_guard<std::mutex> lk(g_pinned_mu);
+    TORCH_CHECK(!ranges_overlap_locked(g_pinned_by_dev[static_cast<size_t>(device_idx)],
+                                       host_ptr, nbytes),
+                "torch_gaudirt::host_register: host range overlaps an already registered/pinned mapping on gaudi:",
+                device_idx);
+  }
+  grt_context_t* ctx = get_context(device_idx);
+  uint64_t dev_va = 0ull;
+  grt_host_mapping_t* mapping = nullptr;
+  check_grt(grt_host_register(ctx, reinterpret_cast<void*>(host_ptr), nbytes, &dev_va, &mapping),
+            "grt_host_register");
+  try {
+    std::lock_guard<std::mutex> lk(g_pinned_mu);
+    auto& tbl = g_pinned_by_dev[static_cast<size_t>(device_idx)];
+    if (ranges_overlap_locked(tbl, host_ptr, nbytes)) {
+      throw std::invalid_argument(
+          "torch_gaudirt::host_register: concurrent overlapping host mapping");
+    }
+    tbl[host_ptr] = PinnedHostRange{
+        host_ptr, nbytes, dev_va, device_idx, mapping, /*owned=*/false};
+    g_host_reg_by_dev_va[static_cast<size_t>(device_idx)][dev_va] = host_ptr;
+  } catch (...) {
+    grt_host_unregister(mapping);
+    throw;
+  }
+  return dev_va;
+}
+
+void host_unregister_memory(int device_idx, uint64_t dev_addr) {
+  TORCH_CHECK(device_idx >= 0 && device_idx < kMaxGaudiDevices,
+              "torch_gaudirt::host_unregister: device index ", device_idx, " out of range");
+  TORCH_CHECK(dev_addr != 0ull, "torch_gaudirt::host_unregister: dev_addr must be non-zero");
+  grt_host_mapping_t* mapping = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_pinned_mu);
+    auto& va_map = g_host_reg_by_dev_va[static_cast<size_t>(device_idx)];
+    auto vit = va_map.find(dev_addr);
+    TORCH_CHECK(vit != va_map.end(),
+                "torch_gaudirt::host_unregister: dev_addr is not registered on gaudi:", device_idx);
+    const uintptr_t host_base = vit->second;
+    va_map.erase(vit);
+    auto& tbl = g_pinned_by_dev[static_cast<size_t>(device_idx)];
+    auto it = tbl.find(host_base);
+    if (it != tbl.end() && !it->second.owned && it->second.dev_addr == dev_addr) {
+      mapping = it->second.mapping;
+      tbl.erase(it);
+    }
+  }
+  if (mapping) {
+    grt_host_unregister(mapping);
+  }
 }
 
 void check_grt(int32_t rc, const char* what) {
@@ -607,6 +828,27 @@ void borrow_context(int device_idx, grt_context_t* external_ctx) {
 }
 
 void shutdown_all_contexts() {
+  // Unregister any externally registered host mappings (non-owning) before tearing down contexts.
+  std::vector<grt_host_mapping_t*> borrowed_mappings;
+  {
+    std::lock_guard<std::mutex> lk(g_pinned_mu);
+    for (size_t d = 0; d < static_cast<size_t>(kMaxGaudiDevices); ++d) {
+      g_host_reg_by_dev_va[d].clear();
+      auto& tbl = g_pinned_by_dev[d];
+      for (auto it = tbl.begin(); it != tbl.end();) {
+        if (!it->second.owned) {
+          if (it->second.mapping) borrowed_mappings.push_back(it->second.mapping);
+          it = tbl.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
+  for (grt_host_mapping_t* m : borrowed_mappings) {
+    grt_host_unregister(m);
+  }
+
   std::vector<std::pair<grt_context_t*, std::shared_ptr<DeviceCachePool>>> slots;
   {
     std::lock_guard<std::mutex> lk(g_ctx_mu);

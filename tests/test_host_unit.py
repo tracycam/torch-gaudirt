@@ -123,10 +123,22 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
         qm, kc_m, vc_m, bt_m, sl_m, qm, 128, "hnd", True, 63, 0.0, None
     ).shape == (4, 8, 128)
 
-    # M2: Embedding, Argmax, Vocab Bitmask, SampleVocab, FP8 RowQuant / Linear / SRAM MLP
+    # M2: Embedding, Quantized >4 GiB Gather, Argmax, Vocab Bitmask, SampleVocab, FP8
     ew_m = torch.empty((1024, 256), dtype=torch.bfloat16, device="meta")
     idx_m = torch.empty((4,), dtype=torch.int64, device="meta")
     assert torch.ops.gaudi.embedding_out(ew_m, idx_m, o256).shape == (4, 256)
+
+    qgw_m = torch.empty((1024, 256), dtype=torch.float8_e4m3fn, device="meta")
+    qgs_m = torch.empty((1024, 8), dtype=torch.uint8, device="meta")
+    assert torch.ops.gaudi.quantized_embedding_gather_out(
+        qgw_m, qgs_m, idx_m, o256, 1024, 256, 0, "fp8_e4m3_ue8m0", 32
+    ).shape == (4, 256)
+    assert torch.ops.gaudi.quantized_embedding_gather_out(
+        None, None, idx_m, o256, 201326592, 256, 0, "mxfp4_ue8m0", 32, 0x1000, 0x2000
+    ).shape == (4, 256)
+    assert torch.ops.gaudi.quantized_embedding_gather_out(
+        ew_m, None, idx_m, o256, 1024, 256, 0, "bf16"
+    ).shape == (4, 256)
 
     logits_m = torch.empty((4, 1024), dtype=torch.bfloat16, device="meta")
     ids_m = torch.empty((4,), dtype=torch.int32, device="meta")
@@ -181,6 +193,19 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     torch.gaudi.empty_cache(0)
     torch.gaudi.reset_peak_memory_stats(0)
     assert torch.gaudi.is_initialized(0) is False
+
+    # Host PMMU registration validation (host-only build rejects device ioctl cleanly)
+    with pytest.raises(ValueError):
+        torch.gaudi.host_register(0x1000)  # missing nbytes for raw ptr
+    with pytest.raises(ValueError):
+        torch.gaudi.host_register(torch.empty((4, 4), dtype=torch.uint8).t())  # non-contiguous
+    with pytest.raises(ValueError):
+        torch.gaudi.host_unregister(0)
+    if not torch.gaudi.has_device_support():
+        with pytest.raises(RuntimeError):
+            torch.gaudi.host_register(torch.empty((64,), dtype=torch.uint8))
+        with pytest.raises(RuntimeError):
+            torch.gaudi.host_unregister(0x1000)
 
     # Verify standard torch.distributed 'gaudi' backend plugin is registered!
     if torch.distributed.is_available():

@@ -2173,6 +2173,168 @@ at::Tensor& row_scatter_inplace_impl(const std::optional<at::Tensor>& src_opt,
   track_op(ctx, reads, {{da, tensor_nbytes(dst)}});
   return dst;
 }
+
+void release_external_cpu_tensor(void* p) {
+  delete static_cast<at::Tensor*>(p);
+}
+
+gaudirt::ops::TableQuantMode parse_table_quant_mode(const std::string& s) {
+  const std::string k = lower_str(s);
+  if (k == "bf16" || k == "bfloat16") return gaudirt::ops::TableQuantMode::BF16;
+  if (k == "fp8_e4m3_ue8m0" || k == "fp8_ue8m0" || k == "fp8") {
+    return gaudirt::ops::TableQuantMode::FP8_E4M3_UE8M0;
+  }
+  if (k == "mxfp4_ue8m0" || k == "mxfp4") {
+    return gaudirt::ops::TableQuantMode::MXFP4_UE8M0;
+  }
+  TORCH_CHECK(false, "gaudi::quantized_embedding_gather_out: invalid quant_mode '", s, "'");
+}
+
+at::Tensor& quantized_embedding_gather_out_impl(
+    const std::optional<at::Tensor>& weight_opt,
+    const std::optional<at::Tensor>& scale_opt,
+    const at::Tensor& indices,
+    at::Tensor& out,
+    int64_t num_rows,
+    int64_t dim,
+    int64_t row_lo,
+    const std::string& quant_mode_str,
+    int64_t block_size,
+    std::optional<int64_t> weight_dev_addr_opt,
+    std::optional<int64_t> scale_dev_addr_opt) {
+  const int dev = require_gaudi_device(indices, "quantized_embedding_gather_out indices");
+  require_gaudi_device(out, "quantized_embedding_gather_out out", dev);
+  TORCH_CHECK(indices.is_contiguous() &&
+                  (indices.scalar_type() == at::kInt || indices.scalar_type() == at::kLong),
+              "gaudi::quantized_embedding_gather_out: indices must be contiguous INT32 or INT64");
+  TORCH_CHECK(out.is_contiguous() && out.scalar_type() == at::kBFloat16,
+              "gaudi::quantized_embedding_gather_out: out must be contiguous BF16");
+  TORCH_CHECK(num_rows > 0 && row_lo >= 0 && dim > 0 &&
+                  dim <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::quantized_embedding_gather_out: invalid num_rows/row_lo/dim");
+  TORCH_CHECK(block_size > 0 &&
+                  block_size <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
+              "gaudi::quantized_embedding_gather_out: invalid block_size");
+
+  const int64_t num_idx64 = indices.numel();
+  if (num_idx64 == 0) {
+    TORCH_CHECK(out.numel() == 0, "gaudi::quantized_embedding_gather_out: out must be empty");
+    return out;
+  }
+  TORCH_CHECK(num_idx64 <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::quantized_embedding_gather_out: num_indices exceeds INT32_MAX");
+  TORCH_CHECK(out.dim() >= 1 && out.size(-1) == dim && out.numel() == num_idx64 * dim,
+              "gaudi::quantized_embedding_gather_out: out shape mismatch");
+
+  const gaudirt::ops::TableQuantMode mode = parse_table_quant_mode(quant_mode_str);
+  const bool need_scale = (mode != gaudirt::ops::TableQuantMode::BF16);
+
+  uint64_t row_bytes_w = 0ull;
+  uint64_t row_bytes_s = 0ull;
+  if (mode == gaudirt::ops::TableQuantMode::BF16) {
+    row_bytes_w = static_cast<uint64_t>(dim) * 2ull;
+  } else if (mode == gaudirt::ops::TableQuantMode::FP8_E4M3_UE8M0) {
+    TORCH_CHECK(block_size == 32 && (dim % 32) == 0,
+                "gaudi::quantized_embedding_gather_out: FP8_E4M3_UE8M0 requires block_size=32 and dim%32==0");
+    row_bytes_w = static_cast<uint64_t>(dim);
+    row_bytes_s = static_cast<uint64_t>(dim / 32);
+  } else {
+    TORCH_CHECK(block_size == 32 && (dim % 32) == 0,
+                "gaudi::quantized_embedding_gather_out: MXFP4_UE8M0 requires block_size=32 and dim%32==0");
+    row_bytes_w = static_cast<uint64_t>(dim / 2);
+    row_bytes_s = static_cast<uint64_t>(dim / 32);
+  }
+  const uint64_t nr_u64 = static_cast<uint64_t>(num_rows);
+  TORCH_CHECK(nr_u64 <= std::numeric_limits<size_t>::max() / row_bytes_w,
+              "gaudi::quantized_embedding_gather_out: weight byte span overflow");
+  const size_t weight_bytes = static_cast<size_t>(nr_u64 * row_bytes_w);
+  const size_t scale_bytes = need_scale ? static_cast<size_t>(nr_u64 * row_bytes_s) : 0u;
+
+  std::vector<at::Tensor> cpu_pins;
+  auto resolve_table_operand = [&](const std::optional<at::Tensor>& t_opt,
+                                   std::optional<int64_t> raw_addr_opt,
+                                   size_t req_bytes,
+                                   const char* name) -> grt_addr_t {
+    const bool has_t = t_opt.has_value() && t_opt->defined();
+    const bool has_raw = raw_addr_opt.has_value();
+    TORCH_CHECK(has_t != has_raw,
+                "gaudi::quantized_embedding_gather_out: provide exactly one of ",
+                name, " tensor or ", name, "_dev_addr");
+    if (has_raw) {
+      const uint64_t va = static_cast<uint64_t>(*raw_addr_opt);
+      TORCH_CHECK(va != 0ull, "gaudi::quantized_embedding_gather_out: ", name, "_dev_addr is 0");
+      return grt_addr_t{va, 0ull, 0u, 0ll};
+    }
+    const at::Tensor& t = *t_opt;
+    TORCH_CHECK(t.is_contiguous(),
+                "gaudi::quantized_embedding_gather_out: ", name, " tensor must be contiguous");
+    TORCH_CHECK(tensor_nbytes(t) >= req_bytes,
+                "gaudi::quantized_embedding_gather_out: ", name, " tensor nbytes (",
+                tensor_nbytes(t), ") < required (", req_bytes, ")");
+    if (t.device().type() == kGaudiDeviceType) {
+      require_gaudi_device(t, name, dev);
+      return resolve_tensor_addr(dev, t);
+    }
+    if (t.device().type() == at::kCPU) {
+      uint64_t dev_va = 0ull;
+      TORCH_CHECK(lookup_pinned_host_dev_addr(dev, t.data_ptr(), req_bytes, &dev_va),
+                  "gaudi::quantized_embedding_gather_out: CPU ", name,
+                  " tensor must be pinned (pin_memory=True) or registered via torch.gaudi.host_register()");
+      cpu_pins.push_back(t);
+      return grt_addr_t{dev_va, 0ull, 0u, 0ll};
+    }
+    TORCH_CHECK(false,
+                "gaudi::quantized_embedding_gather_out: ", name,
+                " must reside on 'gaudi' or pinned/registered 'cpu' device, got ", t.device());
+  };
+
+  const grt_addr_t wa = resolve_table_operand(weight_opt, weight_dev_addr_opt, weight_bytes, "weight");
+  grt_addr_t sa{};
+  if (need_scale) {
+    sa = resolve_table_operand(scale_opt, scale_dev_addr_opt, scale_bytes, "scale");
+  }
+
+  grt_context_t* ctx = get_context(dev);
+  const grt_addr_t ia = resolve_tensor_addr(dev, indices);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+
+  gaudirt::ops::QuantizedGatherConfig cfg{};
+  cfg.num_rows = nr_u64;
+  cfg.row_lo = static_cast<uint64_t>(row_lo);
+  cfg.num_indices = static_cast<uint32_t>(num_idx64);
+  cfg.dim = static_cast<uint32_t>(dim);
+  cfg.block_size = static_cast<uint32_t>(block_size);
+  cfg.mode = mode;
+  cfg.indices_are_i64 = (indices.scalar_type() == at::kLong);
+
+  gaudirt::ops::quantized_embedding_gather(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(wa),
+      need_scale ? gaudirt::capi::to_addr_ref(sa) : gaudirt::AddrRef{},
+      gaudirt::capi::to_addr_ref(ia),
+      gaudirt::capi::to_addr_ref(oa),
+      cfg);
+
+  std::vector<TensorSpan> reads;
+  reads.reserve(3u);
+  reads.push_back({wa, weight_bytes});
+  if (need_scale) reads.push_back({sa, scale_bytes});
+  reads.push_back({ia, tensor_nbytes(indices)});
+  track_op(ctx, reads, {{oa, tensor_nbytes(out)}});
+
+  // Pin any CPU host-PMMU tensors across this Eager submission or active GraphExec capture.
+  const uint64_t cap_id = grt_context_capture_id(ctx);
+  for (const at::Tensor& cpu_t : cpu_pins) {
+    auto* pin = new at::Tensor(cpu_t);
+    const int32_t rc =
+        grt_context_pin_external(ctx, cap_id, pin, &release_external_cpu_tensor);
+    if (rc != GRT_OK) {
+      delete pin;
+      check_grt(rc, "grt_context_pin_external");
+    }
+  }
+  return out;
+}
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
 
 // -----------------------------------------------------------------------------
@@ -2265,6 +2427,20 @@ at::Tensor& paged_attention_dynamic_out_meta(
   return out;
 }
 at::Tensor& embedding_out_meta(const at::Tensor&, const at::Tensor&, at::Tensor& out) { return out; }
+at::Tensor& quantized_embedding_gather_out_meta(
+    const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&,
+    const at::Tensor&,
+    at::Tensor& out,
+    int64_t,
+    int64_t,
+    int64_t,
+    const std::string&,
+    int64_t,
+    std::optional<int64_t>,
+    std::optional<int64_t>) {
+  return out;
+}
 at::Tensor& argmax_out_meta(const at::Tensor&, at::Tensor& out_indices,
                             const std::optional<at::Tensor>&) {
   return out_indices;
@@ -2353,6 +2529,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("kv_store_inplace_(Tensor key, Tensor value, Tensor slots, Tensor(k!) k_cache, Tensor(v!) v_cache, str kv_layout='nhd', bool logical_slots=False) -> ()");
   m.def("paged_attention_dynamic_out(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_tables, Tensor seq_lens, Tensor(o!) out, int kv_bucket_len=0, str kv_layout='nhd', bool causal=True, int window_left=-1, float softcap=0.0, float? sm_scale=None, int tile_q=0, int tile_k=0, bool derive_q_start=True, int q_start_offset=0) -> Tensor(o!)");
   m.def("embedding_out(Tensor weight, Tensor indices, Tensor(o!) out) -> Tensor(o!)");
+  m.def("quantized_embedding_gather_out(Tensor? weight, Tensor? scale, Tensor indices, Tensor(o!) out, int num_rows, int dim, int row_lo=0, str quant_mode='fp8_e4m3_ue8m0', int block_size=32, int? weight_dev_addr=None, int? scale_dev_addr=None) -> Tensor(o!)");
   m.def("argmax_out(Tensor logits, Tensor(o!) out_indices, Tensor? workspace=None) -> Tensor(o!)");
   m.def("apply_vocab_bitmask_out(Tensor logits, Tensor bitmask, Tensor(o!) out, int active_cols=0, bool mask_tail=True) -> Tensor(o!)");
   m.def("sample_vocab_out(Tensor logits, Tensor temperatures, Tensor top_ps, Tensor top_ks, Tensor min_ps, Tensor seeds, Tensor(o!) out_ids, bool nan_to_neg_inf=True) -> Tensor(o!)");
@@ -2390,6 +2567,7 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("kv_store_inplace_", TORCH_FN(kv_store_inplace_impl));
   m.impl("paged_attention_dynamic_out", TORCH_FN(paged_attention_dynamic_out_impl));
   m.impl("embedding_out", TORCH_FN(embedding_out_impl));
+  m.impl("quantized_embedding_gather_out", TORCH_FN(quantized_embedding_gather_out_impl));
   m.impl("argmax_out", TORCH_FN(argmax_out_impl));
   m.impl("apply_vocab_bitmask_out", TORCH_FN(apply_vocab_bitmask_out_impl));
   m.impl("sample_vocab_out", TORCH_FN(sample_vocab_out_impl));
@@ -2427,6 +2605,7 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("kv_store_inplace_", TORCH_FN(kv_store_inplace_meta));
   m.impl("paged_attention_dynamic_out", TORCH_FN(paged_attention_dynamic_out_meta));
   m.impl("embedding_out", TORCH_FN(embedding_out_meta));
+  m.impl("quantized_embedding_gather_out", TORCH_FN(quantized_embedding_gather_out_meta));
   m.impl("argmax_out", TORCH_FN(argmax_out_meta));
   m.impl("apply_vocab_bitmask_out", TORCH_FN(apply_vocab_bitmask_out_meta));
   m.impl("sample_vocab_out", TORCH_FN(sample_vocab_out_meta));
