@@ -67,3 +67,22 @@ def test_index_cast(n):
     assert torch.equal(narrow.cpu(), x.int())
     assert torch.equal(wide.cpu(), x.int().long())
     graph.close()
+
+
+@pytest.mark.parametrize("batch,width", [(1, 16384), (3, 1024), (37, 131)])
+def test_gather_columns(batch, width):
+    torch.gaudi.set_device(MODULE)
+    rng = torch.Generator().manual_seed(13)
+    table = torch.randint(0, 2**27, (batch, width * 3), dtype=torch.int, generator=rng)
+    rows = torch.randperm(batch, generator=rng)
+    cols = torch.randint(0, width, (batch, width), generator=rng)
+    src, row_ids, col_ids = (x.to(DEVICE) for x in (table, rows, cols))
+    selected = torch.empty((batch, width), device=DEVICE, dtype=torch.int)
+    with torch.gaudi.graph(MODULE) as graph:
+        torch.ops.gaudi.row_gather_out(src, row_ids, selected, False, 3, 1)
+        result = selected.gather(1, col_ids)
+    graph.replay()
+    ref = table[rows, ::3] >> 1
+    assert torch.equal(selected.cpu(), ref)
+    assert torch.equal(result.cpu(), ref.gather(1, cols))
+    graph.close()
