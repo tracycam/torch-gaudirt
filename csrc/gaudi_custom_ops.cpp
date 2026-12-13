@@ -1826,7 +1826,7 @@ at::Tensor& block_fp8_linear_out_impl(const at::Tensor& x,
   const grt_addr_t ba = has_bias ? resolve_tensor_addr(dev, *bias_opt) : grt_addr_t{};
   const grt_addr_t ra = has_res ? resolve_tensor_addr(dev, *residual_opt) : grt_addr_t{};
 
-  gaudirt::ops::block_fp8_linear(
+  const size_t scratch = gaudirt::ops::block_fp8_linear(
       gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
       gaudirt::capi::to_addr_ref(xa),
       gaudirt::capi::to_addr_ref(wa),
@@ -1837,13 +1837,13 @@ at::Tensor& block_fp8_linear_out_impl(const at::Tensor& x,
       M, N, K,
       static_cast<uint32_t>(block_n),
       static_cast<uint32_t>(block_k),
-      bias_dt);
+      bias_dt, static_cast<float>(fp8_max));
 
   std::vector<TensorSpan> reads = {
       {xa, tensor_nbytes(x)}, {wa, tensor_nbytes(w_fp8)}, {wsa, tensor_nbytes(w_scale)}};
   if (has_bias) reads.push_back({ba, tensor_nbytes(*bias_opt)});
   if (has_res) reads.push_back({ra, tensor_nbytes(*residual_opt)});
-  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, sram.remaining());
+  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, scratch);
   return out;
 }
 
@@ -2035,7 +2035,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> stream_mix_stats_out_impl(
   const grt_addr_t pra = resolve_tensor_addr(dev, out_pre);
   const grt_addr_t poa = resolve_tensor_addr(dev, out_post);
   const grt_addr_t coa = resolve_tensor_addr(dev, out_comb);
-  gaudirt::ops::stream_mix_stats(
+  const size_t scratch = gaudirt::ops::stream_mix_stats(
       gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
       gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(wa),
       gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(ba),
@@ -2047,7 +2047,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> stream_mix_stats_out_impl(
            {{xa, tensor_nbytes(x)}, {wa, tensor_nbytes(proj_weight)},
             {sa, tensor_nbytes(scale)}, {ba, tensor_nbytes(base)}},
            {{pra, tensor_nbytes(out_pre)}, {poa, tensor_nbytes(out_post)}, {coa, tensor_nbytes(out_comb)}},
-           sram.remaining());
+           scratch);
   return {out_pre, out_post, out_comb};
 }
 
@@ -2259,7 +2259,7 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
     reads.push_back({sinka, tensor_nbytes(*attn_sink_opt)});
   }
 
-  gaudirt::ops::sparse_kv_attention_sram(
+  const size_t scratch = gaudirt::ops::sparse_kv_attention_sram(
       gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
       gaudirt::capi::to_addr_ref(qa),
       ka > 0u ? gaudirt::capi::to_addr_ref(kca) : gaudirt::AddrRef{},
@@ -2271,7 +2271,7 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
       has_sink ? gaudirt::capi::to_addr_ref(sinka) : gaudirt::AddrRef{},
       gaudirt::capi::to_addr_ref(oa),
       T, H, D, nsa, ka, nsb, kb, scale);
-  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, sram.remaining());
+  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, scratch);
   return out;
 }
 
@@ -2336,7 +2336,7 @@ at::Tensor& fp8_mlp_sram_out_impl(const at::Tensor& x,
   const grt_addr_t ra = has_res ? resolve_tensor_addr(dev, *residual_opt) : grt_addr_t{};
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
 
-  gaudirt::ops::fp8_mlp_sram(
+  const size_t scratch = gaudirt::ops::fp8_mlp_sram(
       gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
       gaudirt::capi::to_addr_ref(xa),
       gaudirt::capi::to_addr_ref(ga),
@@ -2354,7 +2354,7 @@ at::Tensor& fp8_mlp_sram_out_impl(const at::Tensor& x,
       {wgua, tensor_nbytes(w_gate_up_fp8)}, {wgusa, tensor_nbytes(w_gate_up_scale)},
       {wda, tensor_nbytes(w_down_fp8)}, {wdsa, tensor_nbytes(w_down_scale)}};
   if (has_res) reads.push_back({ra, tensor_nbytes(*residual_opt)});
-  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, sram.remaining());
+  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, scratch);
   return out;
 }
 
