@@ -1439,6 +1439,7 @@ at::Tensor& argmax_out_impl(const at::Tensor& logits,
               "gaudi::argmax_out: logits must be BF16 or FP32");
   TORCH_CHECK(out_indices.is_contiguous() && out_indices.scalar_type() == at::kInt,
               "gaudi::argmax_out: out_indices must be contiguous INT32");
+  TORCH_CHECK(logits.size(-1) < INT32_MAX, "gaudi::argmax_out: width exceeds index range");
   const uint32_t cols = static_cast<uint32_t>(logits.size(-1));
   TORCH_CHECK(cols > 0u, "gaudi::argmax_out: vocab dimension must be > 0");
   const int64_t rows64 = logits.numel() / static_cast<int64_t>(cols);
@@ -1446,78 +1447,32 @@ at::Tensor& argmax_out_impl(const at::Tensor& logits,
               "gaudi::argmax_out: out_indices numel (", out_indices.numel(),
               ") != rows (", rows64, ")");
   if (rows64 == 0) return out_indices;
+  TORCH_CHECK(rows64 <= INT32_MAX, "gaudi::argmax_out: row count exceeds TPC range");
   const uint32_t rows = static_cast<uint32_t>(rows64);
   const auto dt = to_gaudirt_dtype(logits.scalar_type(), "gaudi::argmax_out");
 
   ScopedContext ctx(dev);
   auto& st = gaudirt::capi::stream(ctx);
   auto& kc = gaudirt::capi::kernel_cache(ctx);
-  auto& sram = gaudirt::capi::sram_arena(ctx);
-  const size_t ws_need = gaudirt::ops::argmax_workspace_bytes(rows, cols);
-  const size_t ws_aligned = (ws_need + 255u) & ~size_t{255u};
+  const auto la = resolve_tensor_addr(dev, logits);
+  const auto oa = resolve_tensor_addr(dev, out_indices);
+  const auto src = gaudirt::capi::to_addr_ref(la);
+  const auto dst = gaudirt::capi::to_addr_ref(oa);
 
-  const grt_addr_t la = resolve_tensor_addr(dev, logits);
-  const grt_addr_t oa = resolve_tensor_addr(dev, out_indices);
-  st.require_disjoint(gaudirt::capi::to_addr_ref(oa), tensor_nbytes(out_indices),
-                      gaudirt::capi::to_addr_ref(la), tensor_nbytes(logits));
-
-  size_t sram_used = 0u;
-  at::Tensor tmp_hbm;
-  grt_addr_t ws_grt{};
-  size_t ws_track_bytes = 0u;
-
-  if (workspace_opt.has_value() && workspace_opt->defined()) {
-    const at::Tensor& ws = *workspace_opt;
+  if (workspace_opt.has_value()) {
+    const auto& ws = *workspace_opt;
     require_gaudi_device(ws, "argmax_out workspace", dev);
-    TORCH_CHECK(ws.is_contiguous(), "gaudi::argmax_out: workspace must be contiguous");
-    TORCH_CHECK(tensor_nbytes(ws) >= ws_need,
-                "gaudi::argmax_out: workspace too small (", tensor_nbytes(ws),
-                " < ", ws_need, " bytes)");
-    ws_grt = resolve_tensor_addr(dev, ws);
-    ws_track_bytes = tensor_nbytes(ws);
-    gaudirt::ops::argmax(st, kc,
-                         gaudirt::capi::to_addr_ref(la),
-                         gaudirt::capi::to_addr_ref(ws_grt),
-                         gaudirt::capi::to_addr_ref(oa),
-                         rows, cols, dt);
-    track_op(ctx, {{la, tensor_nbytes(logits)}},
-             {{oa, tensor_nbytes(out_indices)}, {ws_grt, ws_track_bytes}});
-    return out_indices;
+    const size_t bytes = gaudirt::ops::argmax_workspace_bytes(rows, cols);
+    TORCH_CHECK(ws.is_contiguous() && tensor_nbytes(ws) >= bytes,
+                "gaudi::argmax_out: expected contiguous workspace of at least ", bytes, " bytes");
+    const auto wa = resolve_tensor_addr(dev, ws);
+    gaudirt::ops::argmax(st, kc, src, gaudirt::capi::to_addr_ref(wa), dst, rows, cols, dt);
+    track_op(ctx, {{la, tensor_nbytes(logits)}}, {{oa, tensor_nbytes(out_indices)}, {wa, bytes}});
+  } else {
+    const auto scratch = gaudirt::ops::argmax_sram(
+        st, kc, gaudirt::capi::sram_arena(ctx), src, dst, rows, cols, dt, false);
+    track_op(ctx, {{la, tensor_nbytes(logits)}}, {{oa, tensor_nbytes(out_indices)}}, scratch);
   }
-
-  // Zero-HBM fast path: use 48 MiB on-chip SRAM automatically when workspace fits!
-  if (sram.remaining() >= ws_aligned) {
-    const size_t mark = sram.mark();
-    struct SramRestore {
-      gaudirt::SramArena& a;
-      size_t m;
-      ~SramRestore() { a.restore(m); }
-    } guard{sram, mark};
-    const gaudirt::SramSlice sl = sram.alloc(ws_aligned, 256u);
-    sram_used = ws_aligned;
-    gaudirt::ops::argmax(st, kc,
-                         gaudirt::capi::to_addr_ref(la),
-                         gaudirt::AddrRef(sl),
-                         gaudirt::capi::to_addr_ref(oa),
-                         rows, cols, dt);
-    track_op(ctx, {{la, tensor_nbytes(logits)}},
-             {{oa, tensor_nbytes(out_indices)}}, sram_used);
-    return out_indices;
-  }
-
-  TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
-              "gaudi::argmax_out: workspace (", ws_need,
-              " B) exceeds remaining SRAM during capture; pass an explicit workspace tensor");
-  tmp_hbm = at::empty({static_cast<int64_t>(ws_aligned)},
-                      logits.options().dtype(at::kByte));
-  ws_grt = resolve_tensor_addr(dev, tmp_hbm);
-  gaudirt::ops::argmax(st, kc,
-                       gaudirt::capi::to_addr_ref(la),
-                       gaudirt::capi::to_addr_ref(ws_grt),
-                       gaudirt::capi::to_addr_ref(oa),
-                       rows, cols, dt);
-  track_op(ctx, {{la, tensor_nbytes(logits)}},
-           {{oa, tensor_nbytes(out_indices)}, {ws_grt, ws_aligned}});
   return out_indices;
 }
 

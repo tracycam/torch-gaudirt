@@ -146,3 +146,34 @@ def test_topk_across_graph_segment(module):
     assert torch.equal(ids.cpu(), x.topk(512).indices)
     assert torch.equal(values.cpu(), x.topk(512).values)
     graph.close()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_argmax_workspace_and_width(module, dtype):
+    device = f"gaudi:{module}"
+    x = torch.zeros((3, 151936), dtype=dtype)
+    x[0, -1] = 5
+    x[1, 1000] = x[1, -3] = 1
+    x[2, 111] = x[2, -5] = float("nan")
+    xd = x.to(device)
+    dst = torch.empty(3, dtype=torch.int, device=device)
+    ws = torch.empty(768, dtype=torch.uint8, device=device)
+    expected = x.argmax(-1)
+    torch.ops.gaudi.argmax_out(xd, dst, ws)
+    assert torch.equal(dst.cpu(), expected.int())
+    with pytest.raises(RuntimeError, match="workspace"):
+        torch.ops.gaudi.argmax_out(xd, dst, ws[:-1])
+    with torch.gaudi.graph(module) as graph:
+        torch.ops.gaudi.argmax_out(xd, dst)
+        wide = xd.argmax(-1, keepdim=True)
+    try:
+        graph.replay()
+        assert torch.equal(dst.cpu(), expected.int())
+        assert wide.dtype == torch.long
+        assert torch.equal(wide.cpu(), expected[:, None])
+        xd.zero_()
+        graph.replay()
+        assert torch.equal(wide.cpu(), torch.zeros((3, 1), dtype=torch.long))
+        assert torch.equal(dst.cpu(), torch.zeros(3, dtype=torch.int))
+    finally:
+        graph.close()

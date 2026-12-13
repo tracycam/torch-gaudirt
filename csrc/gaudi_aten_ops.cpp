@@ -3488,8 +3488,7 @@ bool gaudi_equal(const at::Tensor& self, const at::Tensor& other) {
   return gaudi_all_all(gaudi_eq_tensor(self, other)).item<bool>();
 }
 
-// Native `aten::argmax` backed by GaudiRT two-stage exact `ops::argmax` (48 MiB SRAM fast path)
-// + capture-safe 5xEDMA `int32 -> int64` widening.
+// The device reduction writes the ATen int64 destination directly.
 at::Tensor& gaudi_argmax_out(const at::Tensor& self,
                              std::optional<int64_t> dim_opt,
                              bool keepdim,
@@ -3523,42 +3522,15 @@ at::Tensor& gaudi_argmax_out(const at::Tensor& self,
     src = gaudi_cast_same_device(src, at::kFloat);
   }
   const auto dt = to_gaudirt_dtype(src.scalar_type(), "gaudi::argmax");
-  at::Tensor out_i32 = at::empty(out_sizes, out.options().dtype(at::kInt));
-
+  if (out.numel() == 0) return out;
   ScopedContext ctx(dev);
-  auto& st = gaudirt::capi::stream(ctx);
-  auto& kc = gaudirt::capi::kernel_cache(ctx);
-  auto& sram = gaudirt::capi::sram_arena(ctx);
-  const size_t ws_need = gaudirt::ops::argmax_workspace_bytes(rows, cols);
-  const size_t ws_aligned = (ws_need + 255u) & ~size_t{255u};
-  const grt_addr_t la = resolve_tensor_addr(dev, src);
-  const grt_addr_t oa32 = resolve_tensor_addr(dev, out_i32);
-
-  if (sram.remaining() >= ws_aligned) {
-    const size_t mark = sram.mark();
-    struct SramRestore {
-      gaudirt::SramArena& a;
-      size_t m;
-      ~SramRestore() { a.restore(m); }
-    } guard{sram, mark};
-    const gaudirt::SramSlice sl = sram.alloc(ws_aligned, 256u);
-    gaudirt::ops::argmax(st, kc, gaudirt::capi::to_addr_ref(la),
-                         gaudirt::AddrRef(sl), gaudirt::capi::to_addr_ref(oa32),
-                         rows, cols, dt);
-    track_op(ctx, {{la, tensor_nbytes(src)}}, {{oa32, tensor_nbytes(out_i32)}}, ws_aligned);
-  } else {
-    at::Tensor ws_hbm = at::empty({static_cast<int64_t>(ws_aligned)},
-                                  src.options().dtype(at::kByte));
-    const grt_addr_t wsa = resolve_tensor_addr(dev, ws_hbm);
-    gaudirt::ops::argmax(st, kc, gaudirt::capi::to_addr_ref(la),
-                         gaudirt::capi::to_addr_ref(wsa), gaudirt::capi::to_addr_ref(oa32),
-                         rows, cols, dt);
-    track_op(ctx, {{la, tensor_nbytes(src)}},
-             {{oa32, tensor_nbytes(out_i32)}, {wsa, ws_aligned}});
-  }
-
-  at::Tensor out_i64 = cast_i32_to_i64_device(out_i32);
-  gaudi_copy_from(out_i64, out, false);
+  const auto la = resolve_tensor_addr(dev, src);
+  const auto oa = resolve_tensor_addr(dev, out);
+  const size_t scratch = gaudirt::ops::argmax_sram(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::sram_arena(ctx), gaudirt::capi::to_addr_ref(la),
+      gaudirt::capi::to_addr_ref(oa), rows, cols, dt, true);
+  track_op(ctx, {{la, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}}, scratch);
   return out;
 }
 
