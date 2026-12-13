@@ -159,11 +159,6 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     ws_512 = torch.empty((512,), dtype=torch.float32, device="meta")
     assert torch.ops.gaudi.fp8_linear_out(xm, w_f8, ws_512, om, None, None, 240.0).shape == (4, 512)
 
-    ws_u8 = torch.empty((16, 8), dtype=torch.uint8, device="meta")
-    assert torch.ops.gaudi.block_fp8_ue8m0_linear_out(
-        xm, w_f8, ws_u8, om, None, None, 32, 32
-    ).shape == (4, 512)
-
     # Clamped SwiGLU + multi-stream residual mixing + normalized-dot gated residual
     assert torch.ops.gaudi.swiglu_out(om, o256, 10.0).shape == (4, 256)
     ms_x = torch.empty((4, 4, 256), dtype=torch.bfloat16, device="meta")

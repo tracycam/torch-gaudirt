@@ -1675,14 +1675,18 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
   TORCH_CHECK(w_fp8.dim() == 2 && w_fp8.is_contiguous() &&
                   (w_fp8.scalar_type() == at::kFloat8_e4m3fn || w_fp8.scalar_type() == at::kByte),
               "gaudi::fp8_linear_out: w_fp8 must be contiguous 2D [N, K] float8_e4m3fn or uint8");
+  TORCH_CHECK(w_fp8.size(0) <= INT32_MAX && w_fp8.size(1) <= INT32_MAX,
+              "gaudi::fp8_linear_out: weight dimensions exceed TPC range");
   const uint32_t N = static_cast<uint32_t>(w_fp8.size(0));
   const uint32_t K = static_cast<uint32_t>(w_fp8.size(1));
-  TORCH_CHECK(static_cast<uint32_t>(x.size(-1)) == K,
+  TORCH_CHECK(x.size(-1) == K,
               "gaudi::fp8_linear_out: K mismatch x=", x.size(-1), " vs w_fp8=", K);
   TORCH_CHECK(w_scale.dim() == 1 && w_scale.size(0) == N && w_scale.is_contiguous() &&
                   w_scale.scalar_type() == at::kFloat,
               "gaudi::fp8_linear_out: w_scale must be contiguous 1D [N] FP32");
+  TORCH_CHECK(K > 0, "gaudi::fp8_linear_out: K must be positive");
   const int64_t M64 = x.numel() / static_cast<int64_t>(K);
+  TORCH_CHECK(M64 <= INT32_MAX, "gaudi::fp8_linear_out: row count exceeds TPC range");
   TORCH_CHECK(out.is_contiguous() && out.scalar_type() == at::kBFloat16 &&
                   out.dim() == x.dim() && out.size(-1) == N &&
                   out.numel() == M64 * static_cast<int64_t>(N),
@@ -1691,9 +1695,7 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
     TORCH_CHECK(out.size(i) == x.size(i),
                 "gaudi::fp8_linear_out: leading dimensions of out must match x");
   }
-  TORCH_CHECK(fp8_max > 0.0 && fp8_max <= 240.0,
-              "gaudi::fp8_linear_out: fp8_max must be in (0, 240]");
-  if (M64 == 0 || N == 0 || K == 0) return out;
+  if (M64 == 0 || N == 0) return out;
   const uint32_t M = static_cast<uint32_t>(M64);
 
   const bool has_bias = bias_opt.has_value() && bias_opt->defined();
@@ -1718,45 +1720,6 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
   auto& kc = gaudirt::capi::kernel_cache(ctx);
   auto& sram = gaudirt::capi::sram_arena(ctx);
 
-  auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
-  auto tile_sram_bytes = [&](uint32_t cm) -> size_t {
-    return align256(static_cast<size_t>(cm) * K) +
-           align256(static_cast<size_t>(cm) * 4u) +
-           align256(static_cast<size_t>(cm) * N * 4u);
-  };
-  const size_t avail_sram = sram.remaining() & ~size_t{255u};
-  auto fit_tile_m = [&](size_t budget, uint32_t cap_m) -> uint32_t {
-    if (tile_sram_bytes(cap_m) <= budget) return cap_m;
-    const size_t per_row_est = static_cast<size_t>(K) + 4u + static_cast<size_t>(N) * 4u;
-    uint32_t max_cm = (budget > 768u && per_row_est > 0u)
-                          ? static_cast<uint32_t>((budget - 768u) / per_row_est)
-                          : 0u;
-    max_cm = std::min(max_cm, cap_m);
-    if (max_cm >= 64u) max_cm &= ~63u;
-    while (max_cm > 0u && tile_sram_bytes(max_cm) > budget) {
-      max_cm = (max_cm > 64u) ? (max_cm - 64u) : (max_cm - 1u);
-    }
-    return max_cm;
-  };
-
-  uint32_t tile_m = fit_tile_m(avail_sram, M);
-  TORCH_CHECK(tile_m > 0u,
-              "gaudi::fp8_linear_out: single row scratch exceeds remaining 48 MiB SRAM");
-
-  // 2-slot SRAM ping-pong for prefill (M >= 512): overlaps 24xTPC quant/epilogue of
-  // adjacent tiles behind 2xMME GEMMs via HazardEngine Virtual SOBs in both Eager
-  // (Stream::run_batched) and Capture with zero HBM scratch.
-  bool use_ping_pong = false;
-  if (M >= 512u && avail_sram >= 2u * 768u) {
-    const size_t half_sram = (avail_sram / 2u) & ~size_t{255u};
-    const uint32_t pp_cap = std::min<uint32_t>(M / 2u, 1024u);
-    const uint32_t pp_tile = fit_tile_m(half_sram, pp_cap);
-    if (pp_tile >= 128u && M > pp_tile) {
-      tile_m = pp_tile;
-      use_ping_pong = true;
-    }
-  }
-
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t wa = resolve_tensor_addr(dev, w_fp8);
   const grt_addr_t wsa = resolve_tensor_addr(dev, w_scale);
@@ -1771,100 +1734,9 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
   const gaudirt::AddrRef b_ref = has_bias ? gaudirt::capi::to_addr_ref(ba) : gaudirt::AddrRef{};
   const gaudirt::AddrRef r_ref = has_res ? gaudirt::capi::to_addr_ref(ra) : gaudirt::AddrRef{};
 
-  st.require_disjoint(o_ref, tensor_nbytes(out), x_ref, tensor_nbytes(x));
-  st.require_disjoint(o_ref, tensor_nbytes(out), w_ref, tensor_nbytes(w_fp8));
-  st.require_disjoint(o_ref, tensor_nbytes(out), ws_ref, tensor_nbytes(w_scale));
-  if (has_bias) st.require_disjoint(o_ref, tensor_nbytes(out), b_ref, tensor_nbytes(*bias_opt));
-  if (has_res) {
-    const bool same_res = (oa.patch_id == 0u && ra.patch_id == 0u && oa.addr == ra.addr) ||
-                          (oa.patch_id != 0u && oa.patch_id == ra.patch_id &&
-                           oa.graph_id == ra.graph_id && oa.patch_offset == ra.patch_offset);
-    if (!same_res) st.require_disjoint(o_ref, tensor_nbytes(out), r_ref, tensor_nbytes(*residual_opt));
-  }
-
-  const size_t slot_bytes = align256(tile_sram_bytes(tile_m));
-  const size_t sram_bytes = use_ping_pong ? (2u * slot_bytes) : slot_bytes;
-  const size_t mark = sram.mark();
-  struct SramRestore {
-    gaudirt::SramArena& a;
-    size_t m;
-    ~SramRestore() { a.restore(m); }
-  } guard{sram, mark};
-  const gaudirt::SramSlice sram_base = sram.alloc(sram_bytes, 256u);
-  const size_t off_sc = align256(static_cast<size_t>(tile_m) * K);
-  const size_t off_acc = off_sc + align256(static_cast<size_t>(tile_m) * 4u);
-
-  struct LinearSlot {
-    gaudirt::AddrRef x_fp8;
-    gaudirt::AddrRef x_sc;
-    gaudirt::AddrRef acc;
-  };
-  auto make_slot = [&](size_t byte_off) -> LinearSlot {
-    const gaudirt::AddrRef base = gaudirt::AddrRef(sram_base) + static_cast<int64_t>(byte_off);
-    return LinearSlot{
-        base,
-        base + static_cast<int64_t>(off_sc),
-        base + static_cast<int64_t>(off_acc),
-    };
-  };
-  const LinearSlot s0 = make_slot(0u);
-  const LinearSlot s1 = use_ping_pong ? make_slot(slot_bytes) : s0;
-
-  std::vector<uint32_t> offs;
-  std::vector<uint32_t> lens;
-  offs.reserve((M + tile_m - 1u) / tile_m);
-  lens.reserve((M + tile_m - 1u) / tile_m);
-  for (uint32_t r0 = 0u; r0 < M; r0 += tile_m) {
-    offs.push_back(r0);
-    lens.push_back(std::min(tile_m, M - r0));
-  }
-  const size_t num_tiles = offs.size();
-
-  auto emit_quant_and_gemm = [&](size_t t, const LinearSlot& sl) {
-    const uint32_t cm = lens[t];
-    const int64_t x_off = static_cast<int64_t>(offs[t]) * K * 2ll;
-    gaudirt::ops::fp8_row_quant(st, kc, x_ref + x_off, sl.x_fp8, sl.x_sc,
-                                cm, K, static_cast<float>(fp8_max));
-    gaudirt::GemmParams gp{};
-    gp.addr_a = sl.x_fp8;
-    gp.addr_b = w_ref;
-    gp.addr_c = sl.acc;
-    gp.M = cm;
-    gp.N = N;
-    gp.K = K;
-    gp.dtype_in = gaudirt::DType::FP8_143;
-    gp.dtype_out = gaudirt::DType::FP32;
-    gp.trans_b = true;
-    st.gemm(gp);
-  };
-  auto emit_epilogue = [&](size_t t, const LinearSlot& sl) {
-    const uint32_t cm = lens[t];
-    const int64_t o_off = static_cast<int64_t>(offs[t]) * N * 2ll;
-    gaudirt::ops::bias_scale_residual_epilogue(
-        st, kc, sl.acc, sl.x_sc, ws_ref, b_ref,
-        has_res ? (r_ref + o_off) : gaudirt::AddrRef{},
-        o_ref + o_off, cm, N,
-        gaudirt::DType::FP32, gaudirt::DType::BF16, bias_dt);
-  };
-
-  st.run_batched([&] {
-    if (!use_ping_pong || num_tiles < 2u) {
-      for (size_t t = 0u; t < num_tiles; ++t) {
-        emit_quant_and_gemm(t, s0);
-        emit_epilogue(t, s0);
-      }
-      return;
-    }
-    auto slot_for = [&](size_t t) -> const LinearSlot& { return (t & 1u) ? s1 : s0; };
-    emit_quant_and_gemm(0u, slot_for(0u));
-    emit_quant_and_gemm(1u, slot_for(1u));
-    for (size_t t = 0u; t < num_tiles; ++t) {
-      emit_epilogue(t, slot_for(t));
-      if (t + 2u < num_tiles) {
-        emit_quant_and_gemm(t + 2u, slot_for(t + 2u));
-      }
-    }
-  });
+  const size_t sram_bytes = gaudirt::ops::fp8_linear(
+      st, kc, sram, x_ref, w_ref, ws_ref, b_ref, r_ref, o_ref,
+      M, N, K, bias_dt, static_cast<float>(fp8_max));
 
   std::vector<TensorSpan> reads = {
       {xa, tensor_nbytes(x)}, {wa, tensor_nbytes(w_fp8)}, {wsa, tensor_nbytes(w_scale)}};
@@ -1956,93 +1828,6 @@ at::Tensor& block_fp8_linear_out_impl(const at::Tensor& x,
 
   std::vector<TensorSpan> reads = {
       {xa, tensor_nbytes(x)}, {wa, tensor_nbytes(w_fp8)}, {wsa, tensor_nbytes(w_scale)}};
-  if (has_bias) reads.push_back({ba, tensor_nbytes(*bias_opt)});
-  if (has_res) reads.push_back({ra, tensor_nbytes(*residual_opt)});
-  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, sram.remaining());
-  return out;
-}
-
-at::Tensor& block_fp8_ue8m0_linear_out_impl(const at::Tensor& x,
-                                            const at::Tensor& w_fp8,
-                                            const at::Tensor& w_scale_u8,
-                                            at::Tensor& out,
-                                            const std::optional<at::Tensor>& bias_opt,
-                                            const std::optional<at::Tensor>& residual_opt,
-                                            int64_t block_n,
-                                            int64_t block_k) {
-  const int dev = require_gaudi_device(x, "block_fp8_ue8m0_linear x");
-  require_gaudi_device(w_fp8, "block_fp8_ue8m0_linear w_fp8", dev);
-  require_gaudi_device(w_scale_u8, "block_fp8_ue8m0_linear w_scale_u8", dev);
-  require_gaudi_device(out, "block_fp8_ue8m0_linear out", dev);
-  TORCH_CHECK(x.dim() >= 2 && x.is_contiguous() && x.scalar_type() == at::kBFloat16,
-              "gaudi::block_fp8_ue8m0_linear_out: x must be contiguous >=2D BF16");
-  TORCH_CHECK(w_fp8.dim() == 2 && w_fp8.is_contiguous() &&
-                  (w_fp8.scalar_type() == at::kFloat8_e4m3fn || w_fp8.scalar_type() == at::kByte),
-              "gaudi::block_fp8_ue8m0_linear_out: w_fp8 must be contiguous 2D [N, K] float8_e4m3fn or uint8");
-  const uint32_t N = static_cast<uint32_t>(w_fp8.size(0));
-  const uint32_t K = static_cast<uint32_t>(w_fp8.size(1));
-  TORCH_CHECK(static_cast<uint32_t>(x.size(-1)) == K,
-              "gaudi::block_fp8_ue8m0_linear_out: K mismatch x=", x.size(-1), " vs w_fp8=", K);
-  TORCH_CHECK(block_n > 0 && block_k == 32 && (K % 32u) == 0u,
-              "gaudi::block_fp8_ue8m0_linear_out: requires block_n > 0, block_k == 32, K % 32 == 0");
-  const int64_t exp_nb = (static_cast<int64_t>(N) + block_n - 1) / block_n;
-  const int64_t exp_kb = static_cast<int64_t>(K) / 32;
-  TORCH_CHECK(w_scale_u8.dim() == 2 && w_scale_u8.size(0) == exp_nb && w_scale_u8.size(1) == exp_kb &&
-                  w_scale_u8.is_contiguous() && w_scale_u8.element_size() == 1,
-              "gaudi::block_fp8_ue8m0_linear_out: w_scale_u8 must be contiguous [", exp_nb, ", ", exp_kb, "] 1-byte UE8M0/uint8");
-  const int64_t M64 = x.numel() / static_cast<int64_t>(K);
-  TORCH_CHECK(out.is_contiguous() && out.scalar_type() == at::kBFloat16 &&
-                  out.dim() == x.dim() && out.size(-1) == N &&
-                  out.numel() == M64 * static_cast<int64_t>(N),
-              "gaudi::block_fp8_ue8m0_linear_out: out shape/dtype mismatch");
-  for (int64_t i = 0; i + 1 < x.dim(); ++i) {
-    TORCH_CHECK(out.size(i) == x.size(i),
-                "gaudi::block_fp8_ue8m0_linear_out: leading dimensions of out must match x");
-  }
-  if (M64 == 0 || N == 0 || K == 0) return out;
-  const uint32_t M = static_cast<uint32_t>(M64);
-
-  const bool has_bias = bias_opt.has_value() && bias_opt->defined();
-  const bool has_res = residual_opt.has_value() && residual_opt->defined();
-  gaudirt::DType bias_dt = gaudirt::DType::BF16;
-  if (has_bias) {
-    require_gaudi_device(*bias_opt, "block_fp8_ue8m0_linear bias", dev);
-    TORCH_CHECK(bias_opt->dim() == 1 && bias_opt->size(0) == N && bias_opt->is_contiguous() &&
-                    (bias_opt->scalar_type() == at::kBFloat16 || bias_opt->scalar_type() == at::kFloat),
-                "gaudi::block_fp8_ue8m0_linear_out: bias must be contiguous 1D [N] BF16 or FP32");
-    bias_dt = to_gaudirt_dtype(bias_opt->scalar_type(), "block_fp8_ue8m0_linear bias");
-  }
-  if (has_res) {
-    require_gaudi_device(*residual_opt, "block_fp8_ue8m0_linear residual", dev);
-    TORCH_CHECK(residual_opt->sizes() == out.sizes() && residual_opt->is_contiguous() &&
-                    residual_opt->scalar_type() == at::kBFloat16,
-                "gaudi::block_fp8_ue8m0_linear_out: residual must match out shape and BF16 dtype");
-  }
-
-  ScopedContext ctx(dev);
-  auto& sram = gaudirt::capi::sram_arena(ctx);
-  const grt_addr_t xa = resolve_tensor_addr(dev, x);
-  const grt_addr_t wa = resolve_tensor_addr(dev, w_fp8);
-  const grt_addr_t wsa = resolve_tensor_addr(dev, w_scale_u8);
-  const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  const grt_addr_t ba = has_bias ? resolve_tensor_addr(dev, *bias_opt) : grt_addr_t{};
-  const grt_addr_t ra = has_res ? resolve_tensor_addr(dev, *residual_opt) : grt_addr_t{};
-
-  gaudirt::ops::block_fp8_ue8m0_linear(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
-      gaudirt::capi::to_addr_ref(xa),
-      gaudirt::capi::to_addr_ref(wa),
-      gaudirt::capi::to_addr_ref(wsa),
-      has_bias ? gaudirt::capi::to_addr_ref(ba) : gaudirt::AddrRef{},
-      has_res ? gaudirt::capi::to_addr_ref(ra) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(oa),
-      M, N, K,
-      static_cast<uint32_t>(block_n),
-      static_cast<uint32_t>(block_k),
-      bias_dt);
-
-  std::vector<TensorSpan> reads = {
-      {xa, tensor_nbytes(x)}, {wa, tensor_nbytes(w_fp8)}, {wsa, tensor_nbytes(w_scale_u8)}};
   if (has_bias) reads.push_back({ba, tensor_nbytes(*bias_opt)});
   if (has_res) reads.push_back({ra, tensor_nbytes(*residual_opt)});
   track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, sram.remaining());
@@ -3082,11 +2867,6 @@ at::Tensor& block_fp8_linear_out_meta(const at::Tensor&, const at::Tensor&, cons
                                       const std::optional<at::Tensor>&, int64_t, int64_t, double) {
   return out;
 }
-at::Tensor& block_fp8_ue8m0_linear_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
-                                            at::Tensor& out, const std::optional<at::Tensor>&,
-                                            const std::optional<at::Tensor>&, int64_t, int64_t) {
-  return out;
-}
 at::Tensor& stream_mix_combine_out_meta(const at::Tensor&, const at::Tensor&, at::Tensor& out) {
   return out;
 }
@@ -3196,7 +2976,6 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("fp8_row_quant_out(Tensor x, Tensor(f!) out_fp8, Tensor(s!) out_scale, float fp8_max=240.0) -> (Tensor, Tensor)");
   m.def("fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, float fp8_max=240.0) -> Tensor(o!)");
   m.def("block_fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, int block_n=128, int block_k=128, float fp8_max=240.0) -> Tensor(o!)");
-  m.def("block_fp8_ue8m0_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale_u8, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, int block_n=32, int block_k=32) -> Tensor(o!)");
   m.def("stream_mix_combine_out(Tensor x, Tensor weights, Tensor(o!) out) -> Tensor(o!)");
   m.def("stream_mix_post_out(Tensor y, Tensor residual, Tensor post_weights, Tensor comb_matrix, Tensor(o!) out) -> Tensor(o!)");
   m.def("stream_mix_sinkhorn_out(Tensor mixes, Tensor scale, Tensor base, Tensor(p!) out_pre, Tensor(q!) out_post, Tensor(c!) out_comb, int sinkhorn_iters=20, float eps=1e-6) -> (Tensor, Tensor, Tensor)");
@@ -3243,7 +3022,6 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("fp8_row_quant_out", TORCH_FN(fp8_row_quant_out_impl));
   m.impl("fp8_linear_out", TORCH_FN(fp8_linear_out_impl));
   m.impl("block_fp8_linear_out", TORCH_FN(block_fp8_linear_out_impl));
-  m.impl("block_fp8_ue8m0_linear_out", TORCH_FN(block_fp8_ue8m0_linear_out_impl));
   m.impl("stream_mix_combine_out", TORCH_FN(stream_mix_combine_out_impl));
   m.impl("stream_mix_post_out", TORCH_FN(stream_mix_post_out_impl));
   m.impl("stream_mix_sinkhorn_out", TORCH_FN(stream_mix_sinkhorn_out_impl));
@@ -3290,7 +3068,6 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("fp8_row_quant_out", TORCH_FN(fp8_row_quant_out_meta));
   m.impl("fp8_linear_out", TORCH_FN(fp8_linear_out_meta));
   m.impl("block_fp8_linear_out", TORCH_FN(block_fp8_linear_out_meta));
-  m.impl("block_fp8_ue8m0_linear_out", TORCH_FN(block_fp8_ue8m0_linear_out_meta));
   m.impl("stream_mix_combine_out", TORCH_FN(stream_mix_combine_out_meta));
   m.impl("stream_mix_post_out", TORCH_FN(stream_mix_post_out_meta));
   m.impl("stream_mix_sinkhorn_out", TORCH_FN(stream_mix_sinkhorn_out_meta));
