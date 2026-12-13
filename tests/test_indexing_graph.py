@@ -177,3 +177,33 @@ def test_argmax_workspace_and_width(module, dtype):
         assert torch.equal(dst.cpu(), torch.zeros(3, dtype=torch.int))
     finally:
         graph.close()
+
+
+@pytest.mark.parametrize("dtype,width", [(torch.int32, 257), (torch.int64, 512)])
+def test_row_span_scatter_replay(module, dtype, width):
+    device = f"gaudi:{module}"
+    op = torch.ops.gaudi.row_span_scatter_
+    lengths = torch.tensor([0, 1, 63, 64, 65, 129, 7] * 10, dtype=torch.int32)
+    rows = torch.arange(lengths.numel(), dtype=dtype).flip(0)
+    values = torch.arange(int(lengths.sum()), dtype=dtype) - 128
+    starts = torch.arange(rows.numel(), dtype=torch.int32)
+    ref = torch.full((rows.numel(), width), -3, dtype=torch.int32)
+    src, ids, begin, end, dst = (
+        t.to(device) for t in (values, rows, starts, starts + lengths, ref)
+    )
+    with torch.gaudi.graph(module) as graph:
+        op(src, ids, begin, end, dst)
+    for offset in (0, 1):
+        starts = starts + offset
+        lengths = lengths.roll(offset)
+        begin.copy_(starts)
+        end.copy_(starts + lengths)
+        graph.replay()
+        base = 0
+        for row, first, n in zip(rows.tolist(), starts.tolist(), lengths.tolist()):
+            ref[row, first:first+n] = values[base:base+n]
+            base += n
+        assert torch.equal(dst.cpu(), ref)
+    graph.close()
+    with pytest.raises(RuntimeError, match="bounds"):
+        op(src, ids, begin[:-1], end, dst)

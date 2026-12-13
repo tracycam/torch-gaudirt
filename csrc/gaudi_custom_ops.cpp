@@ -2381,6 +2381,41 @@ at::Tensor& row_gather_out_impl(const at::Tensor& src,
   return out;
 }
 
+at::Tensor& row_span_scatter_impl(const at::Tensor& src, const at::Tensor& rows,
+                                  const at::Tensor& starts, const at::Tensor& ends,
+                                  at::Tensor& dst) {
+  const int dev = require_gaudi_device(dst, "row_span_scatter_ dst");
+  TORCH_CHECK(dst.dim() == 2 && dst.scalar_type() == at::kInt && dst.is_contiguous() &&
+              dst.size(0) <= INT32_MAX && dst.size(1) <= INT32_MAX,
+              "row_span_scatter_: expected a contiguous INT32 matrix");
+  for (auto* t : {&src, &rows, &starts, &ends}) {
+    require_gaudi_device(*t, "row_span_scatter_ input", dev);
+    TORCH_CHECK(t->dim() == 1 && t->is_contiguous() && t->numel() <= INT32_MAX &&
+                (t->scalar_type() == at::kInt || t->scalar_type() == at::kLong),
+                "row_span_scatter_: expected contiguous integer vectors");
+  }
+  TORCH_CHECK(starts.scalar_type() == at::kInt && ends.scalar_type() == at::kInt &&
+              rows.numel() == starts.numel() && rows.numel() == ends.numel(),
+              "row_span_scatter_: expected one pair of INT32 bounds per row");
+  if (!src.numel()) return dst;
+  ScopedContext ctx(dev);
+  const auto sa = resolve_tensor_addr(dev, src);
+  const auto ra = resolve_tensor_addr(dev, rows);
+  const auto ba = resolve_tensor_addr(dev, starts);
+  const auto ea = resolve_tensor_addr(dev, ends);
+  const auto da = resolve_tensor_addr(dev, dst);
+  using gaudirt::capi::to_addr_ref;
+  const auto scratch = gaudirt::ops::row_span_scatter_i32(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), gaudirt::capi::sram_arena(ctx),
+      to_addr_ref(sa), to_addr_ref(ra), to_addr_ref(ba), to_addr_ref(ea), to_addr_ref(da),
+      src.numel(), rows.numel(), dst.size(0), dst.size(1),
+      src.scalar_type() == at::kLong, rows.scalar_type() == at::kLong);
+  track_op(ctx, {{sa, tensor_nbytes(src)}, {ra, tensor_nbytes(rows)},
+                 {ba, tensor_nbytes(starts)}, {ea, tensor_nbytes(ends)}},
+           {{da, tensor_nbytes(dst)}}, scratch);
+  return dst;
+}
+
 at::Tensor& row_scatter_inplace_impl(const std::optional<at::Tensor>& src_opt,
                                      const at::Tensor& indices,
                                      at::Tensor& dst,
@@ -2881,6 +2916,10 @@ at::Tensor& row_gather_out_meta(const at::Tensor&, const at::Tensor&, at::Tensor
                                 bool, int64_t, int64_t) {
   return out;
 }
+at::Tensor& row_span_scatter_meta(const at::Tensor&, const at::Tensor&,
+                                  const at::Tensor&, const at::Tensor&, at::Tensor& dst) {
+  return dst;
+}
 at::Tensor& row_scatter_inplace_meta(const std::optional<at::Tensor>&, const at::Tensor&,
                                      at::Tensor& dst, bool) {
   return dst;
@@ -2951,6 +2990,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("gated_norm_residual_out(Tensor x, Tensor kv, Tensor q_weight, Tensor k_weight, Tensor(o!) out, Tensor? mask_ids=None, float eps=1e-20, float clamp_value=1e-6, int skip_id=-1) -> Tensor(o!)");
   m.def("fp8_mlp_sram_out(Tensor x, Tensor gamma, Tensor w_gate_up_fp8, Tensor w_gate_up_scale, Tensor w_down_fp8, Tensor w_down_scale, Tensor(o!) out, Tensor? residual=None, float eps=1e-6, float weight_offset=0.0, float fp8_max=240.0) -> Tensor(o!)");
   m.def("row_gather_out(Tensor src, Tensor indices, Tensor(o!) out, bool skip_negative=False, int src_col_stride=1, int rshift_i32=0) -> Tensor(o!)");
+  m.def("row_span_scatter_(Tensor src, Tensor rows, Tensor starts, Tensor ends, Tensor(d!) dst) -> Tensor(d!)");
   m.def("row_scatter_(Tensor? src, Tensor indices, Tensor(d!) dst, bool fill_zero=False) -> Tensor(d!)");
   m.def("repack_mxfp4_nk_to_kn_out(Tensor w_nk, Tensor s_nk, Tensor(w!) w_kn, Tensor(s!) s_kn, int block_k=32) -> (Tensor, Tensor)");
 }
@@ -2997,6 +3037,7 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("gated_norm_residual_out", TORCH_FN(gated_norm_residual_out_impl));
   m.impl("fp8_mlp_sram_out", TORCH_FN(fp8_mlp_sram_out_impl));
   m.impl("row_gather_out", TORCH_FN(row_gather_out_impl));
+  m.impl("row_span_scatter_", TORCH_FN(row_span_scatter_impl));
   m.impl("row_scatter_", TORCH_FN(row_scatter_inplace_impl));
   m.impl("repack_mxfp4_nk_to_kn_out", TORCH_FN(repack_mxfp4_nk_to_kn_out_impl));
 }
@@ -3043,6 +3084,7 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("gated_norm_residual_out", TORCH_FN(gated_norm_residual_out_meta));
   m.impl("fp8_mlp_sram_out", TORCH_FN(fp8_mlp_sram_out_meta));
   m.impl("row_gather_out", TORCH_FN(row_gather_out_meta));
+  m.impl("row_span_scatter_", TORCH_FN(row_span_scatter_meta));
   m.impl("row_scatter_", TORCH_FN(row_scatter_inplace_meta));
   m.impl("repack_mxfp4_nk_to_kn_out", TORCH_FN(repack_mxfp4_nk_to_kn_out_meta));
 }
