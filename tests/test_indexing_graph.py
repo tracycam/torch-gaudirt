@@ -51,3 +51,19 @@ def test_stable_topk(cols, k, rows):
         assert torch.equal(ids.cpu(), ref)
         assert torch.equal(values.cpu().view(torch.int), x.gather(1, ref).view(torch.int))
         graph.close()
+
+
+@pytest.mark.parametrize("n", [1, 31, 32, 33, 63, 64, 65, 131073])
+def test_index_cast(n):
+    torch.gaudi.set_device(MODULE)
+    rng = torch.Generator().manual_seed(41)
+    x = torch.randint(-(2**55), 2**55, (n,), dtype=torch.long, generator=rng)
+    x[0] = -(2**31)
+    src = x.to(DEVICE)
+    with torch.gaudi.graph(MODULE) as graph:
+        narrow = src.int()
+        wide = narrow.long()
+    graph.replay()
+    assert torch.equal(narrow.cpu(), x.int())
+    assert torch.equal(wide.cpu(), x.int().long())
+    graph.close()

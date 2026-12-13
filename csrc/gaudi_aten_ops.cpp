@@ -1034,79 +1034,29 @@ at::Scalar gaudi_local_scalar_dense(const at::Tensor& self) {
 // Tier 2 Device Dtype Cast (`_to_copy` — VLIW + 5xEDMA INT64 <-> INT32)
 // -----------------------------------------------------------------------------
 
-// Capture-safe 5xEDMA little-endian INT64 -> INT32 truncation (extracts low 32 bits).
-at::Tensor cast_i64_to_i32_device(const at::Tensor& src_i64) {
-  const int dev = require_gaudi_device(src_i64, "cast_i64_to_i32");
-  at::Tensor src = src_i64.is_contiguous() ? src_i64 : src_i64.contiguous();
-  at::Tensor out = at::empty(src.sizes(), src.options().dtype(at::kInt));
-  const int64_t n = src.numel();
-  if (n == 0) return out;
-  TORCH_CHECK(n <= std::numeric_limits<int32_t>::max(), "cast_i64_to_i32: numel exceeds INT32_MAX");
+at::Tensor cast_index_width(const at::Tensor& input, at::ScalarType dtype) {
+  const int dev = require_gaudi_device(input, "gaudi::index_cast");
+  const auto src = input.contiguous();
+  auto out = at::empty(src.sizes(), src.options().dtype(dtype));
+  if (src.numel() == 0) return out;
+  TORCH_CHECK(src.numel() <= 0x3fffffff, "gaudi::index_cast: too many words");
   ScopedContext ctx(dev);
-  const grt_addr_t sa = resolve_tensor_addr(dev, src);
-  const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::EdmaCopy2DParams ep{};
-  ep.dst = gaudirt::capi::to_addr_ref(oa);
-  ep.src = gaudirt::capi::to_addr_ref(sa);
-  ep.row_bytes = 4u;
-  ep.rows = static_cast<uint32_t>(n);
-  ep.dst_stride = 4u;
-  ep.src_stride = 8u;
-  gaudirt::capi::stream(ctx).edma_copy_2d(ep);
+  const auto sa = resolve_tensor_addr(dev, src);
+  const auto oa = resolve_tensor_addr(dev, out);
+  gaudirt::ops::index_cast(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(oa),
+      static_cast<uint32_t>(src.numel()), dtype == at::kLong);
   track_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
   return out;
 }
 
-// Capture-safe 5xEDMA little-endian INT32 -> INT64 sign-extending widening.
-at::Tensor cast_i32_to_i64_device(const at::Tensor& src_i32) {
-  const int dev = require_gaudi_device(src_i32, "cast_i32_to_i64");
-  at::Tensor src = src_i32.is_contiguous() ? src_i32 : src_i32.contiguous();
-  at::Tensor out = at::empty(src.sizes(), src.options().dtype(at::kLong));
-  const int64_t n = src.numel();
-  if (n == 0) return out;
-  TORCH_CHECK(n <= std::numeric_limits<int32_t>::max(), "cast_i32_to_i64: numel exceeds INT32_MAX");
+at::Tensor cast_i64_to_i32_device(const at::Tensor& src) {
+  return cast_index_width(src, at::kInt);
+}
 
-  // Compute sign-extension upper 32-bit word: hi = (src < 0) ? -1 : 0 via VLIW.
-  at::Tensor hi = at::empty(src.sizes(), src.options().dtype(at::kInt));
-  uint32_t rows = 0u, cols = 0u;
-  flatten_2d_shape(src, rows, cols);
-  const std::string key = "aten_signext_i32";
-  const auto* spec = get_cached_aten_spec(key, [&]() {
-    gaudirt::ops::PointwiseBuilder b(key);
-    auto x = b.input(gaudirt::DType::INT32);
-    auto is_neg = b.cmp_lt(x, b.constant(0.0f));
-    b.output(b.where(is_neg, b.constant(-1.0f), b.constant(0.0f)), gaudirt::DType::INT32);
-    return b.build();
-  });
-  ScopedContext ctx(dev);
-  const grt_addr_t sa = resolve_tensor_addr(dev, src);
-  const grt_addr_t ha = resolve_tensor_addr(dev, hi);
-  const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::launch_pointwise(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), *spec,
-      {gaudirt::capi::to_addr_ref(sa)}, {gaudirt::capi::to_addr_ref(ha)}, rows, cols);
-  track_op(ctx, {{sa, tensor_nbytes(src)}}, {{ha, tensor_nbytes(hi)}});
-
-  auto& st = gaudirt::capi::stream(ctx);
-  gaudirt::EdmaCopy2DParams ep_lo{};
-  ep_lo.dst = gaudirt::capi::to_addr_ref(oa);
-  ep_lo.src = gaudirt::capi::to_addr_ref(sa);
-  ep_lo.row_bytes = 4u;
-  ep_lo.rows = static_cast<uint32_t>(n);
-  ep_lo.dst_stride = 8u;
-  ep_lo.src_stride = 4u;
-  st.edma_copy_2d(ep_lo);
-
-  gaudirt::EdmaCopy2DParams ep_hi{};
-  ep_hi.dst = gaudirt::capi::to_addr_ref(oa) + 4ll;
-  ep_hi.src = gaudirt::capi::to_addr_ref(ha);
-  ep_hi.row_bytes = 4u;
-  ep_hi.rows = static_cast<uint32_t>(n);
-  ep_hi.dst_stride = 8u;
-  ep_hi.src_stride = 4u;
-  st.edma_copy_2d(ep_hi);
-  track_op(ctx, {{sa, tensor_nbytes(src)}, {ha, tensor_nbytes(hi)}}, {{oa, tensor_nbytes(out)}});
-  return out;
+at::Tensor cast_i32_to_i64_device(const at::Tensor& src) {
+  return cast_index_width(src, at::kLong);
 }
 
 at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st) {
@@ -1119,7 +1069,6 @@ at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st)
     return at::empty(src.sizes(), src.options().dtype(dst_st));
   }
 
-  // INT64 paths via capture-safe 5xEDMA narrowing / sign-extending widening.
   if (src.scalar_type() == at::kLong) {
     if (dst_st == at::kInt) return cast_i64_to_i32_device(src);
     if (dst_st == at::kBool) {
