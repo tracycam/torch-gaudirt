@@ -8,6 +8,7 @@
 #include <ATen/ExpandUtils.h>
 #include <ATen/NativeFunctions.h>
 #include <ATen/native/ResizeCommon.h>
+#include <ATen/native/RangeUtils.h>
 #include <ATen/ops/arange.h>
 #include <ATen/ops/empty.h>
 #include <c10/util/BFloat16.h>
@@ -4643,6 +4644,27 @@ at::Tensor& gaudi_arange_start_out(const at::Scalar& start,
                                    at::Tensor& out) {
   const int dev = require_gaudi_device(out, "gaudi::arange");
   ScopedContext ctx(dev);
+  const auto st = out.scalar_type();
+  if (st == at::kLong || st == at::kInt) {
+    const bool wide = st == at::kLong;
+    const int64_t stride = step.toLong();
+    TORCH_CHECK(stride != 0, "gaudi::arange: integer step must be nonzero");
+    const int64_t count = wide
+        ? at::native::compute_arange_size<int64_t>(start, end, step)
+        : at::native::compute_arange_size<int32_t>(start, end, step);
+    TORCH_CHECK(count <= (std::numeric_limits<int32_t>::max() >> wide),
+                "gaudi::arange: output exceeds the TPC word dimension");
+    if (out.dim() != 1 || out.numel() != count) out.resize_({count});
+    TORCH_CHECK(out.is_contiguous(), "gaudi::arange: output tensor must be contiguous");
+    if (count == 0) return out;
+    const grt_addr_t oa = resolve_tensor_addr(dev, out);
+    gaudirt::ops::integer_arange(
+        gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+        gaudirt::capi::to_addr_ref(oa), static_cast<uint32_t>(count),
+        start.toLong(), stride, wide);
+    track_op(ctx, {}, {{oa, tensor_nbytes(out)}});
+    return out;
+  }
   at::Tensor cpu_t = at::arange(start, end, step, out.options().device(at::kCPU));
   if (out.sizes() != cpu_t.sizes()) {
     out.resize_(cpu_t.sizes());
@@ -4662,29 +4684,13 @@ at::Tensor& gaudi_arange_start_out(const at::Scalar& start,
   if (n == 1) {
     return gaudi_fill_scalar_(out, start);
   }
-  const auto st = out.scalar_type();
-  if (st == at::kLong) {
-    const int64_t s0 = start.toLong();
-    const int64_t d0 = step.toLong();
-    const int64_t s_last = s0 + (n - 1) * d0;
-    constexpr int64_t kI32Min = std::numeric_limits<int32_t>::min();
-    constexpr int64_t kI32Max = std::numeric_limits<int32_t>::max();
-    TORCH_CHECK(s0 >= kI32Min && s0 <= kI32Max &&
-                    d0 >= kI32Min && d0 <= kI32Max &&
-                    s_last >= kI32Min && s_last <= kI32Max,
-                "gaudi::arange: captured int64 arange out of int32 exact range");
-    at::Tensor i32 = at::empty({n}, out.options().dtype(at::kInt));
-    gaudi_arange_start_out(start, end, step, i32);
-    gaudi_copy_from(cast_i32_to_i64_device(i32), out, false);
-    return out;
-  }
   if (st == at::kHalf) {
     at::Tensor f32 = at::empty({n}, out.options().dtype(at::kFloat));
     gaudi_arange_start_out(start, end, step, f32);
     gaudi_copy_from(gaudi_cast_same_device(f32, at::kHalf), out, false);
     return out;
   }
-  TORCH_CHECK(st == at::kInt || st == at::kFloat || st == at::kBFloat16,
+  TORCH_CHECK(st == at::kFloat || st == at::kBFloat16,
               "gaudi::arange: captured arange unsupported dtype ", st);
   TORCH_CHECK(n <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
               "gaudi::arange: length exceeds INT32_MAX");
