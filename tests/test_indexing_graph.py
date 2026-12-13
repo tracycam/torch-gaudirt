@@ -38,11 +38,12 @@ def test_integer_arange(module, dtype):
         graph.close()
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("cols,k,rows", [
     (131072, 32, 1), (131073, 4, 1), (65, 64, 3), (257, 127, 5), (512, 512, 1), (2048, 512, 8),
     (16384, 2048, 1), (9216, 4096, 1), (131072, 512, 1), (131073, 512, 25),
 ])
-def test_stable_topk(module, cols, k, rows):
+def test_stable_topk(module, cols, k, rows, dtype):
     device = f"gaudi:{module}"
     rng = torch.Generator().manual_seed(0)
     x = torch.randint(-30, 31, (rows, cols), generator=rng).float()
@@ -51,6 +52,8 @@ def test_stable_topk(module, cols, k, rows):
     x[:, ::7] = -0.0
     if rows > 1:
         x[1] = -torch.inf
+    x = x.to(dtype)
+    bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
     src = x.to(device)
     for descending in [True, False]:
         ref = x.argsort(dim=-1, descending=descending, stable=True)[:, :k]
@@ -58,7 +61,7 @@ def test_stable_topk(module, cols, k, rows):
             values, ids = src.topk(k, largest=descending)
         graph.replay()
         assert torch.equal(ids.cpu(), ref)
-        assert torch.equal(values.cpu().view(torch.int), x.gather(1, ref).view(torch.int))
+        assert torch.equal(values.cpu().view(bits), x.gather(1, ref).view(bits))
         graph.close()
 
 
