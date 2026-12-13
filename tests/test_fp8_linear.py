@@ -83,3 +83,36 @@ def test_native_scale_contract(module):
         op(x, w, ws, out, input_scale=ws)
     with pytest.raises(RuntimeError, match="input_scale"):
         op(out, w, ws, out, input_scale=scale)
+
+
+@pytest.mark.parametrize("m,n,k,bn", [(1, 257, 16, 32), (17, 257, 272, 73),
+                                       (257, 4096, 4096, 128), (3, 64, 128, 1)])
+def test_block_scale_geometry(module, m, n, k, bn):
+    """Exactly representable contributions expose K tails and wrong block scales."""
+    device = f"gaudi:{module}"
+    op = torch.ops.gaudi.block_fp8_linear_out
+    blocks = (k + 127) // 128
+    rows = torch.arange(m)[:, None]
+    cols = torch.arange(n)
+    x = torch.zeros((m, k), dtype=torch.bfloat16)
+    x[:, ::128] = ((rows % 2 + 1) * 240).bfloat16()
+    weights = torch.zeros((n, k))
+    weights[:, ::128] = (cols[:, None] % 3 - 1).float()
+    scales = ((torch.arange((n + bn - 1) // bn)[:, None] + torch.arange(blocks)) % 4 + 1).float() / 16
+    expected = x.float()[:, ::128] @ (weights[:, ::128] * scales[cols // bn]).T
+    bias = (cols % 4).float()
+    q = weights.to(torch.float8_e4m3fn).to(device)
+    args = (x.to(device), q, scales.to(device))
+    out = torch.ones(m, n, dtype=torch.bfloat16, device=device)
+    b = bias.to(device)
+    with torch.gaudi.graph(module) as graph:
+        op(*args, out, b, out, bn, 128, 240.0)
+    try:
+        out.fill_(1)
+        ref = torch.ones_like(expected).bfloat16()
+        for _ in range(2):
+            graph.replay()
+            ref = (ref.float() + expected + bias).bfloat16()
+            assert torch.equal(out.cpu(), ref)
+    finally:
+        graph.close()
