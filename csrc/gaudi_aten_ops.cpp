@@ -4604,14 +4604,15 @@ at::Tensor& gaudi_arange_start_out(const at::Scalar& start,
     TORCH_CHECK(count <= (std::numeric_limits<int32_t>::max() >> wide),
                 "gaudi::arange: output exceeds the TPC word dimension");
     if (out.dim() != 1 || out.numel() != count) out.resize_({count});
-    TORCH_CHECK(out.is_contiguous(), "gaudi::arange: output tensor must be contiguous");
     if (count == 0) return out;
-    const grt_addr_t oa = resolve_tensor_addr(dev, out);
+    auto target = out.is_contiguous() ? out : at::empty({count}, out.options());
+    const grt_addr_t oa = resolve_tensor_addr(dev, target);
     gaudirt::ops::integer_arange(
         gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
         gaudirt::capi::to_addr_ref(oa), static_cast<uint32_t>(count),
         start.toLong(), stride, wide);
-    track_op(ctx, {}, {{oa, tensor_nbytes(out)}});
+    track_op(ctx, {}, {{oa, tensor_nbytes(target)}});
+    if (!target.is_same(out)) gaudi_copy_from(target, out, false);
     return out;
   }
   at::Tensor cpu_t = at::arange(start, end, step, out.options().device(at::kCPU));

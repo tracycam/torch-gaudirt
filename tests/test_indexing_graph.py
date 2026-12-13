@@ -4,15 +4,24 @@ import os
 
 import pytest
 import torch
-import torch_gaudirt  # noqa: F401
 
-MODULE = int(os.environ.get("FLASHINFER_GAUDI_MODULE_ID", "2"))
-DEVICE = f"gaudi:{MODULE}"
+
+@pytest.fixture(scope="module")
+def module():
+    selected = os.environ.get("GAUDI_TEST_MODULE_ID")
+    if selected is None:
+        pytest.skip("select a free Gaudi with GAUDI_TEST_MODULE_ID")
+    pytest.importorskip("torch_gaudirt")
+    if not torch.gaudi.is_available():
+        pytest.skip("no Gaudi device available")
+    idx = int(selected)
+    torch.gaudi.set_device(idx)
+    return idx
 
 
 @pytest.mark.parametrize("dtype", [torch.int, torch.long])
-def test_integer_arange(dtype):
-    torch.gaudi.set_device(MODULE)
+def test_integer_arange(module, dtype):
+    device = f"gaudi:{module}"
     cases = [(0, 131072, 1), (512, -1, -3), (-39, 1025, 7), (5, 6, 1)]
     if dtype == torch.long:
         cases.extend([(2**40, 2**40 + 1025, 3),
@@ -20,21 +29,21 @@ def test_integer_arange(dtype):
                       (-(2**43), 2**44, 2**31 + 65535)])
     for args in cases:
         ref = torch.arange(*args, dtype=dtype)
-        x = torch.arange(*args, device=DEVICE, dtype=dtype)
+        x = torch.arange(*args, device=device, dtype=dtype)
         assert torch.equal(x.cpu(), ref)
-        with torch.gaudi.graph(MODULE) as graph:
-            y = torch.arange(*args, device=DEVICE, dtype=dtype)
+        with torch.gaudi.graph(module) as graph:
+            y = torch.arange(*args, device=device, dtype=dtype)
         graph.replay()
         assert torch.equal(y.cpu(), ref)
         graph.close()
 
 
 @pytest.mark.parametrize("cols,k,rows", [
-    (65, 64, 3), (257, 127, 5), (512, 512, 1), (2048, 512, 8),
+    (131072, 32, 1), (131073, 4, 1), (65, 64, 3), (257, 127, 5), (512, 512, 1), (2048, 512, 8),
     (16384, 2048, 1), (9216, 4096, 1), (131072, 512, 1), (131073, 512, 25),
 ])
-def test_stable_topk(cols, k, rows):
-    torch.gaudi.set_device(MODULE)
+def test_stable_topk(module, cols, k, rows):
+    device = f"gaudi:{module}"
     rng = torch.Generator().manual_seed(0)
     x = torch.randint(-30, 31, (rows, cols), generator=rng).float()
     x[:, ::11] = -torch.inf
@@ -42,10 +51,10 @@ def test_stable_topk(cols, k, rows):
     x[:, ::7] = -0.0
     if rows > 1:
         x[1] = -torch.inf
-    src = x.to(DEVICE)
+    src = x.to(device)
     for descending in [True, False]:
         ref = x.argsort(dim=-1, descending=descending, stable=True)[:, :k]
-        with torch.gaudi.graph(MODULE) as graph:
+        with torch.gaudi.graph(module) as graph:
             values, ids = src.topk(k, largest=descending)
         graph.replay()
         assert torch.equal(ids.cpu(), ref)
@@ -54,13 +63,13 @@ def test_stable_topk(cols, k, rows):
 
 
 @pytest.mark.parametrize("n", [1, 31, 32, 33, 63, 64, 65, 131073])
-def test_index_cast(n):
-    torch.gaudi.set_device(MODULE)
+def test_index_cast(module, n):
+    device = f"gaudi:{module}"
     rng = torch.Generator().manual_seed(41)
     x = torch.randint(-(2**55), 2**55, (n,), dtype=torch.long, generator=rng)
     x[0] = -(2**31)
-    src = x.to(DEVICE)
-    with torch.gaudi.graph(MODULE) as graph:
+    src = x.to(device)
+    with torch.gaudi.graph(module) as graph:
         narrow = src.int()
         wide = narrow.long()
     graph.replay()
@@ -70,19 +79,67 @@ def test_index_cast(n):
 
 
 @pytest.mark.parametrize("batch,width", [(1, 16384), (3, 1024), (37, 131)])
-def test_gather_columns(batch, width):
-    torch.gaudi.set_device(MODULE)
+def test_gather_columns(module, batch, width):
+    device = f"gaudi:{module}"
     rng = torch.Generator().manual_seed(13)
     table = torch.randint(0, 2**27, (batch, width * 3), dtype=torch.int, generator=rng)
     rows = torch.randperm(batch, generator=rng)
     cols = torch.randint(0, width, (batch, width), generator=rng)
-    src, row_ids, col_ids = (x.to(DEVICE) for x in (table, rows, cols))
-    selected = torch.empty((batch, width), device=DEVICE, dtype=torch.int)
-    with torch.gaudi.graph(MODULE) as graph:
+    src, row_ids, col_ids = (x.to(device) for x in (table, rows, cols))
+    selected = torch.empty((batch, width), device=device, dtype=torch.int)
+    with torch.gaudi.graph(module) as graph:
         torch.ops.gaudi.row_gather_out(src, row_ids, selected, False, 3, 1)
         result = selected.gather(1, col_ids)
     graph.replay()
     ref = table[rows, ::3] >> 1
     assert torch.equal(selected.cpu(), ref)
     assert torch.equal(result.cpu(), ref.gather(1, cols))
+    graph.close()
+
+@pytest.mark.parametrize("dtype", [torch.int, torch.long])
+def test_arange_strided_out(module, dtype):
+    device = f"gaudi:{module}"
+    ref = torch.full((259,), -37, dtype=dtype)
+    dst = ref.to(device)
+    view = dst[1::2]
+    torch.arange(129, out=view)
+    ref[1::2] = torch.arange(129, dtype=dtype)
+    assert torch.equal(dst.cpu(), ref)
+    with torch.gaudi.graph(module) as graph:
+        torch.arange(129, 0, -1, out=view)
+    graph.replay()
+    ref[1::2] = torch.arange(129, 0, -1, dtype=dtype)
+    assert torch.equal(dst.cpu(), ref)
+    graph.close()
+
+
+def test_rebind_index_output_unaligned(module):
+    device = f"gaudi:{module}"
+    n = 4097
+    prototype = torch.empty(n, dtype=torch.int32, device=device)
+    backing = torch.full((n + 2,), -1, dtype=torch.int32, device=device)
+    with torch.gaudi.graph(module) as graph:
+        slot = graph.mark_param(prototype)
+        torch.arange(n, out=prototype)
+    graph.set_tensor(slot, backing[1:-1])
+    graph.replay()
+    actual = backing.cpu()
+    assert actual[0] == actual[-1] == -1
+    assert torch.equal(actual[1:-1], torch.arange(n))
+    graph.close()
+
+
+def test_topk_across_graph_segment(module):
+    device = f"gaudi:{module}"
+    x = torch.randperm(131072, generator=torch.Generator().manual_seed(16)).float()
+    src = x.to(device)
+    tmp = torch.empty(64, dtype=torch.int32, device=device)
+    with torch.gaudi.graph(module) as graph:
+        # The SRAM merge needs twelve TPC launches at a 1023-op boundary.
+        for _ in range(1018):
+            torch.arange(64, out=tmp)
+        values, ids = src.topk(512)
+    graph.replay()
+    assert torch.equal(ids.cpu(), x.topk(512).indices)
+    assert torch.equal(values.cpu(), x.topk(512).values)
     graph.close()
