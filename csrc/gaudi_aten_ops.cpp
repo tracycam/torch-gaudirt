@@ -4561,15 +4561,15 @@ std::tuple<at::Tensor&, at::Tensor&> gaudi_topk_values(
   const grt_addr_t sa = resolve_tensor_addr(dev, src_w);
   const grt_addr_t va = resolve_tensor_addr(dev, val_w);
   const grt_addr_t ia = resolve_tensor_addr(dev, idx_i32);
-  gaudirt::ops::row_topk(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+  const auto workspace = gaudirt::ops::row_topk(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), gaudirt::capi::sram_arena(ctx),
       gaudirt::capi::to_addr_ref(sa),
       gaudirt::capi::to_addr_ref(va),
       gaudirt::capi::to_addr_ref(ia),
       rows, cols, static_cast<uint32_t>(k),
       to_gaudirt_dtype(src_w.scalar_type(), "gaudi::topk"), largest);
   track_op(ctx, {{sa, tensor_nbytes(src_w)}},
-           {{va, tensor_nbytes(val_w)}, {ia, tensor_nbytes(idx_i32)}});
+           {{va, tensor_nbytes(val_w)}, {ia, tensor_nbytes(idx_i32)}}, workspace);
 
   if (need_f32_cast) {
     gaudi_copy_from(gaudi_cast_same_device(val_w, values.scalar_type()), values, false);

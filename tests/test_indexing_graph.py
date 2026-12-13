@@ -27,3 +27,27 @@ def test_integer_arange(dtype):
         graph.replay()
         assert torch.equal(y.cpu(), ref)
         graph.close()
+
+
+@pytest.mark.parametrize("cols,k,rows", [
+    (65, 64, 3), (257, 127, 5), (512, 512, 1), (2048, 512, 8),
+    (16384, 2048, 1), (9216, 4096, 1), (131072, 512, 1), (131073, 512, 25),
+])
+def test_stable_topk(cols, k, rows):
+    torch.gaudi.set_device(MODULE)
+    rng = torch.Generator().manual_seed(0)
+    x = torch.randint(-30, 31, (rows, cols), generator=rng).float()
+    x[:, ::11] = -torch.inf
+    x[:, ::37] = torch.inf
+    x[:, ::7] = -0.0
+    if rows > 1:
+        x[1] = -torch.inf
+    src = x.to(DEVICE)
+    for descending in [True, False]:
+        ref = x.argsort(dim=-1, descending=descending, stable=True)[:, :k]
+        with torch.gaudi.graph(MODULE) as graph:
+            values, ids = src.topk(k, largest=descending)
+        graph.replay()
+        assert torch.equal(ids.cpu(), ref)
+        assert torch.equal(values.cpu().view(torch.int), x.gather(1, ref).view(torch.int))
+        graph.close()
