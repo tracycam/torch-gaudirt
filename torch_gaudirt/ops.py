@@ -347,10 +347,12 @@ def fp8_linear(
     bias: Optional[torch.Tensor] = None,
     residual: Optional[torch.Tensor] = None,
     fp8_max: float = 240.0,
+    input_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    """Use native FP8 with FP32 input_scale, or quantize BF16 directly into SRAM."""
     if out is None:
         out = torch.empty((*x.shape[:-1], w_fp8.shape[0]), dtype=torch.bfloat16, device=x.device)
-    return torch.ops.gaudi.fp8_linear_out(x, w_fp8, w_scale, out, bias, residual, fp8_max)
+    return torch.ops.gaudi.fp8_linear_out(x, w_fp8, w_scale, out, bias, residual, fp8_max, input_scale)
 
 
 def fp8_mlp_sram(

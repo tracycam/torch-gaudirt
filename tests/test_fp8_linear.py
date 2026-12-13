@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Native FP8 Linear must preserve BF16 low bits on the device."""
+"""Exact coordinate projections isolate FP8 rounding and scale application."""
 import os
 
 import pytest
@@ -21,9 +21,9 @@ def module():
 
 @pytest.mark.parametrize("m,k,n", [(1, 5120, 512), (27, 272, 144), (513, 1280, 1280),
                                     (1537, 1024, 4096)])
-def test_fp8_linear_split(module, m, k, n):
-    # A signed coordinate projection has no reduction noise. Every BF16
-    # significand in [1,2) must survive both planes, even at tile edges.
+def test_fp8_linear(module, m, k, n):
+    # All 128 BF16 significands exercise E4M3 ties. The signed coordinate
+    # projection has no reduction noise, including at tile and row edges.
     device = f"gaudi:{module}"
     r = torch.arange(m)[:, None]
     j = torch.arange(k)
@@ -35,15 +35,22 @@ def test_fp8_linear_split(module, m, k, n):
     signs = (1 - 2 * (col % 2)).float()
     w[col, col % k] = signs
     scales = torch.exp2((col % 7 - 3).float())
-    expected = (x[:, col % k].float() * signs * scales).bfloat16()
+    peak = x.float().abs().amax(1, keepdim=True)
+    rs = torch.exp2(torch.ceil(torch.log2(peak / 240))).masked_fill_(peak == 0, 1)
+    q = (x.float() / rs).to(torch.float8_e4m3fn)
+    expected = (q.float()[:, col % k] * rs * signs * scales).bfloat16()
     args = (x.to(device), w.to(torch.float8_e4m3fn).to(device), scales.to(device))
     out = torch.empty_like(expected, device=device)
     torch.ops.gaudi.fp8_linear_out(*args, out)
     assert torch.equal(out.cpu(), expected)
+    # The native producer and fused BF16 producer must agree bit for bit.
+    qd, sd = q.to(device), rs.to(device)
+    torch.ops.gaudi.fp8_linear_out(qd, *args[1:], out, input_scale=sd)
+    assert torch.equal(out.cpu(), expected)
     bias = (col.float() / 16).to(device)
     res = torch.ones_like(out)
     with torch.gaudi.graph(module) as graph:
-        torch.ops.gaudi.fp8_linear_out(*args, res, bias, res)
+        torch.ops.gaudi.fp8_linear_out(qd, *args[1:], res, bias, res, input_scale=sd)
     try:
         res.fill_(1)
         graph.replay()
@@ -51,3 +58,28 @@ def test_fp8_linear_split(module, m, k, n):
         assert torch.equal(res.cpu(), expected)
     finally:
         graph.close()
+
+
+def test_native_scale_contract(module):
+    device = f"gaudi:{module}"
+    w = torch.eye(128).to(torch.float8_e4m3fn).to(device)
+    ws = torch.ones(128, device=device)
+    x = torch.full((513, 128), -3.5).to(torch.float8_e4m3fn).to(device)
+    out = torch.empty(x.shape, dtype=torch.bfloat16, device=device)
+    scale = torch.tensor([0.125]).to(device)
+    op = torch.ops.gaudi.fp8_linear_out
+    with torch.gaudi.graph(module) as graph:
+        op(x, w, ws, out, input_scale=scale)
+    try:
+        for value in [0.125, 2.0]:
+            scale.fill_(value)
+            graph.replay()
+            assert torch.equal(out.cpu(), torch.full(x.shape, -3.5 * value, dtype=torch.bfloat16))
+    finally:
+        graph.close()
+    with pytest.raises(RuntimeError, match="input_scale"):
+        op(x, w, ws, out)
+    with pytest.raises(RuntimeError, match="input_scale"):
+        op(x, w, ws, out, input_scale=ws)
+    with pytest.raises(RuntimeError, match="input_scale"):
+        op(out, w, ws, out, input_scale=scale)

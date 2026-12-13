@@ -1665,13 +1665,17 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
                                 at::Tensor& out,
                                 const std::optional<at::Tensor>& bias_opt,
                                 const std::optional<at::Tensor>& residual_opt,
-                                double fp8_max) {
+                                double fp8_max,
+                                const std::optional<at::Tensor>& input_scale) {
   const int dev = require_gaudi_device(x, "fp8_linear x");
   require_gaudi_device(w_fp8, "fp8_linear w_fp8", dev);
   require_gaudi_device(w_scale, "fp8_linear w_scale", dev);
   require_gaudi_device(out, "fp8_linear out", dev);
-  TORCH_CHECK(x.dim() >= 2 && x.is_contiguous() && x.scalar_type() == at::kBFloat16,
-              "gaudi::fp8_linear_out: x must be contiguous >=2D BF16");
+  const bool native = x.scalar_type() == at::kFloat8_e4m3fn;
+  TORCH_CHECK(x.dim() >= 2 && x.is_contiguous() && (native || x.scalar_type() == at::kBFloat16),
+              "gaudi::fp8_linear_out: expected contiguous BF16 or FP8_143 activations");
+  TORCH_CHECK(native == input_scale.has_value(),
+              "gaudi::fp8_linear_out: provide input_scale exactly for FP8_143 activations");
   TORCH_CHECK(w_fp8.dim() == 2 && w_fp8.is_contiguous() &&
                   (w_fp8.scalar_type() == at::kFloat8_e4m3fn || w_fp8.scalar_type() == at::kByte),
               "gaudi::fp8_linear_out: w_fp8 must be contiguous 2D [N, K] float8_e4m3fn or uint8");
@@ -1687,6 +1691,12 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
   TORCH_CHECK(K > 0, "gaudi::fp8_linear_out: K must be positive");
   const int64_t M64 = x.numel() / static_cast<int64_t>(K);
   TORCH_CHECK(M64 <= INT32_MAX, "gaudi::fp8_linear_out: row count exceeds TPC range");
+  if (native) {
+    require_gaudi_device(*input_scale, "fp8_linear input_scale", dev);
+    TORCH_CHECK(input_scale->scalar_type() == at::kFloat && input_scale->is_contiguous() &&
+                    (input_scale->numel() == 1 || input_scale->numel() == M64),
+                "gaudi::fp8_linear_out: input_scale must be contiguous FP32, scalar or per row");
+  }
   TORCH_CHECK(out.is_contiguous() && out.scalar_type() == at::kBFloat16 &&
                   out.dim() == x.dim() && out.size(-1) == N &&
                   out.numel() == M64 * static_cast<int64_t>(N),
@@ -1721,6 +1731,7 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
   auto& sram = gaudirt::capi::sram_arena(ctx);
 
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
+  const grt_addr_t sa = native ? resolve_tensor_addr(dev, *input_scale) : grt_addr_t{};
   const grt_addr_t wa = resolve_tensor_addr(dev, w_fp8);
   const grt_addr_t wsa = resolve_tensor_addr(dev, w_scale);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
@@ -1735,11 +1746,13 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
   const gaudirt::AddrRef r_ref = has_res ? gaudirt::capi::to_addr_ref(ra) : gaudirt::AddrRef{};
 
   const size_t sram_bytes = gaudirt::ops::fp8_linear(
-      st, kc, sram, x_ref, w_ref, ws_ref, b_ref, r_ref, o_ref,
+      st, kc, sram, x_ref, gaudirt::capi::to_addr_ref(sa),
+      native ? static_cast<uint32_t>(input_scale->numel()) : 0u, w_ref, ws_ref, b_ref, r_ref, o_ref,
       M, N, K, bias_dt, static_cast<float>(fp8_max));
 
   std::vector<TensorSpan> reads = {
       {xa, tensor_nbytes(x)}, {wa, tensor_nbytes(w_fp8)}, {wsa, tensor_nbytes(w_scale)}};
+  if (native) reads.push_back({sa, tensor_nbytes(*input_scale)});
   if (has_bias) reads.push_back({ba, tensor_nbytes(*bias_opt)});
   if (has_res) reads.push_back({ra, tensor_nbytes(*residual_opt)});
   track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, sram_bytes);
@@ -2859,7 +2872,7 @@ std::tuple<at::Tensor, at::Tensor> fp8_row_quant_out_meta(const at::Tensor&,
 }
 at::Tensor& fp8_linear_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                                 at::Tensor& out, const std::optional<at::Tensor>&,
-                                const std::optional<at::Tensor>&, double) {
+                                const std::optional<at::Tensor>&, double, const std::optional<at::Tensor>&) {
   return out;
 }
 at::Tensor& block_fp8_linear_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
@@ -2974,7 +2987,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("apply_vocab_bitmask_out(Tensor logits, Tensor bitmask, Tensor(o!) out, int active_cols=0, bool mask_tail=True) -> Tensor(o!)");
   m.def("sample_vocab_out(Tensor logits, Tensor temperatures, Tensor top_ps, Tensor top_ks, Tensor min_ps, Tensor seeds, Tensor(o!) out_ids, bool nan_to_neg_inf=True) -> Tensor(o!)");
   m.def("fp8_row_quant_out(Tensor x, Tensor(f!) out_fp8, Tensor(s!) out_scale, float fp8_max=240.0) -> (Tensor, Tensor)");
-  m.def("fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, float fp8_max=240.0) -> Tensor(o!)");
+  m.def("fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, float fp8_max=240.0, Tensor? input_scale=None) -> Tensor(o!)");
   m.def("block_fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, int block_n=128, int block_k=128, float fp8_max=240.0) -> Tensor(o!)");
   m.def("stream_mix_combine_out(Tensor x, Tensor weights, Tensor(o!) out) -> Tensor(o!)");
   m.def("stream_mix_post_out(Tensor y, Tensor residual, Tensor post_weights, Tensor comb_matrix, Tensor(o!) out) -> Tensor(o!)");

@@ -158,6 +158,9 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     w_f8 = torch.empty((512, 256), dtype=torch.float8_e4m3fn, device="meta")
     ws_512 = torch.empty((512,), dtype=torch.float32, device="meta")
     assert torch.ops.gaudi.fp8_linear_out(xm, w_f8, ws_512, om, None, None, 240.0).shape == (4, 512)
+    assert torch.ops.gaudi.fp8_linear_out(
+        fp8_x, w_f8, ws_512, om, input_scale=f4_m
+    ).shape == (4, 512)
 
     # Clamped SwiGLU + multi-stream residual mixing + normalized-dot gated residual
     assert torch.ops.gaudi.swiglu_out(om, o256, 10.0).shape == (4, 256)
@@ -220,6 +223,7 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     assert torch.ops.gaudi.row_scatter_(None, ridx_m, st_m, True).shape == (16, 3, 256)
 
     # Device module PyTorch compatibility surface (including native torch.Stream on host-only builds)
+    previous_device = torch.gaudi.current_device()
     s = torch.gaudi.current_stream(1)
     assert isinstance(s, torch.Stream)
     assert s.device == torch.device("gaudi:1")
@@ -230,7 +234,7 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
         assert torch.gaudi.current_device() == 1
     with torch.gaudi.device(2):
         assert torch.gaudi.current_device() == 2
-    assert torch.gaudi.current_device() == 0
+    assert torch.gaudi.current_device() == previous_device
     assert torch.gaudi.get_device_name(0) == "Intel Gaudi 2 (HL-225)"
     props = torch.gaudi.get_device_properties(0)
     assert props.multi_processor_count == 24 and props.major == 2 and props.total_memory > 0
