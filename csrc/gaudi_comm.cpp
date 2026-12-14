@@ -467,6 +467,7 @@ class ProcessGroupGaudi final : public c10d::Backend {
     grt_comm_t* comm = require_comm();
     grt_context_t* ctx = get_context(state_->device_idx);
     const bool capturing = (grt_context_is_capturing(ctx) == 1);
+    ScopedProfScope prof_guard(ctx, "comm::allreduce", GRT_PROF_COMM, 0u, 0u, tensor_nbytes(t));
 
     // Fast path: BF16 Sum AllReduce directly over Gaudi2 NICs (Direct-Inbox / SHM-VA / Registered).
     if (t.scalar_type() == at::kBFloat16 && opts.reduceOp == c10d::ReduceOp::SUM) {
@@ -539,6 +540,7 @@ class ProcessGroupGaudi final : public c10d::Backend {
     grt_comm_t* comm = require_comm();
     grt_context_t* ctx = get_context(state_->device_idx);
     const bool capturing = (grt_context_is_capturing(ctx) == 1);
+    ScopedProfScope prof_guard(ctx, "comm::broadcast", GRT_PROF_COMM, 0u, 0u, tensor_nbytes(t));
     const auto [dt, mult] = to_comm_dtype_and_mult(t.scalar_type(), "ProcessGroupGaudi::broadcast");
     const size_t count = static_cast<size_t>(t.numel()) * mult;
     const grt_addr_t addr = resolve_tensor_addr(state_->device_idx, t);
@@ -620,6 +622,7 @@ class ProcessGroupGaudi final : public c10d::Backend {
                                             rank_, c10d::OpType::_REDUCE_SCATTER_BASE);
     }
     grt_comm_t* comm = require_comm();
+    ScopedProfScope prof_guard(ctx, "comm::reduce_scatter", GRT_PROF_COMM, 0u, 0u, tensor_nbytes(inputBuffer));
     const size_t recv_count = static_cast<size_t>(outputBuffer.numel());
     const grt_addr_t sa = resolve_tensor_addr(state_->device_idx, inputBuffer);
     const grt_addr_t ra = resolve_tensor_addr(state_->device_idx, outputBuffer);
@@ -658,6 +661,7 @@ class ProcessGroupGaudi final : public c10d::Backend {
                                             rank_, c10d::OpType::_ALLGATHER_BASE);
     }
     grt_comm_t* comm = require_comm();
+    ScopedProfScope prof_guard(ctx, "comm::allgather", GRT_PROF_COMM, 0u, 0u, tensor_nbytes(outputBuffer));
     const auto [dt, mult] = to_comm_dtype_and_mult(inputBuffer.scalar_type(), "ProcessGroupGaudi::allgather");
     const size_t send_count = static_cast<size_t>(inputBuffer.numel()) * mult;
     const grt_addr_t sa = resolve_tensor_addr(state_->device_idx, inputBuffer);
@@ -718,6 +722,7 @@ class ProcessGroupGaudi final : public c10d::Backend {
                                             rank_, c10d::OpType::ALLTOALL_BASE);
     }
     grt_comm_t* comm = require_comm();
+    ScopedProfScope prof_guard(ctx, "comm::alltoall", GRT_PROF_COMM, 0u, 0u, tensor_nbytes(inputBuffer));
     const auto [dt, mult] = to_comm_dtype_and_mult(inputBuffer.scalar_type(), "ProcessGroupGaudi::alltoall");
     const size_t chunk_count = static_cast<size_t>(inputBuffer.numel() / size_) * mult;
     const grt_addr_t sa = resolve_tensor_addr(state_->device_idx, inputBuffer);

@@ -138,4 +138,30 @@ uint64_t host_register_memory(int device_idx, uintptr_t host_ptr, size_t nbytes)
 void host_unregister_memory(int device_idx, uint64_t dev_addr);
 bool host_mapping_is_hugepage(int device_idx, uint64_t dev_addr);
 
+// Zero-overhead-when-disabled RAII hardware profiler scope.
+class ScopedProfScope {
+ public:
+  ScopedProfScope(grt_context_t* ctx,
+                  const char* name,
+                  uint32_t category = GRT_PROF_OTHER,
+                  uint64_t flops = 0,
+                  uint64_t hbm_bytes = 0,
+                  uint64_t comm_bytes = 0) noexcept
+      : ctx_(ctx),
+        handle_((ctx != nullptr && grt_profiler_is_enabled(ctx) != 0)
+                    ? grt_profiler_scope_begin(ctx, name, category, flops, hbm_bytes, comm_bytes)
+                    : 0ull) {}
+  ~ScopedProfScope() noexcept {
+    if (handle_ != 0ull && ctx_ != nullptr) {
+      grt_profiler_scope_end(ctx_, handle_);
+    }
+  }
+  ScopedProfScope(const ScopedProfScope&) = delete;
+  ScopedProfScope& operator=(const ScopedProfScope&) = delete;
+
+ private:
+  grt_context_t* ctx_ = nullptr;
+  uint64_t handle_ = 0;
+};
+
 }  // namespace torch_gaudirt

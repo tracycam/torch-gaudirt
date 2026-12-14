@@ -9,12 +9,15 @@
 #endif
 
 #include <ATen/detail/PrivateUse1HooksInterface.h>
+#include <ATen/record_function.h>
 #include <c10/core/CPUAllocator.h>
 #include <torch/extension.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -31,6 +34,65 @@ namespace {
 #if TORCH_GAUDIRT_WITH_DEVICE
 int resolve_dev(int device_idx) {
   return (device_idx < 0) ? current_device() : device_idx;
+}
+
+struct ProfObserverCtx final : public at::ObserverContext {
+  grt_context_t* ctx = nullptr;
+  uint64_t handle = 0;
+};
+
+bool skip_profiler_op_name(const char* name) noexcept {
+  if (!name || name[0] == '\0') return true;
+  // Filter zero-compute metadata/view ops to keep hardware timelines tight.
+  if (std::strncmp(name, "aten::", 6) == 0) {
+    const char* s = name + 6;
+    if (std::strcmp(s, "empty") == 0 || std::strcmp(s, "empty_strided") == 0 ||
+        std::strcmp(s, "view") == 0 || std::strcmp(s, "as_strided") == 0 ||
+        std::strcmp(s, "_reshape_alias") == 0 || std::strcmp(s, "reshape") == 0 ||
+        std::strcmp(s, "slice") == 0 || std::strcmp(s, "select") == 0 ||
+        std::strcmp(s, "unsqueeze") == 0 || std::strcmp(s, "squeeze") == 0 ||
+        std::strcmp(s, "narrow") == 0 || std::strcmp(s, "transpose") == 0 ||
+        std::strcmp(s, "permute") == 0 || std::strcmp(s, "t") == 0 ||
+        std::strcmp(s, "expand") == 0 || std::strcmp(s, "alias") == 0 ||
+        std::strcmp(s, "detach") == 0 || std::strcmp(s, "resize_") == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::mutex g_prof_cb_mu;
+at::CallbackHandle g_prof_cb_handle = 0;
+int g_prof_enabled_devices = 0;
+
+void update_record_function_callback_locked() {
+  if (g_prof_enabled_devices > 0 && g_prof_cb_handle == 0) {
+    auto cb = at::RecordFunctionCallback(
+                  [](const at::RecordFunction& fn) -> std::unique_ptr<at::ObserverContext> {
+                    if (fn.scope() != at::RecordScope::FUNCTION) return nullptr;
+                    const int dev = current_device();
+                    grt_context_t* ctx = find_context(dev);
+                    if (!ctx || grt_profiler_is_enabled(ctx) == 0) return nullptr;
+                    const char* nm = fn.name();
+                    if (skip_profiler_op_name(nm)) return nullptr;
+                    auto obs = std::make_unique<ProfObserverCtx>();
+                    obs->ctx = ctx;
+                    obs->handle = grt_profiler_scope_begin(ctx, nm, GRT_PROF_OTHER, 0u, 0u, 0u);
+                    return obs;
+                  },
+                  [](const at::RecordFunction&, at::ObserverContext* raw) {
+                    if (!raw) return;
+                    auto* obs = static_cast<ProfObserverCtx*>(raw);
+                    if (obs->handle != 0ull && obs->ctx != nullptr) {
+                      grt_profiler_scope_end(obs->ctx, obs->handle);
+                    }
+                  })
+                  .scopes({at::RecordScope::FUNCTION});
+    g_prof_cb_handle = at::addGlobalCallback(cb);
+  } else if (g_prof_enabled_devices <= 0 && g_prof_cb_handle != 0) {
+    at::removeCallback(g_prof_cb_handle);
+    g_prof_cb_handle = 0;
+  }
 }
 #else
 constexpr c10::DeviceType kHostGaudiDeviceType = c10::DeviceType::PrivateUse1;
@@ -487,8 +549,10 @@ PYBIND11_MODULE(_C, m) {
 
   m.def("graph_launch", [](int dev, uint64_t g_ptr) {
     TORCH_CHECK(g_ptr != 0ull, "graph_launch: null graph");
+    grt_context_t* ctx = get_context(resolve_dev(dev));
+    ScopedProfScope prof_guard(ctx, "graph::replay", GRT_PROF_GRAPH);
     check_grt(
-        grt_graph_launch(get_context(resolve_dev(dev)), reinterpret_cast<grt_graph_t*>(g_ptr)),
+        grt_graph_launch(ctx, reinterpret_cast<grt_graph_t*>(g_ptr)),
         "grt_graph_launch");
   }, py::arg("device"), py::arg("graph_handle"));
 
@@ -513,8 +577,72 @@ PYBIND11_MODULE(_C, m) {
     }
   });
 
+  m.def("profiler_set_enabled", [](int dev, bool enabled) {
+    const int d = resolve_dev(dev);
+    grt_context_t* ctx = get_context(d);
+    const bool was = (grt_profiler_is_enabled(ctx) != 0);
+    check_grt(grt_profiler_set_enabled(ctx, enabled ? 1u : 0u), "grt_profiler_set_enabled");
+    if (enabled != was) {
+      std::lock_guard<std::mutex> lk(g_prof_cb_mu);
+      g_prof_enabled_devices += enabled ? 1 : -1;
+      if (g_prof_enabled_devices < 0) g_prof_enabled_devices = 0;
+      update_record_function_callback_locked();
+    }
+  }, py::arg("device") = -1, py::arg("enabled") = true);
+
+  m.def("profiler_is_enabled", [](int dev) -> bool {
+    const int d = resolve_dev(dev);
+    grt_context_t* ctx = find_context(d);
+    return ctx != nullptr && grt_profiler_is_enabled(ctx) != 0;
+  }, py::arg("device") = -1);
+
+  m.def("profiler_reset", [](int dev) {
+    const int d = resolve_dev(dev);
+    if (grt_context_t* ctx = find_context(d)) {
+      check_grt(grt_profiler_reset(ctx), "grt_profiler_reset");
+    }
+  }, py::arg("device") = -1);
+
+  m.def("profiler_scope_begin", [](int dev, const std::string& name, uint32_t category,
+                                   uint64_t flops, uint64_t hbm_bytes, uint64_t comm_bytes) -> uint64_t {
+    const int d = resolve_dev(dev);
+    grt_context_t* ctx = find_context(d);
+    if (!ctx || grt_profiler_is_enabled(ctx) == 0) return 0ull;
+    return grt_profiler_scope_begin(ctx, name.c_str(), category, flops, hbm_bytes, comm_bytes);
+  }, py::arg("device") = -1, py::arg("name") = "", py::arg("category") = 0u,
+     py::arg("flops") = 0ull, py::arg("hbm_bytes") = 0ull, py::arg("comm_bytes") = 0ull);
+
+  m.def("profiler_scope_end", [](int dev, uint64_t handle) {
+    if (handle == 0ull) return;
+    const int d = resolve_dev(dev);
+    if (grt_context_t* ctx = find_context(d)) {
+      grt_profiler_scope_end(ctx, handle);
+    }
+  }, py::arg("device") = -1, py::arg("handle") = 0ull);
+
+  m.def("profiler_export_json", [](int dev) -> std::string {
+    const int d = resolve_dev(dev);
+    grt_context_t* ctx = find_context(d);
+    if (!ctx) {
+      return "{\"summary\":{\"total_wall_ms\":0,\"device_active_ms\":0,\"host_bubble_ms\":0,\"bubble_pct\":0,\"total_dispatches\":0},\"categories\":[],\"scopes\":[],\"graph_replays\":{\"replays\":0,\"steps\":[]}}\n";
+    }
+    char* raw = nullptr;
+    check_grt(grt_profiler_export_json(ctx, &raw), "grt_profiler_export_json");
+    std::string out = raw ? std::string(raw) : std::string("{}");
+    grt_profiler_free_string(raw);
+    return out;
+  }, py::arg("device") = -1);
+
   register_comm_bindings(m);
 #else
+  m.def("profiler_set_enabled", [](int, bool) { throw_no_device("profiler_set_enabled"); }, py::arg("device") = -1, py::arg("enabled") = true);
+  m.def("profiler_is_enabled", [](int) -> bool { return false; }, py::arg("device") = -1);
+  m.def("profiler_reset", [](int) {}, py::arg("device") = -1);
+  m.def("profiler_scope_begin", [](int, const std::string&, uint32_t, uint64_t, uint64_t, uint64_t) -> uint64_t { return 0ull; },
+        py::arg("device") = -1, py::arg("name") = "", py::arg("category") = 0u,
+        py::arg("flops") = 0ull, py::arg("hbm_bytes") = 0ull, py::arg("comm_bytes") = 0ull);
+  m.def("profiler_scope_end", [](int, uint64_t) {}, py::arg("device") = -1, py::arg("handle") = 0ull);
+  m.def("profiler_export_json", [](int) -> std::string { return "{}"; }, py::arg("device") = -1);
   m.def("capture_begin", [](int) { throw_no_device("capture_begin"); }, py::arg("device") = -1);
   m.def("capture_mark_param", [](int, const at::Tensor&) -> std::tuple<uint64_t, uint64_t, uint32_t, int64_t> {
     throw_no_device("capture_mark_param");

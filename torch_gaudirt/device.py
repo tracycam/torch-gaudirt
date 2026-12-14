@@ -470,3 +470,6 @@ def manual_seed(seed: int) -> None:
 
 def manual_seed_all(seed: int) -> None:
     pass
+
+
+from . import profiler  # noqa: E402, F401

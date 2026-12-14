@@ -282,3 +282,48 @@ def test_gather_axis_block_3d_and_exact_i64_gate(module):
     st = _capture_stats(module, lambda: torch.gather(src, 1, idx_exp, out=out))
     assert st.num_tpc_ops == 1, f"Expected 1 TPC launch for 3D broadcast gather, got {st}"
 
+
+def test_hardware_profiler_eager_and_graph_bill_gate(module):
+    dev = f"gaudi:{module}"
+    a = torch.randn((512, 1024), dtype=torch.bfloat16).to(dev)
+    b = torch.randn((1024, 512), dtype=torch.bfloat16).to(dev)
+    c = torch.empty((512, 512), dtype=torch.bfloat16, device=dev)
+    torch.mm(a, b, out=c)
+    torch.gaudi.synchronize(module)
+
+    # Eager hardware timestamp bill
+    torch.gaudi.profiler.enable(module, reset_stats=True)
+    for _ in range(4):
+        with torch.gaudi.profiler.scope("bench::mm", category="mme", device=module):
+            torch.mm(a, b, out=c)
+    torch.gaudi.synchronize(module)
+    torch.gaudi.profiler.disable(module)
+    rep = torch.gaudi.profiler.summary(module)
+    s = rep["summary"]
+    assert s["total_dispatches"] >= 4
+    assert s["hw_timestamps_resolved"] == s["total_dispatches"]
+    assert s["device_active_ms"] > 0.0
+    assert s["total_wall_ms"] >= s["device_active_ms"] * 0.95
+    scopes = {o["name"]: o for o in rep["scopes"]}
+    assert "aten::mm" in scopes and scopes["aten::mm"]["self_hw_ms"] > 0.0
+    assert "bench::mm" in scopes and scopes["bench::mm"]["incl_hw_ms"] >= scopes["aten::mm"]["self_hw_ms"] * 0.99
+
+    # Captured graph replay hardware bill
+    with torch.gaudi.graph(module) as g:
+        torch.mm(a, b, out=c)
+    g.replay()
+    torch.gaudi.synchronize(module)
+    torch.gaudi.profiler.enable(module, reset_stats=True)
+    for _ in range(3):
+        g.replay()
+    torch.gaudi.synchronize(module)
+    torch.gaudi.profiler.disable(module)
+    rep_g = torch.gaudi.profiler.summary(module)
+    g.close()
+    sg = rep_g["summary"]
+    assert sg["total_dispatches"] >= 3
+    assert sg["hw_timestamps_resolved"] == sg["total_dispatches"]
+    assert sg["device_active_ms"] > 0.0
+    assert rep_g["graph_replays"]["replays"] == 3
+
+

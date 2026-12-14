@@ -51,6 +51,7 @@ from .comm import (  # noqa: E402
 )
 from .graph import GaudiGraph, GraphSlot, GraphStats  # noqa: E402
 from . import ops  # noqa: E402
+from . import profiler  # noqa: E402
 
 _REGISTERED = False
 
@@ -153,6 +154,7 @@ __all__ = [
     "memory_reserved",
     "moe_plan",
     "ops",
+    "profiler",
     "record_event",
     "register_comm_buffer",
     "reset_peak_memory_stats",
