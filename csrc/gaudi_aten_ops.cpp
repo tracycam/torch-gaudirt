@@ -936,6 +936,88 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
       outer_dims.push_back(d);
       outer_iters *= self.size(d);
     }
+
+    // General 24-core 0-LUT N-D strided-to-contiguous TPC copy: eliminates the 4096-slice
+    // EDMA wall for arbitrary large transposes/permutes/views (e.g. [8192, 8, 1024] gather).
+    if (outer_iters > 256 && dst.is_contiguous() &&
+        (eb == 1 || eb == 2 || eb == 4 || eb == 8 || eb == 16)) {
+      bool nonneg = true;
+      std::vector<int64_t> c_sz, c_st;
+      c_sz.reserve(static_cast<size_t>(ndim) + 1u);
+      c_st.reserve(static_cast<size_t>(ndim) + 1u);
+      for (int64_t d = 0; d < ndim; ++d) {
+        if (self.size(d) == 1) continue;
+        if (self.stride(d) < 0) {
+          nonneg = false;
+          break;
+        }
+        if (!c_sz.empty() && c_st.back() == self.stride(d) * self.size(d)) {
+          c_sz.back() *= self.size(d);
+          c_st.back() = self.stride(d);
+        } else {
+          c_sz.push_back(self.size(d));
+          c_st.push_back(self.stride(d));
+        }
+      }
+      if (c_sz.empty()) {
+        c_sz.push_back(1);
+        c_st.push_back(0);
+      }
+      const uint32_t copy_eb = (eb <= 4) ? static_cast<uint32_t>(eb) : 4u;
+      const int64_t word_mult = eb / static_cast<int64_t>(copy_eb);
+      if (word_mult > 1) {
+        for (int64_t& s : c_st) s *= word_mult;
+        if (c_st.back() == word_mult) {
+          c_sz.back() *= word_mult;
+          c_st.back() = 1;
+        } else {
+          c_sz.push_back(word_mult);
+          c_st.push_back(1);
+        }
+      }
+      const size_t src_span_b = compute_strided_span_bytes(self);
+      const int64_t total_words = dst.numel() * word_mult;
+      const int64_t src_span_words = static_cast<int64_t>(src_span_b) / static_cast<int64_t>(copy_eb);
+      bool fits_i32 = nonneg && c_sz.size() <= 6u &&
+                      total_words <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+                      src_span_words <= static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+      std::array<uint32_t, 6> sz32{};
+      std::array<uint32_t, 6> st32{};
+      for (size_t i = 0; fits_i32 && i < c_sz.size(); ++i) {
+        if (c_sz[i] > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+            c_st[i] > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+          fits_i32 = false;
+        } else {
+          sz32[i] = static_cast<uint32_t>(c_sz[i]);
+          st32[i] = static_cast<uint32_t>(c_st[i]);
+        }
+      }
+      if (fits_i32) {
+        const size_t dst_bytes = tensor_nbytes(dst);
+        if (self.storage().is_alias_of(dst.storage())) {
+          at::Tensor tmp = at::empty(dst.sizes(), dst.options());
+          const grt_addr_t ta = resolve_tensor_addr(dev, tmp);
+          gaudirt::ops::strided_copy_nd(
+              gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+              gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(ta),
+              copy_eb, static_cast<uint32_t>(c_sz.size()), sz32.data(), st32.data(),
+              static_cast<uint32_t>(src_span_words));
+          track_op(ctx, {{sa, src_span_b}}, {{ta, dst_bytes}});
+          gaudirt::capi::stream(ctx).edma_copy(
+              gaudirt::capi::to_addr_ref(da), gaudirt::capi::to_addr_ref(ta), dst_bytes);
+          track_op(ctx, {{ta, dst_bytes}}, {{da, dst_bytes}});
+        } else {
+          gaudirt::ops::strided_copy_nd(
+              gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+              gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(da),
+              copy_eb, static_cast<uint32_t>(c_sz.size()), sz32.data(), st32.data(),
+              static_cast<uint32_t>(src_span_words));
+          track_op(ctx, {{sa, src_span_b}}, {{da, dst_bytes}});
+        }
+        return dst;
+      }
+    }
+
     TORCH_CHECK(outer_iters <= 4096,
                 "gaudi::_copy_from: non-contiguous strided copy requires ", outer_iters,
                 " EDMA slices (max 4096); src strides=", self.strides(),
