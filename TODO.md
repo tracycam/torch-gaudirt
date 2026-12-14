@@ -30,6 +30,7 @@
 
 | 步骤编号与内容 | 预期目标与判据 | 完成情况 | Commit ID | 实际效果（实测数据与代价） |
 | :--- | :--- | :---: | :---: | :--- |
-| A3 Host PMMU 大页观测与 2 MiB 对齐注册 | 暴露 `host_mapping_is_hugepage`（映射自 `grt_host_mapping_is_hugepage`）与 2 MiB 对齐验证，闭环设备侧大页观测 | [~] | 25aaee2 | 已打通 `grt_host_mapping_is_hugepage` → `gaudi_runtime` → `gaudi_pybind` → `torch.gaudi.host_mapping_is_hugepage`。纯主机 `_C.so` 构建与 `test_host_unit.py` 4/4 通过，`TORCH_GAUDIRT_WITH_DEVICE=1` C++ 语法零警告；待真机重编验证 PMMU 映射 |
+| A3 Host PMMU 大页观测与 2 MiB 对齐注册 | 暴露 `host_mapping_is_hugepage`（映射自 `grt_host_mapping_is_hugepage`）与 2 MiB 对齐验证，闭环设备侧大页观测 | [x] | 25aaee2、6465d23 | Mod 4 真机实测 45.73 GiB 非 2 MiB 整倍主机表（`186,000,019` 行）：基址 2 MiB 对齐、Linux THP 46830/46830 MiB (100%)、Gaudi2 PMMU `0xfff0800000000000`（`host_mapping_is_hugepage=True`），首/中/末行 TPC 直读逐位一致；同步更新 `test_rebind_index_output_unaligned` 对齐契约用例，CTest 1/1、Mod 4 pytest 54/54 全过 |
+| A4 通用 ATen 覆盖与跨步/广播/GEMM 布局收敛 | 补齐 `softplus`、位移与标量位运算、`round`/`sign`、OCP `float8_e4m3fn` 转换、`im2col`、`index_copy_`、设备侧 `searchsorted`、布尔掩码 `index_put_`、任意跨步 GEMM 布局归一、O(1) 非连续/中维广播与 `strided_copy_nd` 下沉 | [x] | 71d0aea、9383025、cec7f76、7c80e19、83c2c06、594528d、5a43074 | 全部新增算子均在 Mod 4 真机与 CPU 参考逐位/ULP 对拍通过；彻底消除大张量广播与大外层转置（如 `8112×1014×8`）的 4096-slice EDMA 上限；CTest 1/1、Mod 4 pytest 54/54 全过 |
 | B2 单图 Fork-Join 通信计算重叠 | 通过标准 `torch.gaudi.Stream` / `Event` 与 `ProcessGroupGaudi` 贯通底层 Fork-Join 单图并发 | [ ] | — | 规划中 |
 | C2 轻量 FX → VLIW 融合前端与 `complex64` | 将纯 elementwise / row-reduce 子图自动下沉到 `PointwiseBuilder` / `RowReduceBuilder`，补齐 `complex64` 实虚视图 | [ ] | — | 规划中 |
