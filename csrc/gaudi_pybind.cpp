@@ -496,11 +496,21 @@ PYBIND11_MODULE(_C, m) {
 
 #if TORCH_GAUDIRT_WITH_DEVICE
   // Outer single-graph capture & replay over libgaudirt_c.so
-  m.def("capture_begin", [](int dev) {
+  m.def("graph_pool_handle", []() -> uint64_t {
+    return create_graph_pool_handle();
+  });
+
+  m.def("capture_begin", [](int dev, uint64_t pool_id) {
     const int d = resolve_dev(dev);
     clear_capture_params(d);
     check_grt(grt_capture_begin(get_context(d)), "grt_capture_begin");
-  }, py::arg("device") = -1);
+    try {
+      begin_capture_mem_pool(d, pool_id);
+    } catch (...) {
+      (void)grt_capture_abort(get_context(d));
+      throw;
+    }
+  }, py::arg("device") = -1, py::arg("pool_id") = 0ull);
 
   m.def("capture_mark_param", [](int dev, const at::Tensor& proto) -> std::tuple<uint64_t, uint64_t, uint32_t, int64_t> {
     const int d = resolve_dev(dev);
@@ -510,6 +520,7 @@ PYBIND11_MODULE(_C, m) {
 
   m.def("capture_end", [](int dev) -> uint64_t {
     const int d = resolve_dev(dev);
+    end_capture_mem_pool(d);
     grt_graph_t* g = nullptr;
     const int32_t rc = grt_capture_end(get_context(d), &g);
     clear_capture_params(d);
@@ -519,6 +530,7 @@ PYBIND11_MODULE(_C, m) {
 
   m.def("capture_abort", [](int dev) {
     const int d = resolve_dev(dev);
+    end_capture_mem_pool(d);
     clear_capture_params(d);
     if (grt_context_t* ctx = find_context(d)) {
       grt_capture_abort(ctx);
@@ -643,7 +655,11 @@ PYBIND11_MODULE(_C, m) {
         py::arg("flops") = 0ull, py::arg("hbm_bytes") = 0ull, py::arg("comm_bytes") = 0ull);
   m.def("profiler_scope_end", [](int, uint64_t) {}, py::arg("device") = -1, py::arg("handle") = 0ull);
   m.def("profiler_export_json", [](int) -> std::string { return "{}"; }, py::arg("device") = -1);
-  m.def("capture_begin", [](int) { throw_no_device("capture_begin"); }, py::arg("device") = -1);
+  m.def("graph_pool_handle", []() -> uint64_t {
+    static std::atomic<uint64_t> host_pool_id{1ull};
+    return host_pool_id.fetch_add(1ull, std::memory_order_relaxed);
+  });
+  m.def("capture_begin", [](int, uint64_t) { throw_no_device("capture_begin"); }, py::arg("device") = -1, py::arg("pool_id") = 0ull);
   m.def("capture_mark_param", [](int, const at::Tensor&) -> std::tuple<uint64_t, uint64_t, uint32_t, int64_t> {
     throw_no_device("capture_mark_param");
   });

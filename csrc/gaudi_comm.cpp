@@ -598,15 +598,18 @@ class ProcessGroupGaudi final : public c10d::Backend {
       at::Tensor& outputBuffer,
       at::Tensor& inputBuffer,
       const c10d::ReduceScatterOptions& opts = c10d::ReduceScatterOptions()) override {
-    TORCH_CHECK(opts.reduceOp == c10d::ReduceOp::SUM,
-                "ProcessGroupGaudi::reduce_scatter: only ReduceOp.SUM is currently supported");
+    TORCH_CHECK(opts.reduceOp == c10d::ReduceOp::SUM ||
+                    opts.reduceOp == c10d::ReduceOp::AVG ||
+                    opts.reduceOp == c10d::ReduceOp::MIN ||
+                    opts.reduceOp == c10d::ReduceOp::MAX ||
+                    opts.reduceOp == c10d::ReduceOp::PRODUCT,
+                "ProcessGroupGaudi::reduce_scatter: unsupported ReduceOp");
     require_gaudi_device(inputBuffer, "ProcessGroupGaudi::reduce_scatter input", state_->device_idx);
     require_gaudi_device(outputBuffer, "ProcessGroupGaudi::reduce_scatter output", state_->device_idx);
     TORCH_CHECK(inputBuffer.is_contiguous() && outputBuffer.is_contiguous(),
                 "ProcessGroupGaudi::reduce_scatter: contiguous tensors required");
-    TORCH_CHECK(inputBuffer.scalar_type() == at::kBFloat16 &&
-                    outputBuffer.scalar_type() == at::kBFloat16,
-                "ProcessGroupGaudi::reduce_scatter: currently supports bfloat16 tensors only");
+    TORCH_CHECK(inputBuffer.scalar_type() == outputBuffer.scalar_type(),
+                "ProcessGroupGaudi::reduce_scatter: input/output dtype mismatch");
     TORCH_CHECK(inputBuffer.numel() == outputBuffer.numel() * static_cast<int64_t>(size_),
                 "ProcessGroupGaudi::reduce_scatter: input numel must equal world_size * output numel");
     grt_context_t* ctx = get_context(state_->device_idx);
@@ -623,16 +626,48 @@ class ProcessGroupGaudi final : public c10d::Backend {
     }
     grt_comm_t* comm = require_comm();
     ScopedProfScope prof_guard(ctx, "comm::reduce_scatter", GRT_PROF_COMM, 0u, 0u, tensor_nbytes(inputBuffer));
-    const size_t recv_count = static_cast<size_t>(outputBuffer.numel());
+    const int64_t recv_count_i64 = outputBuffer.numel();
+    const size_t recv_count = static_cast<size_t>(recv_count_i64);
     const grt_addr_t sa = resolve_tensor_addr(state_->device_idx, inputBuffer);
-    const grt_addr_t ra = resolve_tensor_addr(state_->device_idx, outputBuffer);
+    if (inputBuffer.scalar_type() == at::kBFloat16 && opts.reduceOp == c10d::ReduceOp::SUM) {
+      const grt_addr_t ra = resolve_tensor_addr(state_->device_idx, outputBuffer);
+      if (capturing) {
+        if (sa.patch_id == 0u) pin_addr_for_capture(state_->device_idx, sa.addr);
+        if (ra.patch_id == 0u) pin_addr_for_capture(state_->device_idx, ra.addr);
+      }
+      check_grt(grt_comm_reduce_scatter_bf16_sum(comm, ctx, sa, ra, recv_count, 0u),
+                "ProcessGroupGaudi::reduce_scatter");
+      return make_work(ctx, capturing, {outputBuffer}, c10d::OpType::_REDUCE_SCATTER_BASE);
+    }
+    // Generic dtype / ReduceOp path: all-to-all sends only each peer's destination slice
+    // (optimal P * recv_count wire bytes, zero aliasing hazard with in-place sub-slices).
+    const auto [dt, mult] =
+        to_comm_dtype_and_mult(inputBuffer.scalar_type(), "ProcessGroupGaudi::reduce_scatter");
+    at::Tensor recv_all = at::empty({static_cast<int64_t>(size_), recv_count_i64}, inputBuffer.options());
+    const grt_addr_t ga = resolve_tensor_addr(state_->device_idx, recv_all);
     if (capturing) {
       if (sa.patch_id == 0u) pin_addr_for_capture(state_->device_idx, sa.addr);
-      if (ra.patch_id == 0u) pin_addr_for_capture(state_->device_idx, ra.addr);
+      if (ga.patch_id == 0u) pin_addr_for_capture(state_->device_idx, ga.addr);
     }
-
-    check_grt(grt_comm_reduce_scatter_bf16_sum(comm, ctx, sa, ra, recv_count, 0u),
-              "ProcessGroupGaudi::reduce_scatter");
+    check_grt(grt_comm_all_to_all(comm, ctx, sa, ga, recv_count * mult, dt),
+              "ProcessGroupGaudi::reduce_scatter(all_to_all)");
+    at::Tensor acc = recv_all.select(0, 0).clone();
+    for (int r = 1; r < size_; ++r) {
+      at::Tensor peer = recv_all.select(0, r);
+      if (opts.reduceOp == c10d::ReduceOp::SUM || opts.reduceOp == c10d::ReduceOp::AVG) {
+        acc.add_(peer);
+      } else if (opts.reduceOp == c10d::ReduceOp::MIN) {
+        acc = at::minimum(acc, peer);
+      } else if (opts.reduceOp == c10d::ReduceOp::MAX) {
+        acc = at::maximum(acc, peer);
+      } else if (opts.reduceOp == c10d::ReduceOp::PRODUCT) {
+        acc.mul_(peer);
+      }
+    }
+    if (opts.reduceOp == c10d::ReduceOp::AVG) {
+      acc.div_(static_cast<double>(size_));
+    }
+    outputBuffer.view({recv_count_i64}).copy_(acc);
     return make_work(ctx, capturing, {outputBuffer}, c10d::OpType::_REDUCE_SCATTER_BASE);
   }
 

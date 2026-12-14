@@ -38,8 +38,9 @@ class GaudiGraph:
     Gaudi2 `GraphExec` with optional zero-copy PatchSlot hot-patching.
     """
 
-    def __init__(self, device_idx: int) -> None:
+    def __init__(self, device_idx: int, pool: Optional[int] = None) -> None:
         self._device_idx = int(device_idx)
+        self._pool_id: int = int(pool) if pool is not None else 0
         self._handle: int = 0
         self._capturing: bool = False
         self._stats: Optional[GraphStats] = None
@@ -68,7 +69,7 @@ class GaudiGraph:
     def __enter__(self) -> "GaudiGraph":
         if self._handle != 0:
             raise RuntimeError("GaudiGraph has already been captured")
-        _C.capture_begin(self._device_idx)
+        _C.capture_begin(self._device_idx, self._pool_id)
         self._capturing = True
         return self
 

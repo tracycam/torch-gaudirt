@@ -407,4 +407,75 @@ def test_weighted_relu_reduce_and_radix_topk_gate(module):
             assert torch.equal(vg.cpu()[nn], ev[nn])
 
 
+def test_graph_pool_handle_shared_memory_reuse_gate(module):
+    dev = f"gaudi:{module}"
+    torch.gaudi.empty_cache(module)
+    x = torch.randn((512, 1024), dtype=torch.bfloat16).to(dev)
+    w = (torch.randn((1024, 1024), dtype=torch.bfloat16) * 0.02).to(dev)
+    # Warmup eager once before measuring graph pool overhead
+    _ = torch.mm(x, w)
+    torch.gaudi.synchronize(module)
+    torch.gaudi.empty_cache(module)
+    base_res = torch.gaudi.memory_reserved(module)
+
+    pool = torch.gaudi.graph_pool_handle()
+    graphs = []
+    outs = []
+    for k in range(6):
+        with torch.gaudi.graph(module, pool=pool) as g:
+            h = x
+            # 16 sequential temporaries of 1 MiB each -> must reuse inside the graph AND across all 6 graphs!
+            for _ in range(16):
+                h = torch.mm(h, w)
+            out = h + float(k + 1)
+        graphs.append(g)
+        outs.append(out)
+
+    peak_delta_mb = (torch.gaudi.memory_reserved(module) - base_res) / (1024 * 1024)
+    # Without pool reuse: 6 graphs * 17 * 1 MiB = 102+ MiB. With pool reuse: 6 outputs (6 MiB) + ~2 MiB scratch < 24 MiB!
+    assert peak_delta_mb < 24.0, f"graph_pool_handle failed to reuse temporaries: delta={peak_delta_mb:.1f} MiB"
+
+    # Verify numerical exactness across interleaved replays of all 6 graphs sharing the same pool.
+    ref_h = x.clone()
+    for _ in range(16):
+        ref_h = torch.mm(ref_h, w)
+    ref_cpu = ref_h.cpu()
+    for k, (g, out) in enumerate(zip(graphs, outs)):
+        g.replay()
+        torch.gaudi.synchronize(module)
+        assert torch.allclose(out.cpu(), ref_cpu + float(k + 1), atol=1e-2, rtol=1e-2)
+    for g in graphs:
+        g.close()
+    outs.clear()
+    torch.gaudi.empty_cache(module)
+
+    # Multi-dimensional integer index_put_ (`out[2d_rows, 2d_cols] = 2d_vals` and `out[2d_idx] = 2d_vals`)
+    dst = torch.full((16, 136), -1, dtype=torch.int32)
+    rows = torch.arange(16, dtype=torch.int64).view(16, 1).expand(16, 5)
+    cols = torch.arange(5, dtype=torch.int32).view(1, 5) + torch.arange(16, dtype=torch.int32).view(16, 1) * 4
+    vals = torch.arange(80, dtype=torch.int32).view(16, 5)
+    dst_g = dst.to(dev)
+    dst_g[rows.to(dev), cols.to(dev)] = vals.to(dev)
+    dst[rows, cols] = vals
+    assert torch.equal(dst_g.cpu(), dst)
+
+    # log1p, expm1, cumprod (bool/int/float), and strided embedding indices
+    xf = torch.tensor([-0.9, -1e-6, 0.0, 1e-6, 0.5, 3.0], dtype=torch.float32)
+    torch.testing.assert_close(torch.log1p(xf.to(dev)).cpu(), torch.log1p(xf), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(torch.expm1(xf.to(dev)).cpu(), torch.expm1(xf), atol=1e-6, rtol=1e-6)
+    mb = torch.tensor([[True, True, False, True], [True, True, True, True]], dtype=torch.bool)
+    assert torch.equal(mb.to(dev).cumprod(-1).cpu(), mb.cumprod(-1))
+    mi = torch.tensor([[2, 3, 4, 5], [1, 0, 2, 3]], dtype=torch.int32)
+    assert torch.equal(mi.to(dev).cumprod(-1).cpu(), mi.cumprod(-1))
+    emb_w = torch.randn((32, 64), dtype=torch.bfloat16)
+    strided_idx = torch.arange(16, dtype=torch.int64).view(4, 4)[:, 0]
+    assert torch.equal(
+        torch.nn.functional.embedding(strided_idx.to(dev), emb_w.to(dev)).cpu(),
+        torch.nn.functional.embedding(strided_idx, emb_w),
+    )
+
+
+
+
+
 

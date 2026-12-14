@@ -4410,8 +4410,12 @@ at::Tensor& gaudi_index_put_impl_(at::Tensor& self,
         return self;
       }
 
-      std::vector<int64_t> expected_sz = {flat_idx.numel()};
-      for (int64_t d = 1; d < self.dim(); ++d) expected_sz.push_back(self.size(d));
+      std::vector<int64_t> expected_sz(idx_t.sizes().begin(), idx_t.sizes().end());
+      std::vector<int64_t> flat_val_sz = {flat_idx.numel()};
+      for (int64_t d = 1; d < self.dim(); ++d) {
+        expected_sz.push_back(self.size(d));
+        flat_val_sz.push_back(self.size(d));
+      }
       at::Tensor val_dev = (values.device().type() == kGaudiDeviceType)
                                ? values
                                : values.to(self.device(), self.scalar_type());
@@ -4419,8 +4423,8 @@ at::Tensor& gaudi_index_put_impl_(at::Tensor& self,
         val_dev = gaudi_cast_same_device(val_dev, self.scalar_type());
       }
       at::Tensor val_c = (values.numel() == 1 && values.device().is_cpu())
-                             ? at::empty(expected_sz, self.options()).fill_(values.item())
-                             : val_dev.expand(expected_sz).contiguous();
+                             ? at::empty(flat_val_sz, self.options()).fill_(values.item())
+                             : val_dev.expand(expected_sz).contiguous().view(flat_val_sz);
       launch_row_scatter_tensor(dev, val_c, flat_idx, self, /*fill_zero=*/false);
       return self;
     }
@@ -4522,10 +4526,12 @@ at::Tensor& gaudi_index_put_impl_(at::Tensor& self,
     at::Tensor flat_idx = gaudi_add_tensor(
         gaudi_mul_scalar(i0, at::Scalar(self.size(1))), i1, at::Scalar(1));
     std::vector<int64_t> flat_dst_sz = {self.size(0) * self.size(1)};
-    std::vector<int64_t> expected_sz = {flat_idx.numel()};
+    std::vector<int64_t> expected_sz(bsz.begin(), bsz.end());
+    std::vector<int64_t> flat_val_sz = {flat_idx.numel()};
     for (int64_t d = 2; d < self.dim(); ++d) {
       flat_dst_sz.push_back(self.size(d));
       expected_sz.push_back(self.size(d));
+      flat_val_sz.push_back(self.size(d));
     }
     at::Tensor flat_dst = self.view(flat_dst_sz);
     if (values.numel() == 1 && values.device().is_cpu() && values.item<double>() == 0.0) {
@@ -4539,8 +4545,8 @@ at::Tensor& gaudi_index_put_impl_(at::Tensor& self,
       val_dev = gaudi_cast_same_device(val_dev, self.scalar_type());
     }
     at::Tensor val_c = (values.numel() == 1 && values.device().is_cpu())
-                           ? at::empty(expected_sz, self.options()).fill_(values.item())
-                           : val_dev.expand(expected_sz).contiguous();
+                           ? at::empty(flat_val_sz, self.options()).fill_(values.item())
+                           : val_dev.expand(expected_sz).contiguous().view(flat_val_sz);
     launch_row_scatter_tensor(dev, val_c, flat_idx, flat_dst, /*fill_zero=*/false);
     return self;
   }
@@ -5184,6 +5190,133 @@ at::Tensor gaudi_cumsum(const at::Tensor& self, int64_t dim, std::optional<at::S
           : self.scalar_type());
   at::Tensor out = at::empty(self.sizes(), self.options().dtype(out_st));
   return gaudi_cumsum_out(self, dim, out_st, out);
+}
+
+at::Tensor& gaudi_log1p_out(const at::Tensor& self, at::Tensor& out) {
+  const int dev = require_gaudi_device(self, "gaudi::log1p");
+  require_gaudi_device(out, "gaudi::log1p out", dev);
+  if (out.sizes() != self.sizes()) out.resize_(self.sizes());
+  if (self.numel() == 0) return out;
+  at::Tensor x = (self.scalar_type() == at::kFloat)
+                     ? (self.is_contiguous() ? self : self.contiguous())
+                     : gaudi_cast_same_device(self, at::kFloat);
+  at::Tensor u = gaudi_add_scalar(x, at::Scalar(1.0), at::Scalar(1));
+  at::Tensor d = gaudi_sub_scalar(u, at::Scalar(1.0), at::Scalar(1));
+  at::Tensor is_zero = gaudi_eq_scalar(d, at::Scalar(0.0));
+  at::Tensor safe_d = gaudi_where_self(is_zero, at::full_like(d, 1.0), d);
+  at::Tensor ratio = gaudi_div_tensor(x, safe_d);
+  at::Tensor log_u = gaudi_log(u);
+  at::Tensor res = gaudi_where_self(is_zero, x, gaudi_mul_tensor(log_u, ratio));
+  if (out.scalar_type() != at::kFloat) {
+    res = gaudi_cast_same_device(res, out.scalar_type());
+  }
+  gaudi_copy_from(res, out, false);
+  return out;
+}
+
+at::Tensor gaudi_log1p(const at::Tensor& self) {
+  at::ScalarType st = at::isFloatingType(self.scalar_type()) ? self.scalar_type() : at::kFloat;
+  at::Tensor out = at::empty(self.sizes(), self.options().dtype(st));
+  return gaudi_log1p_out(self, out);
+}
+
+at::Tensor& gaudi_log1p_inplace(at::Tensor& self) {
+  return gaudi_log1p_out(self, self);
+}
+
+at::Tensor& gaudi_expm1_out(const at::Tensor& self, at::Tensor& out) {
+  const int dev = require_gaudi_device(self, "gaudi::expm1");
+  require_gaudi_device(out, "gaudi::expm1 out", dev);
+  if (out.sizes() != self.sizes()) out.resize_(self.sizes());
+  if (self.numel() == 0) return out;
+  at::Tensor x = (self.scalar_type() == at::kFloat)
+                     ? (self.is_contiguous() ? self : self.contiguous())
+                     : gaudi_cast_same_device(self, at::kFloat);
+  at::Tensor ax = gaudi_abs(x);
+  at::Tensor small = gaudi_lt_scalar(ax, at::Scalar(1e-3));
+  at::Tensor t1 = gaudi_add_scalar(gaudi_mul_scalar(x, at::Scalar(1.0 / 6.0)), at::Scalar(0.5), at::Scalar(1));
+  at::Tensor t2 = gaudi_add_scalar(gaudi_mul_tensor(x, t1), at::Scalar(1.0), at::Scalar(1));
+  at::Tensor poly = gaudi_mul_tensor(x, t2);
+  at::Tensor exact = gaudi_sub_scalar(gaudi_exp(x), at::Scalar(1.0), at::Scalar(1));
+  at::Tensor res = gaudi_where_self(small, poly, exact);
+  if (out.scalar_type() != at::kFloat) {
+    res = gaudi_cast_same_device(res, out.scalar_type());
+  }
+  gaudi_copy_from(res, out, false);
+  return out;
+}
+
+at::Tensor gaudi_expm1(const at::Tensor& self) {
+  at::ScalarType st = at::isFloatingType(self.scalar_type()) ? self.scalar_type() : at::kFloat;
+  at::Tensor out = at::empty(self.sizes(), self.options().dtype(st));
+  return gaudi_expm1_out(self, out);
+}
+
+at::Tensor& gaudi_expm1_inplace(at::Tensor& self) {
+  return gaudi_expm1_out(self, self);
+}
+
+at::Tensor& gaudi_cumprod_out(const at::Tensor& self, int64_t dim,
+                              std::optional<at::ScalarType> dtype_opt, at::Tensor& out) {
+  const int dev = require_gaudi_device(self, "gaudi::cumprod");
+  require_gaudi_device(out, "gaudi::cumprod out", dev);
+  const int64_t ndim = self.dim();
+  const int64_t d = (ndim == 0) ? 0 : ((dim < 0) ? (dim + ndim) : dim);
+  TORCH_CHECK(ndim == 0 || (d >= 0 && d < ndim), "gaudi::cumprod: dim out of range");
+  if (out.sizes() != self.sizes()) out.resize_(self.sizes());
+  if (self.numel() == 0) return out;
+  if (ndim == 0 || self.size(d) == 1) {
+    at::ScalarType target_st = dtype_opt.value_or(out.scalar_type());
+    at::Tensor src = (self.scalar_type() == target_st) ? self : gaudi_cast_same_device(self, target_st);
+    gaudi_copy_from(src, out, false);
+    return out;
+  }
+
+  const at::ScalarType target_st = dtype_opt.value_or(out.scalar_type());
+  at::Tensor work_in = (d == ndim - 1) ? self : self.transpose(d, ndim - 1);
+  const int64_t L = work_in.size(ndim - 1);
+  const int64_t rows = work_in.numel() / L;
+
+  // O(1)-launch exact prefix-AND fast path for boolean tensors via native cumsum_last_dim.
+  if (work_in.scalar_type() == at::kBool) {
+    at::Tensor inv_i32 = gaudi_cast_same_device(gaudi_logical_not(work_in.contiguous()), at::kInt);
+    at::Tensor cs = at::empty(inv_i32.sizes(), inv_i32.options());
+    gaudi_cumsum_out(inv_i32, ndim - 1, at::kInt, cs);
+    at::Tensor pref_bool = gaudi_eq_scalar(cs, at::Scalar(0));
+    at::Tensor res = (target_st == at::kBool) ? pref_bool : gaudi_cast_same_device(pref_bool, target_st);
+    if (d != ndim - 1) res = res.transpose(d, ndim - 1);
+    gaudi_copy_from(res, out, false);
+    return out;
+  }
+
+  at::ScalarType compute_st = (target_st == at::kHalf) ? at::kFloat : target_st;
+  at::Tensor cur = (work_in.scalar_type() == compute_st)
+                       ? work_in.contiguous().view({rows, L})
+                       : gaudi_cast_same_device(work_in.contiguous(), compute_st).view({rows, L});
+  for (int64_t stride = 1; stride < L; stride <<= 1) {
+    at::Tensor nxt = gaudi_clone(cur, at::MemoryFormat::Contiguous);
+    at::Tensor prod = gaudi_mul_tensor(
+        cur.narrow(1, stride, L - stride), cur.narrow(1, 0, L - stride));
+    gaudi_copy_from(prod, nxt.narrow(1, stride, L - stride), false);
+    cur = std::move(nxt);
+  }
+  at::Tensor res = cur.view(work_in.sizes());
+  if (compute_st != target_st) {
+    res = gaudi_cast_same_device(res, target_st);
+  }
+  if (d != ndim - 1) res = res.transpose(d, ndim - 1);
+  gaudi_copy_from(res, out, false);
+  return out;
+}
+
+at::Tensor gaudi_cumprod(const at::Tensor& self, int64_t dim, std::optional<at::ScalarType> dtype_opt) {
+  at::ScalarType out_st = dtype_opt.value_or(
+      (self.scalar_type() == at::kBool || self.scalar_type() == at::kByte ||
+       self.scalar_type() == at::kInt)
+          ? at::kLong
+          : self.scalar_type());
+  at::Tensor out = at::empty(self.sizes(), self.options().dtype(out_st));
+  return gaudi_cumprod_out(self, dim, out_st, out);
 }
 
 void gaudi_cummax_helper(const at::Tensor& self, at::Tensor& values, at::Tensor& indices, int64_t dim) {
@@ -6008,23 +6141,23 @@ at::Tensor gaudi_embedding(const at::Tensor& weight,
               "gaudi::embedding: weight must be contiguous 2D [vocab, hidden]");
   TORCH_CHECK(weight.scalar_type() == at::kBFloat16,
               "gaudi::embedding: weight must be bfloat16");
-  TORCH_CHECK(indices.is_contiguous() &&
-                  (indices.scalar_type() == at::kInt || indices.scalar_type() == at::kLong),
-              "gaudi::embedding: indices must be contiguous int32 or int64");
+  TORCH_CHECK(indices.scalar_type() == at::kInt || indices.scalar_type() == at::kLong,
+              "gaudi::embedding: indices must be int32 or int64");
+  at::Tensor idx_c = indices.is_contiguous() ? indices : indices.contiguous();
 
-  std::vector<int64_t> out_sizes(indices.sizes().begin(), indices.sizes().end());
+  std::vector<int64_t> out_sizes(idx_c.sizes().begin(), idx_c.sizes().end());
   out_sizes.push_back(weight.size(1));
   at::Tensor out = at::empty(out_sizes, weight.options());
-  const int64_t num_tokens = indices.numel();
+  const int64_t num_tokens = idx_c.numel();
   if (num_tokens == 0) return out;
 
   const uint32_t vocab_size = static_cast<uint32_t>(weight.size(0));
   const uint32_t hidden_dim = static_cast<uint32_t>(weight.size(1));
-  const bool is_i64 = (indices.scalar_type() == at::kLong);
+  const bool is_i64 = (idx_c.scalar_type() == at::kLong);
 
   ScopedContext ctx(dev);
   const grt_addr_t wa = resolve_tensor_addr(dev, weight);
-  const grt_addr_t ia = resolve_tensor_addr(dev, indices);
+  const grt_addr_t ia = resolve_tensor_addr(dev, idx_c);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
 
   gaudirt::ops::embedding(
@@ -6033,7 +6166,7 @@ at::Tensor gaudi_embedding(const at::Tensor& weight,
       gaudirt::capi::to_addr_ref(ia),
       gaudirt::capi::to_addr_ref(oa),
       static_cast<uint32_t>(num_tokens), vocab_size, hidden_dim, is_i64);
-  track_op(ctx, {{wa, tensor_nbytes(weight)}, {ia, tensor_nbytes(indices)}},
+  track_op(ctx, {{wa, tensor_nbytes(weight)}, {ia, tensor_nbytes(idx_c)}},
            {{oa, tensor_nbytes(out)}});
   return out;
 }
@@ -6390,9 +6523,15 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("exp", TORCH_FN(gaudi_exp));
   m.impl("exp.out", TORCH_FN(gaudi_exp_out));
   m.impl("exp_", TORCH_FN(gaudi_exp_inplace));
+  m.impl("expm1", TORCH_FN(gaudi_expm1));
+  m.impl("expm1.out", TORCH_FN(gaudi_expm1_out));
+  m.impl("expm1_", TORCH_FN(gaudi_expm1_inplace));
   m.impl("log", TORCH_FN(gaudi_log));
   m.impl("log.out", TORCH_FN(gaudi_log_out));
   m.impl("log_", TORCH_FN(gaudi_log_inplace));
+  m.impl("log1p", TORCH_FN(gaudi_log1p));
+  m.impl("log1p.out", TORCH_FN(gaudi_log1p_out));
+  m.impl("log1p_", TORCH_FN(gaudi_log1p_inplace));
   m.impl("reciprocal", TORCH_FN(gaudi_reciprocal));
   m.impl("reciprocal.out", TORCH_FN(gaudi_reciprocal_out));
   m.impl("reciprocal_", TORCH_FN(gaudi_reciprocal_inplace));
@@ -6543,6 +6682,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("scatter.value", TORCH_FN(gaudi_scatter_value));
   m.impl("cumsum", TORCH_FN(gaudi_cumsum));
   m.impl("cumsum.out", TORCH_FN(gaudi_cumsum_out));
+  m.impl("cumprod", TORCH_FN(gaudi_cumprod));
+  m.impl("cumprod.out", TORCH_FN(gaudi_cumprod_out));
   m.impl("_cummax_helper", TORCH_FN(gaudi_cummax_helper));
   m.impl("flip", TORCH_FN(gaudi_flip));
   m.impl("flip.out", TORCH_FN(gaudi_flip_out));

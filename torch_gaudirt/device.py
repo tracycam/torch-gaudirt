@@ -380,9 +380,17 @@ def moe_plan(
     )
 
 
-def graph(device: Optional[Union[int, str, torch.device]] = None) -> GaudiGraph:
+def graph_pool_handle() -> int:
+    """Return a private capture-pool handle shared across non-overlapping `torch.gaudi.graph` captures."""
+    return int(_C.graph_pool_handle())
+
+
+def graph(
+    device: Optional[Union[int, str, torch.device]] = None,
+    pool: Optional[int] = None,
+) -> GaudiGraph:
     """Return a composable single-graph Stream Capture context manager (`with torch.gaudi.graph() as g:`)."""
-    return GaudiGraph(_normalize_device_index(device))
+    return GaudiGraph(_normalize_device_index(device), pool=pool)
 
 
 def record_event(device: Optional[Union[int, str, torch.device]] = None) -> GaudiEvent:

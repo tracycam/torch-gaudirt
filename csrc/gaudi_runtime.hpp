@@ -90,6 +90,13 @@ void acquire_patch_pin(int device_idx,
 grt_addr_t register_capture_param(int device_idx, const at::Tensor& proto);
 void clear_capture_params(int device_idx);
 
+// Private capture-scoped HBM pool (mirrors PyTorch `graph_pool_handle`): temporaries freed
+// during capture return to the graph pool for intra-graph reuse and cross-graph reuse across
+// non-overlapping graphs sharing the same pool handle, while remaining isolated from eager.
+uint64_t create_graph_pool_handle();
+void begin_capture_mem_pool(int device_idx, uint64_t pool_id);
+void end_capture_mem_pool(int device_idx);
+
 // Resolves a Gaudi tensor's current `data_ptr()` to either a registered PatchSlot+offset
 // (during active capture) or a fixed `grt_addr_t`.
 grt_addr_t resolve_tensor_addr(int device_idx, const at::Tensor& t);
