@@ -1633,6 +1633,21 @@ at::Tensor& launch_gaudi_bool_unary_out(const at::Tensor& self, at::Tensor& out,
   }
 
   const auto dt = to_gaudirt_dtype(src.scalar_type(), tag);
+  // Fast native 256B-SIMD path for bool/uint8 logical_not / bitwise_not (zero FP32 unpack/pack!).
+  if (kind == BoolPredUnary::LogicalNot &&
+      (src.scalar_type() == at::kBool || src.scalar_type() == at::kByte) &&
+      src.numel() <= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+    ScopedContext ctx(dev);
+    const grt_addr_t xa = resolve_tensor_addr(dev, src);
+    const grt_addr_t oa = resolve_tensor_addr(dev, out);
+    gaudirt::ops::byte_logic_1d(
+        gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+        gaudirt::capi::to_addr_ref(xa), gaudirt::AddrRef{}, gaudirt::capi::to_addr_ref(oa),
+        static_cast<uint32_t>(src.numel()), gaudirt::ops::ByteLogicOp::BoolNot);
+    track_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    return out;
+  }
+
   uint32_t rows = 0u, cols = 0u;
   flatten_2d_shape(src, rows, cols);
   const std::string key = std::string("aten_bu_") + tag + "_" + aten_dt_tag(dt);
@@ -2154,6 +2169,46 @@ at::Tensor& launch_gaudi_binary_out(const at::Tensor& self, const at::Tensor& ot
     rhs_bc = gaudirt::ops::Broadcast::Full2D;
   }
 
+  // Fast native 256B-SIMD path for bool/uint8 LogicalOr & LogicalAnd (Full2D and RowVec broadcast).
+  if ((kind == BinaryKind::LogicalOr || kind == BinaryKind::LogicalAnd) &&
+      (a_c.scalar_type() == at::kBool || a_c.scalar_type() == at::kByte) &&
+      (b_c.scalar_type() == at::kBool || b_c.scalar_type() == at::kByte) &&
+      out.scalar_type() == at::kBool &&
+      out.numel() <= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+    const auto bop = (kind == BinaryKind::LogicalOr)
+        ? gaudirt::ops::ByteLogicOp::BoolOr
+        : gaudirt::ops::ByteLogicOp::BoolAnd;
+    if (lhs_bc == gaudirt::ops::Broadcast::Full2D && rhs_bc == gaudirt::ops::Broadcast::Full2D) {
+      ScopedContext ctx(dev);
+      const grt_addr_t aa = resolve_tensor_addr(dev, a_c);
+      const grt_addr_t ba = resolve_tensor_addr(dev, b_c);
+      const grt_addr_t oa = resolve_tensor_addr(dev, out);
+      gaudirt::ops::byte_logic_1d(
+          gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+          gaudirt::capi::to_addr_ref(aa), gaudirt::capi::to_addr_ref(ba),
+          gaudirt::capi::to_addr_ref(oa), static_cast<uint32_t>(out.numel()), bop);
+      track_op(ctx, {{aa, tensor_nbytes(a_c)}, {ba, tensor_nbytes(b_c)}},
+               {{oa, tensor_nbytes(out)}});
+      return out;
+    }
+    if ((lhs_bc == gaudirt::ops::Broadcast::Full2D && rhs_bc == gaudirt::ops::Broadcast::RowVec) ||
+        (lhs_bc == gaudirt::ops::Broadcast::RowVec && rhs_bc == gaudirt::ops::Broadcast::Full2D)) {
+      const at::Tensor& full_t = (lhs_bc == gaudirt::ops::Broadcast::Full2D) ? a_c : b_c;
+      const at::Tensor& row_t  = (lhs_bc == gaudirt::ops::Broadcast::Full2D) ? b_c : a_c;
+      ScopedContext ctx(dev);
+      const grt_addr_t fa = resolve_tensor_addr(dev, full_t);
+      const grt_addr_t ra = resolve_tensor_addr(dev, row_t);
+      const grt_addr_t oa = resolve_tensor_addr(dev, out);
+      gaudirt::ops::byte_logic_row_bcast(
+          gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+          gaudirt::capi::to_addr_ref(fa), gaudirt::capi::to_addr_ref(ra),
+          gaudirt::capi::to_addr_ref(oa), rows, cols, bop);
+      track_op(ctx, {{fa, tensor_nbytes(full_t)}, {ra, tensor_nbytes(row_t)}},
+               {{oa, tensor_nbytes(out)}});
+      return out;
+    }
+  }
+
   const auto a_dt = to_gaudirt_dtype(a_c.scalar_type(), tag);
   const auto b_dt = to_gaudirt_dtype(b_c.scalar_type(), tag);
   const auto o_dt = to_gaudirt_dtype(out.scalar_type(), tag);
@@ -2574,6 +2629,36 @@ at::Tensor& launch_bitwise_binary_out(const at::Tensor& a, const at::Tensor& b,
     if (op == gaudirt::ops::Int64BinaryOp::BitwiseAnd) return gaudi_logical_and_out(a, b, out);
     if (op == gaudirt::ops::Int64BinaryOp::BitwiseOr) return gaudi_logical_or_out(a, b, out);
     return gaudi_ne_tensor_out(a, b, out);
+  }
+  if (!is_shift && a.scalar_type() == at::kByte && b.scalar_type() == at::kByte &&
+      out.scalar_type() == at::kByte) {
+    const int dev = require_gaudi_device(a, tag);
+    require_gaudi_device(b, tag, dev);
+    require_gaudi_device(out, tag, dev);
+    const auto out_sizes = at::infer_size(a.sizes(), b.sizes());
+    if (out.sizes() != out_sizes) out.resize_(out_sizes);
+    TORCH_CHECK(out.is_contiguous(), tag, ": contiguous output tensor required");
+    if (out.numel() == 0) return out;
+    if (out.numel() <= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+      const auto bop = (op == gaudirt::ops::Int64BinaryOp::BitwiseOr)
+          ? gaudirt::ops::ByteLogicOp::U8Or
+          : (op == gaudirt::ops::Int64BinaryOp::BitwiseAnd)
+              ? gaudirt::ops::ByteLogicOp::U8And
+              : gaudirt::ops::ByteLogicOp::U8Xor;
+      at::Tensor ac = (a.sizes() == out_sizes && a.is_contiguous()) ? a : a.expand(out_sizes).contiguous();
+      at::Tensor bc = (b.sizes() == out_sizes && b.is_contiguous()) ? b : b.expand(out_sizes).contiguous();
+      ScopedContext ctx(dev);
+      const grt_addr_t aa = resolve_tensor_addr(dev, ac);
+      const grt_addr_t ba = resolve_tensor_addr(dev, bc);
+      const grt_addr_t oa = resolve_tensor_addr(dev, out);
+      gaudirt::ops::byte_logic_1d(
+          gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+          gaudirt::capi::to_addr_ref(aa), gaudirt::capi::to_addr_ref(ba),
+          gaudirt::capi::to_addr_ref(oa), static_cast<uint32_t>(out.numel()), bop);
+      track_op(ctx, {{aa, tensor_nbytes(ac)}, {ba, tensor_nbytes(bc)}},
+               {{oa, tensor_nbytes(out)}});
+      return out;
+    }
   }
   TORCH_CHECK(c10::isIntegralType(a.scalar_type(), /*includeBool=*/!is_shift) &&
                   c10::isIntegralType(b.scalar_type(), /*includeBool=*/!is_shift) &&
@@ -3621,6 +3706,29 @@ at::Tensor& launch_gaudi_row_reduce_out(const at::Tensor& self,
 
   if (!reduce_all) {
     flatten_2d_shape(self, rows, cols);
+  }
+
+  // Fast 256B-coalesced packed small-K reduction for last-dim Max/Min/Sum (K in {4, 8, 16}, FP32/BF16).
+  if (!reduce_all && (cols == 4u || cols == 8u || cols == 16u) && rows >= 64u &&
+      (kind == ReduceKind::Max || kind == ReduceKind::Min || kind == ReduceKind::Sum) &&
+      self.scalar_type() == out.scalar_type() &&
+      (self.scalar_type() == at::kFloat || self.scalar_type() == at::kBFloat16) &&
+      static_cast<uint64_t>(rows) * cols <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    at::Tensor src = self.is_contiguous() ? self : self.contiguous();
+    const auto rop = (kind == ReduceKind::Max)
+        ? gaudirt::ops::ReduceSmallKOp::Max
+        : (kind == ReduceKind::Min)
+            ? gaudirt::ops::ReduceSmallKOp::Min
+            : gaudirt::ops::ReduceSmallKOp::Sum;
+    ScopedContext ctx(dev);
+    const grt_addr_t xa = resolve_tensor_addr(dev, src);
+    const grt_addr_t oa = resolve_tensor_addr(dev, out);
+    gaudirt::ops::row_reduce_small_k(
+        gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+        gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(oa),
+        rows, cols, to_gaudirt_dtype(src.scalar_type(), tag), rop);
+    track_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    return out;
   }
 
   if (self.scalar_type() == at::kLong || out.scalar_type() == at::kLong) {
@@ -5172,7 +5280,7 @@ at::Tensor& gaudi_flip_out(const at::Tensor& self, at::IntArrayRef dims, at::Ten
 }
 
 std::tuple<at::Tensor&, at::Tensor&> gaudi_topk_values(
-    const at::Tensor& self, int64_t k, int64_t dim, bool largest, bool /*sorted*/,
+    const at::Tensor& self, int64_t k, int64_t dim, bool largest, bool sorted,
     at::Tensor& values, at::Tensor& indices) {
   const int dev = require_gaudi_device(self, "gaudi::topk");
   require_gaudi_device(values, "gaudi::topk values", dev);
@@ -5210,7 +5318,7 @@ std::tuple<at::Tensor&, at::Tensor&> gaudi_topk_values(
       gaudirt::capi::to_addr_ref(va),
       gaudirt::capi::to_addr_ref(ia),
       rows, cols, static_cast<uint32_t>(k),
-      to_gaudirt_dtype(src_w.scalar_type(), "gaudi::topk"), largest);
+      to_gaudirt_dtype(src_w.scalar_type(), "gaudi::topk"), largest, sorted);
   track_op(ctx, {{sa, tensor_nbytes(src_w)}},
            {{va, tensor_nbytes(val_w)}, {ia, tensor_nbytes(idx_i32)}}, workspace);
 

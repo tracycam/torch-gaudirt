@@ -327,3 +327,84 @@ def test_hardware_profiler_eager_and_graph_bill_gate(module):
     assert rep_g["graph_replays"]["replays"] == 3
 
 
+def test_bool_u8_and_small_k_reduce_simd_gate(module):
+    dev = f"gaudi:{module}"
+    a = torch.randint(0, 2, (1024, 64, 8), dtype=torch.bool)
+    b = torch.randint(0, 2, (1024, 64, 1), dtype=torch.bool)
+    ag, bg = a.to(dev), b.to(dev)
+    assert torch.equal((ag | bg).cpu(), a | b)
+    assert torch.equal((~ag).cpu(), ~a)
+
+    x = torch.randn((1024, 64, 8), dtype=torch.float32)
+    xg = x.to(dev)
+    assert torch.equal(xg.masked_fill(ag, float("-inf")).cpu(), x.masked_fill(a, float("-inf")))
+    assert torch.allclose(xg.amax(dim=-1).cpu(), x.amax(dim=-1), atol=0.0, rtol=0.0)
+
+
+def test_sliding_window_and_merge_attention_sram_gate(module):
+    import math
+
+    dev = f"gaudi:{module}"
+    T, H, D, W = 517, 16, 512, 128
+    q = torch.randn((T, H, D), dtype=torch.bfloat16)
+    k_a = torch.randn((T, D), dtype=torch.bfloat16)
+    k_b = torch.randn((300, D), dtype=torch.bfloat16)
+    pos = torch.arange(T, dtype=torch.int32)
+    idx_a = (pos[:, None] - torch.arange(W, dtype=torch.int32)[None, :]).clamp(min=-1)
+    len_a = (pos + 1).clamp(max=W)
+    idx_b = torch.randint(0, 300, (T, 512), dtype=torch.int32)
+    len_b = torch.randint(1, 513, (T,), dtype=torch.int32)
+    sink = torch.randn((H,), dtype=torch.float32) * 0.5
+    sc = 1.0 / math.sqrt(D)
+
+    qg, kag, kbg = q.to(dev), k_a.to(dev), k_b.to(dev)
+    iag, lag = idx_a.to(dev), len_a.to(dev)
+    ibg, lbg = idx_b.to(dev), len_b.to(dev)
+    sinkg = sink.to(dev)
+    slots = torch.arange(T, dtype=torch.int32).to(dev)
+
+    o_uni = torch.empty_like(qg)
+    torch.ops.gaudi.sparse_kv_attention_sram_out(qg, kag, iag, o_uni, lag, kbg, ibg, lbg, sinkg, sc, None)
+
+    o_a = torch.empty_like(qg)
+    o_b = torch.empty_like(qg)
+    lse_a = torch.empty((T, H), dtype=torch.float32, device=dev)
+    lse_b = torch.empty((T, H), dtype=torch.float32, device=dev)
+    torch.ops.gaudi.sliding_window_attention_sram_out(qg, kag, slots, [0, T], [0, T], W, o_a, sinkg, lse_a, sc)
+    torch.ops.gaudi.sparse_kv_attention_sram_out(qg, kbg, ibg, o_b, lbg, None, None, None, None, sc, lse_b)
+    torch.ops.gaudi.merge_attention_outputs_out(o_a, lse_a, o_b, lse_b, o_a)
+    torch.gaudi.synchronize(module)
+    diff = (o_uni.cpu().float() - o_a.cpu().float()).abs()
+    rel = diff.norm().item() / (o_uni.cpu().float().norm().item() + 1e-12)
+    assert rel < 0.01, f"Split SWA+Sparse+Merge mismatch: rel_L2={rel:.6f}"
+
+
+def test_weighted_relu_reduce_and_radix_topk_gate(module):
+    dev = f"gaudi:{module}"
+    for w_dt in (torch.bfloat16, torch.float32):
+        s = torch.randn((129, 32, 777), dtype=torch.bfloat16)
+        w = torch.randn((129, 32), dtype=w_dt)
+        out = torch.empty((129, 777), dtype=torch.float32, device=dev)
+        torch.ops.gaudi.weighted_relu_reduce_out(s.to(dev), w.to(dev), out)
+        ref = (s.relu().float() * w.float().unsqueeze(-1)).sum(dim=1)
+        rel = (out.cpu() - ref).norm().item() / (ref.norm().item() + 1e-12)
+        assert rel < 1e-5, f"weighted_relu_reduce mismatch ({w_dt}): rel_L2={rel}"
+
+    for dt in (torch.float32, torch.bfloat16):
+        x = torch.randint(-3, 4, (33, 1029)).to(dt)
+        x[:, 500:] = float("-inf")
+        x[0, ::17] = float("nan")
+        x[1, ::13] = float("inf")
+        x[2, :80] = -0.0
+        for largest in (True, False):
+            vg, ig = torch.topk(x.to(dev), 512, dim=-1, largest=largest, sorted=False)
+            vr, ir = torch.topk(x.to(dev), 512, dim=-1, largest=largest, sorted=True)
+            torch.gaudi.synchronize(module)
+            assert torch.equal(ig.cpu().sort(-1).values, ir.cpu().sort(-1).values)
+            ev = x.gather(-1, ig.cpu())
+            assert torch.equal(torch.isnan(vg.cpu()), torch.isnan(ev))
+            nn = ~torch.isnan(ev)
+            assert torch.equal(vg.cpu()[nn], ev[nn])
+
+
+

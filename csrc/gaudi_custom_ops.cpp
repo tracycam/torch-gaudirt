@@ -2136,7 +2136,8 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
                                               const std::optional<at::Tensor>& indices_b_opt,
                                               const std::optional<at::Tensor>& lengths_b_opt,
                                               const std::optional<at::Tensor>& attn_sink_opt,
-                                              std::optional<double> sm_scale_opt) {
+                                              std::optional<double> sm_scale_opt,
+                                              const std::optional<at::Tensor>& out_lse_opt) {
   const int dev = require_gaudi_device(q, "sparse_kv_attention_sram q");
   require_gaudi_device(out, "sparse_kv_attention_sram out", dev);
   TORCH_CHECK(q.dim() == 3 && q.is_contiguous() && q.scalar_type() == at::kBFloat16,
@@ -2214,6 +2215,18 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
     reads.push_back({sinka, tensor_nbytes(*attn_sink_opt)});
   }
 
+  grt_addr_t lsea{};
+  const bool has_lse = out_lse_opt.has_value() && out_lse_opt->defined();
+  std::vector<TensorSpan> writes = {{oa, tensor_nbytes(out)}};
+  if (has_lse) {
+    require_gaudi_device(*out_lse_opt, "sparse_kv_attention_sram out_lse", dev);
+    TORCH_CHECK(out_lse_opt->is_contiguous() && out_lse_opt->scalar_type() == at::kFloat &&
+                    out_lse_opt->numel() == static_cast<int64_t>(T) * H,
+                "gaudi::sparse_kv_attention_sram_out: out_lse must be contiguous [T, H_q] FP32");
+    lsea = resolve_tensor_addr(dev, *out_lse_opt);
+    writes.push_back({lsea, tensor_nbytes(*out_lse_opt)});
+  }
+
   const size_t scratch = gaudirt::ops::sparse_kv_attention_sram(
       gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
       gaudirt::capi::to_addr_ref(qa),
@@ -2225,8 +2238,181 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
       lb.addr != 0ull ? gaudirt::capi::to_addr_ref(lb) : gaudirt::AddrRef{},
       has_sink ? gaudirt::capi::to_addr_ref(sinka) : gaudirt::AddrRef{},
       gaudirt::capi::to_addr_ref(oa),
-      T, H, D, nsa, ka, nsb, kb, scale);
-  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, scratch);
+      T, H, D, nsa, ka, nsb, kb, scale,
+      has_lse ? gaudirt::capi::to_addr_ref(lsea) : gaudirt::AddrRef{});
+  track_op(ctx, reads, writes, scratch);
+  return out;
+}
+
+at::Tensor& sliding_window_attention_sram_out_impl(const at::Tensor& q,
+                                                   const at::Tensor& k_cache,
+                                                   const std::optional<at::Tensor>& kv_slots_opt,
+                                                   at::IntArrayRef cu_seqlens_q_arr,
+                                                   at::IntArrayRef cu_seqlens_kv_arr,
+                                                   int64_t window_size,
+                                                   at::Tensor& out,
+                                                   const std::optional<at::Tensor>& attn_sink_opt,
+                                                   const std::optional<at::Tensor>& out_lse_opt,
+                                                   std::optional<double> sm_scale_opt) {
+  const int dev = require_gaudi_device(q, "sliding_window_attention_sram q");
+  require_gaudi_device(k_cache, "sliding_window_attention_sram k_cache", dev);
+  require_gaudi_device(out, "sliding_window_attention_sram out", dev);
+  TORCH_CHECK(q.dim() == 3 && q.is_contiguous() && q.scalar_type() == at::kBFloat16,
+              "gaudi::sliding_window_attention_sram_out: q must be contiguous [T, H_q, D] BF16");
+  TORCH_CHECK(out.sizes() == q.sizes() && out.is_contiguous() && out.scalar_type() == at::kBFloat16,
+              "gaudi::sliding_window_attention_sram_out: out must match q shape and BF16 dtype");
+  const uint32_t T = static_cast<uint32_t>(q.size(0));
+  const uint32_t H = static_cast<uint32_t>(q.size(1));
+  const uint32_t D = static_cast<uint32_t>(q.size(2));
+  TORCH_CHECK(k_cache.is_contiguous() && k_cache.scalar_type() == at::kBFloat16 &&
+                  k_cache.size(-1) == D,
+              "gaudi::sliding_window_attention_sram_out: k_cache must be contiguous BF16 [..., D]");
+  TORCH_CHECK(cu_seqlens_q_arr.size() >= 2 && cu_seqlens_q_arr.size() == cu_seqlens_kv_arr.size(),
+              "gaudi::sliding_window_attention_sram_out: cu_seqlens_q and cu_seqlens_kv must have equal length >= 2");
+  TORCH_CHECK(window_size >= 0, "gaudi::sliding_window_attention_sram_out: window_size must be >= 0");
+  if (T == 0u) return out;
+
+  const uint32_t B = static_cast<uint32_t>(cu_seqlens_q_arr.size() - 1);
+  std::vector<uint32_t> cu_q(B + 1u), cu_kv(B + 1u);
+  for (uint32_t i = 0u; i <= B; ++i) {
+    TORCH_CHECK(cu_seqlens_q_arr[i] >= 0 && cu_seqlens_kv_arr[i] >= 0,
+                "gaudi::sliding_window_attention_sram_out: negative cu_seqlens entry");
+    cu_q[i] = static_cast<uint32_t>(cu_seqlens_q_arr[i]);
+    cu_kv[i] = static_cast<uint32_t>(cu_seqlens_kv_arr[i]);
+  }
+  const uint32_t num_slots = static_cast<uint32_t>(k_cache.numel() / static_cast<int64_t>(D));
+  const float scale = sm_scale_opt.has_value()
+      ? static_cast<float>(*sm_scale_opt)
+      : (1.0f / std::sqrt(static_cast<float>(D)));
+
+  ScopedContext ctx(dev);
+  auto& sram = gaudirt::capi::sram_arena(ctx);
+  const grt_addr_t qa = resolve_tensor_addr(dev, q);
+  const grt_addr_t ka = resolve_tensor_addr(dev, k_cache);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  std::vector<TensorSpan> reads = {{qa, tensor_nbytes(q)}, {ka, tensor_nbytes(k_cache)}};
+  std::vector<TensorSpan> writes = {{oa, tensor_nbytes(out)}};
+
+  grt_addr_t sla{};
+  uint32_t total_kv = num_slots;
+  const bool has_slots = kv_slots_opt.has_value() && kv_slots_opt->defined();
+  if (has_slots) {
+    require_gaudi_device(*kv_slots_opt, "sliding_window_attention_sram kv_slots", dev);
+    TORCH_CHECK(kv_slots_opt->dim() == 1 && kv_slots_opt->is_contiguous() &&
+                    kv_slots_opt->scalar_type() == at::kInt,
+                "gaudi::sliding_window_attention_sram_out: kv_slots must be contiguous 1D int32");
+    total_kv = static_cast<uint32_t>(kv_slots_opt->numel());
+    sla = resolve_tensor_addr(dev, *kv_slots_opt);
+    reads.push_back({sla, tensor_nbytes(*kv_slots_opt)});
+  }
+
+  grt_addr_t sinka{};
+  const bool has_sink = attn_sink_opt.has_value() && attn_sink_opt->defined();
+  if (has_sink) {
+    require_gaudi_device(*attn_sink_opt, "sliding_window_attention_sram attn_sink", dev);
+    TORCH_CHECK(attn_sink_opt->dim() == 1 && attn_sink_opt->is_contiguous() &&
+                    attn_sink_opt->scalar_type() == at::kFloat && attn_sink_opt->size(0) == H,
+                "gaudi::sliding_window_attention_sram_out: attn_sink must be contiguous [H_q] FP32");
+    sinka = resolve_tensor_addr(dev, *attn_sink_opt);
+    reads.push_back({sinka, tensor_nbytes(*attn_sink_opt)});
+  }
+
+  grt_addr_t lsea{};
+  const bool has_lse = out_lse_opt.has_value() && out_lse_opt->defined();
+  if (has_lse) {
+    require_gaudi_device(*out_lse_opt, "sliding_window_attention_sram out_lse", dev);
+    TORCH_CHECK(out_lse_opt->is_contiguous() && out_lse_opt->scalar_type() == at::kFloat &&
+                    out_lse_opt->numel() == static_cast<int64_t>(T) * H,
+                "gaudi::sliding_window_attention_sram_out: out_lse must be contiguous [T, H_q] FP32");
+    lsea = resolve_tensor_addr(dev, *out_lse_opt);
+    writes.push_back({lsea, tensor_nbytes(*out_lse_opt)});
+  }
+
+  const size_t scratch = gaudirt::ops::sliding_window_attention_sram(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
+      gaudirt::capi::to_addr_ref(qa), gaudirt::capi::to_addr_ref(ka),
+      has_slots ? gaudirt::capi::to_addr_ref(sla) : gaudirt::AddrRef{},
+      cu_q.data(), cu_kv.data(), B,
+      has_sink ? gaudirt::capi::to_addr_ref(sinka) : gaudirt::AddrRef{},
+      gaudirt::capi::to_addr_ref(oa),
+      has_lse ? gaudirt::capi::to_addr_ref(lsea) : gaudirt::AddrRef{},
+      T, H, D, num_slots, total_kv, static_cast<uint32_t>(window_size), scale);
+  track_op(ctx, reads, writes, scratch);
+  return out;
+}
+
+at::Tensor& merge_attention_outputs_out_impl(const at::Tensor& out_a,
+                                             const at::Tensor& lse_a,
+                                             const at::Tensor& out_b,
+                                             const at::Tensor& lse_b,
+                                             at::Tensor& out) {
+  const int dev = require_gaudi_device(out_a, "merge_attention_outputs out_a");
+  require_gaudi_device(lse_a, "merge_attention_outputs lse_a", dev);
+  require_gaudi_device(out_b, "merge_attention_outputs out_b", dev);
+  require_gaudi_device(lse_b, "merge_attention_outputs lse_b", dev);
+  require_gaudi_device(out, "merge_attention_outputs out", dev);
+  TORCH_CHECK(out_a.is_contiguous() && out_b.is_contiguous() && out.is_contiguous() &&
+                  lse_a.is_contiguous() && lse_b.is_contiguous(),
+              "gaudi::merge_attention_outputs_out: contiguous tensors required");
+  TORCH_CHECK(out_a.scalar_type() == at::kBFloat16 && out_b.scalar_type() == at::kBFloat16 &&
+                  out.scalar_type() == at::kBFloat16 &&
+                  lse_a.scalar_type() == at::kFloat && lse_b.scalar_type() == at::kFloat,
+              "gaudi::merge_attention_outputs_out: out_* must be BF16 and lse_* must be FP32");
+  TORCH_CHECK(out_a.dim() >= 2 && out_b.sizes() == out_a.sizes() && out.sizes() == out_a.sizes(),
+              "gaudi::merge_attention_outputs_out: out_a, out_b, out shapes must match");
+  const uint32_t D = static_cast<uint32_t>(out_a.size(-1));
+  const uint32_t rows = (D > 0u) ? static_cast<uint32_t>(out_a.numel() / static_cast<int64_t>(D)) : 0u;
+  TORCH_CHECK(lse_a.numel() == rows && lse_b.numel() == rows,
+              "gaudi::merge_attention_outputs_out: lse numel must equal out.numel() / head_dim");
+  if (rows == 0u || D == 0u) return out;
+  ScopedContext ctx(dev);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out_a);
+  const grt_addr_t la = resolve_tensor_addr(dev, lse_a);
+  const grt_addr_t ob = resolve_tensor_addr(dev, out_b);
+  const grt_addr_t lb = resolve_tensor_addr(dev, lse_b);
+  const grt_addr_t oo = resolve_tensor_addr(dev, out);
+  gaudirt::ops::merge_attention_outputs(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(oa), gaudirt::capi::to_addr_ref(la),
+      gaudirt::capi::to_addr_ref(ob), gaudirt::capi::to_addr_ref(lb),
+      gaudirt::capi::to_addr_ref(oo), rows, D);
+  track_op(ctx, {{oa, tensor_nbytes(out_a)}, {la, tensor_nbytes(lse_a)},
+                 {ob, tensor_nbytes(out_b)}, {lb, tensor_nbytes(lse_b)}},
+           {{oo, tensor_nbytes(out)}});
+  return out;
+}
+
+at::Tensor& weighted_relu_reduce_out_impl(const at::Tensor& scores,
+                                          const at::Tensor& weights,
+                                          at::Tensor& out) {
+  const int dev = require_gaudi_device(scores, "weighted_relu_reduce scores");
+  require_gaudi_device(weights, "weighted_relu_reduce weights", dev);
+  require_gaudi_device(out, "weighted_relu_reduce out", dev);
+  TORCH_CHECK(scores.dim() == 3 && scores.is_contiguous() && scores.scalar_type() == at::kBFloat16,
+              "gaudi::weighted_relu_reduce_out: scores must be contiguous [R, H, W] BF16");
+  TORCH_CHECK(weights.dim() == 2 && weights.is_contiguous() &&
+                  (weights.scalar_type() == at::kBFloat16 || weights.scalar_type() == at::kFloat) &&
+                  weights.size(0) == scores.size(0) && weights.size(1) == scores.size(1),
+              "gaudi::weighted_relu_reduce_out: weights must be contiguous [R, H] BF16/FP32");
+  TORCH_CHECK(out.dim() == 2 && out.is_contiguous() && out.scalar_type() == at::kFloat &&
+                  out.size(0) == scores.size(0) && out.size(1) == scores.size(2),
+              "gaudi::weighted_relu_reduce_out: out must be contiguous [R, W] FP32");
+  const uint32_t R = static_cast<uint32_t>(scores.size(0));
+  const uint32_t H = static_cast<uint32_t>(scores.size(1));
+  const uint32_t W = static_cast<uint32_t>(scores.size(2));
+  if (R == 0u || W == 0u) return out;
+  ScopedContext ctx(dev);
+  const grt_addr_t sa = resolve_tensor_addr(dev, scores);
+  const grt_addr_t wa = resolve_tensor_addr(dev, weights);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  const gaudirt::DType wdt =
+      (weights.scalar_type() == at::kBFloat16) ? gaudirt::DType::BF16 : gaudirt::DType::FP32;
+  gaudirt::ops::weighted_relu_reduce(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(wa),
+      gaudirt::capi::to_addr_ref(oa), R, H, W, wdt);
+  track_op(ctx, {{sa, tensor_nbytes(scores)}, {wa, tensor_nbytes(weights)}},
+           {{oa, tensor_nbytes(out)}});
   return out;
 }
 
@@ -2903,7 +3089,25 @@ at::Tensor& sparse_kv_attention_sram_out_meta(const at::Tensor&, const std::opti
                                               const std::optional<at::Tensor>&,
                                               const std::optional<at::Tensor>&,
                                               const std::optional<at::Tensor>&,
-                                              std::optional<double>) {
+                                              std::optional<double>,
+                                              const std::optional<at::Tensor>&) {
+  return out;
+}
+at::Tensor& sliding_window_attention_sram_out_meta(const at::Tensor&, const at::Tensor&,
+                                                   const std::optional<at::Tensor>&,
+                                                   at::IntArrayRef, at::IntArrayRef, int64_t,
+                                                   at::Tensor& out,
+                                                   const std::optional<at::Tensor>&,
+                                                   const std::optional<at::Tensor>&,
+                                                   std::optional<double>) {
+  return out;
+}
+at::Tensor& merge_attention_outputs_out_meta(const at::Tensor&, const at::Tensor&,
+                                             const at::Tensor&, const at::Tensor&,
+                                             at::Tensor& out) {
+  return out;
+}
+at::Tensor& weighted_relu_reduce_out_meta(const at::Tensor&, const at::Tensor&, at::Tensor& out) {
   return out;
 }
 at::Tensor& fp8_mlp_sram_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
@@ -2959,7 +3163,10 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("rotary_pos_out(Tensor query, Tensor key, Tensor positions, Tensor cos_sin_cache, Tensor(qo!) query_out, Tensor(ko!) key_out, bool is_neox=True) -> ()");
   m.def("rotary_pos_(Tensor(q!) query, Tensor(k!) key, Tensor positions, Tensor cos_sin_cache, bool is_neox=True) -> ()");
   m.def("rotary_pos_tail_out(Tensor x, Tensor freqs_cos_sin, Tensor positions, Tensor(o!) out, bool inverse=False) -> Tensor(o!)");
-  m.def("sparse_kv_attention_sram_out(Tensor q, Tensor? k_cache_a, Tensor? indices_a, Tensor(o!) out, Tensor? lengths_a=None, Tensor? k_cache_b=None, Tensor? indices_b=None, Tensor? lengths_b=None, Tensor? attn_sink=None, float? sm_scale=None) -> Tensor(o!)");
+  m.def("sparse_kv_attention_sram_out(Tensor q, Tensor? k_cache_a, Tensor? indices_a, Tensor(o!) out, Tensor? lengths_a=None, Tensor? k_cache_b=None, Tensor? indices_b=None, Tensor? lengths_b=None, Tensor? attn_sink=None, float? sm_scale=None, Tensor? out_lse=None) -> Tensor(o!)");
+  m.def("sliding_window_attention_sram_out(Tensor q, Tensor k_cache, Tensor? kv_slots, int[] cu_seqlens_q, int[] cu_seqlens_kv, int window_size, Tensor(o!) out, Tensor? attn_sink=None, Tensor? out_lse=None, float? sm_scale=None) -> Tensor(o!)");
+  m.def("merge_attention_outputs_out(Tensor out_a, Tensor lse_a, Tensor out_b, Tensor lse_b, Tensor(o!) out) -> Tensor(o!)");
+  m.def("weighted_relu_reduce_out(Tensor scores, Tensor weights, Tensor(o!) out) -> Tensor(o!)");
   m.def("swiglu_out(Tensor gate_up, Tensor(o!) out, float clamp_limit=0.0) -> Tensor(o!)");
   m.def("gated_mul_add_out(Tensor x, Tensor gate, Tensor(o!) out, Tensor? residual=None, bool sigmoid_gate=True, bool gate_is_row_scalar=False) -> Tensor(o!)");
   m.def("causal_conv1d_prefill_out(Tensor x, Tensor weight, Tensor? bias, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor(s!) conv_state, Tensor(o!) out, bool apply_silu=True, int pad_slot_id=-1) -> Tensor(o!)");
@@ -3007,6 +3214,9 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("rotary_pos_", TORCH_FN(rotary_pos_inplace_impl));
   m.impl("rotary_pos_tail_out", TORCH_FN(rotary_pos_tail_out_impl));
   m.impl("sparse_kv_attention_sram_out", TORCH_FN(sparse_kv_attention_sram_out_impl));
+  m.impl("sliding_window_attention_sram_out", TORCH_FN(sliding_window_attention_sram_out_impl));
+  m.impl("merge_attention_outputs_out", TORCH_FN(merge_attention_outputs_out_impl));
+  m.impl("weighted_relu_reduce_out", TORCH_FN(weighted_relu_reduce_out_impl));
   m.impl("swiglu_out", TORCH_FN(swiglu_out_impl));
   m.impl("gated_mul_add_out", TORCH_FN(gated_mul_add_out_impl));
   m.impl("causal_conv1d_prefill_out", TORCH_FN(causal_conv1d_prefill_out_impl));
@@ -3054,6 +3264,9 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("rotary_pos_", TORCH_FN(rotary_pos_inplace_meta));
   m.impl("rotary_pos_tail_out", TORCH_FN(rotary_pos_tail_out_meta));
   m.impl("sparse_kv_attention_sram_out", TORCH_FN(sparse_kv_attention_sram_out_meta));
+  m.impl("sliding_window_attention_sram_out", TORCH_FN(sliding_window_attention_sram_out_meta));
+  m.impl("merge_attention_outputs_out", TORCH_FN(merge_attention_outputs_out_meta));
+  m.impl("weighted_relu_reduce_out", TORCH_FN(weighted_relu_reduce_out_meta));
   m.impl("swiglu_out", TORCH_FN(swiglu_out_meta));
   m.impl("gated_mul_add_out", TORCH_FN(gated_mul_add_out_meta));
   m.impl("causal_conv1d_prefill_out", TORCH_FN(causal_conv1d_prefill_out_meta));
