@@ -5100,6 +5100,92 @@ at::Tensor gaudi_cat(const at::ITensorListRef& tensors_ref, int64_t dim) {
   return gaudi_cat_out(tensors_ref, dim, out);
 }
 
+at::Tensor& gaudi_im2col_out(const at::Tensor& self,
+                             at::IntArrayRef kernel_size,
+                             at::IntArrayRef dilation,
+                             at::IntArrayRef padding,
+                             at::IntArrayRef stride,
+                             at::Tensor& out) {
+  const int dev = require_gaudi_device(self, "gaudi::im2col");
+  require_gaudi_device(out, "gaudi::im2col out", dev);
+  TORCH_CHECK(self.dim() == 3 || self.dim() == 4,
+              "gaudi::im2col: expected 3D or 4D input tensor, got ", self.dim(), "D");
+  TORCH_CHECK(kernel_size.size() == 2 && dilation.size() == 2 &&
+                  padding.size() == 2 && stride.size() == 2,
+              "gaudi::im2col: kernel_size, dilation, padding, stride must have length 2");
+  const int64_t kH = kernel_size[0], kW = kernel_size[1];
+  const int64_t dH = dilation[0], dW = dilation[1];
+  const int64_t pH = padding[0], pW = padding[1];
+  const int64_t sH = stride[0], sW = stride[1];
+  TORCH_CHECK(kH > 0 && kW > 0 && dH > 0 && dW > 0 && pH >= 0 && pW >= 0 && sH > 0 && sW > 0,
+              "gaudi::im2col: invalid kernel_size/dilation/padding/stride");
+
+  const bool batched = (self.dim() == 4);
+  const int64_t N = batched ? self.size(0) : 1;
+  const int64_t C = batched ? self.size(1) : self.size(0);
+  const int64_t H = batched ? self.size(2) : self.size(1);
+  const int64_t W = batched ? self.size(3) : self.size(2);
+  const int64_t Hp = H + 2 * pH;
+  const int64_t Wp = W + 2 * pW;
+  const int64_t h_num = Hp - dH * (kH - 1) - 1;
+  const int64_t w_num = Wp - dW * (kW - 1) - 1;
+  TORCH_CHECK(h_num >= 0 && w_num >= 0,
+              "gaudi::im2col: calculated output spatial size is non-positive");
+  const int64_t outH = h_num / sH + 1;
+  const int64_t outW = w_num / sW + 1;
+
+  if (batched) {
+    const std::array<int64_t, 3> out_sz{N, C * kH * kW, outH * outW};
+    if (out.sizes() != out_sz) out.resize_(out_sz);
+  } else {
+    const std::array<int64_t, 2> out_sz{C * kH * kW, outH * outW};
+    if (out.sizes() != out_sz) out.resize_(out_sz);
+  }
+  TORCH_CHECK(out.is_contiguous() && out.scalar_type() == self.scalar_type(),
+              "gaudi::im2col: contiguous matching-dtype output tensor required");
+  if (out.numel() == 0) return out;
+
+  at::Tensor src = (self.is_contiguous() && !self.storage().is_alias_of(out.storage()))
+      ? self : self.contiguous().clone();
+  src = src.view({N, C, H, W});
+  if (pW > 0) {
+    at::Tensor pad_w = at::zeros({N, C, H, pW}, src.options());
+    std::vector<at::Tensor> parts{pad_w, src, pad_w};
+    src = gaudi_cat(parts, 3);
+  }
+  if (pH > 0) {
+    at::Tensor pad_h = at::zeros({N, C, pH, Wp}, src.options());
+    std::vector<at::Tensor> parts{pad_h, src, pad_h};
+    src = gaudi_cat(parts, 2);
+  }
+  TORCH_CHECK(Hp * Wp <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+                  kH * kW * outH * outW <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::im2col: spatial size exceeds INT32_MAX");
+
+  const auto idx_opts = src.options().dtype(at::kInt);
+  at::Tensor kh_t = gaudi_mul_scalar(at::arange(0, kH, idx_opts), at::Scalar(dH * Wp)).view({kH, 1, 1, 1});
+  at::Tensor kw_t = gaudi_mul_scalar(at::arange(0, kW, idx_opts), at::Scalar(dW)).view({1, kW, 1, 1});
+  at::Tensor oh_t = gaudi_mul_scalar(at::arange(0, outH, idx_opts), at::Scalar(sH * Wp)).view({1, 1, outH, 1});
+  at::Tensor ow_t = gaudi_mul_scalar(at::arange(0, outW, idx_opts), at::Scalar(sW)).view({1, 1, 1, outW});
+  at::Tensor idx_1d = gaudi_add_tensor(
+      gaudi_add_tensor(kh_t, kw_t, at::Scalar(1)),
+      gaudi_add_tensor(oh_t, ow_t, at::Scalar(1)),
+      at::Scalar(1)).reshape({-1});
+
+  at::Tensor flat_out = out.view({N * C, kH * kW * outH * outW});
+  gaudi_index_select_out(src.view({N * C, Hp * Wp}), /*dim=*/1, idx_1d, flat_out);
+  return out;
+}
+
+at::Tensor gaudi_im2col(const at::Tensor& self,
+                        at::IntArrayRef kernel_size,
+                        at::IntArrayRef dilation,
+                        at::IntArrayRef padding,
+                        at::IntArrayRef stride) {
+  at::Tensor out = at::empty({0}, self.options());
+  return gaudi_im2col_out(self, kernel_size, dilation, padding, stride, out);
+}
+
 at::Tensor gaudi_roll(const at::Tensor& self, at::IntArrayRef shifts, at::IntArrayRef dims) {
   require_gaudi_device(self, "gaudi::roll");
   if (self.numel() == 0 || shifts.empty()) {
@@ -5843,6 +5929,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("arange.start_out", TORCH_FN(gaudi_arange_start_out));
   m.impl("linspace.out", TORCH_FN(gaudi_linspace_out));
   m.impl("unfold", TORCH_FN(gaudi_unfold));
+  m.impl("im2col", TORCH_FN(gaudi_im2col));
+  m.impl("im2col.out", TORCH_FN(gaudi_im2col_out));
   m.impl("native_layer_norm", TORCH_FN(gaudi_native_layer_norm));
   m.impl("cat", TORCH_FN(gaudi_cat));
   m.impl("cat.out", TORCH_FN(gaudi_cat_out));
