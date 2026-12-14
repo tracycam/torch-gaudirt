@@ -5470,29 +5470,52 @@ void launch_gaudi_gemm(const at::Tensor& a, const at::Tensor& b, at::Tensor& out
 
   const int row_d = is_3d ? 1 : 0;
   const int col_d = is_3d ? 2 : 1;
-  TORCH_CHECK(a.stride(col_d) == 1 && out.stride(col_d) == 1,
-              op_name, ": A and out must have unit inner stride");
-
-  bool trans_b = false;
-  uint32_t ldb = 0u;
-  if (b.stride(col_d) == 1) {
-    trans_b = false;
-    ldb = static_cast<uint32_t>(b.stride(row_d));
-  } else if (b.stride(row_d) == 1) {
-    trans_b = true;
-    ldb = static_cast<uint32_t>(b.stride(col_d));
-  } else {
-    TORCH_CHECK(false, op_name, ": B must be row-major or column-major (transposed contiguous)");
-  }
-
-  const uint32_t lda = static_cast<uint32_t>(a.stride(row_d));
-  const uint32_t ldc = static_cast<uint32_t>(out.stride(row_d));
 
   if (batch == 0u || M == 0u || N == 0u) return;
   if (K == 0u) {
     if (!accumulate) out.zero_();
     return;
   }
+
+  // Normalize A, B, and out to hardware MME layouts (zero-copy when already compliant):
+  //   A   : unit inner stride (row-major, eff_lda >= K)
+  //   B   : unit inner stride (row-major) OR unit row stride (trans_b=true, col-major)
+  //   out : unit inner stride (row-major, eff_ldc >= N)
+  const bool a_ok = (K <= 1u || a.stride(col_d) == 1) &&
+                    (M <= 1u || a.stride(row_d) >= static_cast<int64_t>(K)) &&
+                    (!is_3d || batch <= 1u || a.stride(0) >= 0);
+  if (!a_ok) {
+    at::Tensor a_c = a.contiguous();
+    launch_gaudi_gemm(a_c, b, out, accumulate, op_name);
+    return;
+  }
+  const bool b_row_ok = (N <= 1u || b.stride(col_d) == 1) &&
+                        (K <= 1u || b.stride(row_d) >= static_cast<int64_t>(N)) &&
+                        (!is_3d || batch <= 1u || b.stride(0) >= 0);
+  const bool b_col_ok = (K <= 1u || b.stride(row_d) == 1) &&
+                        (N <= 1u || b.stride(col_d) >= static_cast<int64_t>(K)) &&
+                        (!is_3d || batch <= 1u || b.stride(0) >= 0);
+  if (!b_row_ok && !b_col_ok) {
+    at::Tensor b_c = b.contiguous();
+    launch_gaudi_gemm(a, b_c, out, accumulate, op_name);
+    return;
+  }
+  const bool out_ok = (N <= 1u || out.stride(col_d) == 1) &&
+                      (M <= 1u || out.stride(row_d) >= static_cast<int64_t>(N)) &&
+                      (!is_3d || batch <= 1u || out.stride(0) >= 0);
+  if (!out_ok) {
+    at::Tensor out_c = accumulate ? out.contiguous() : at::empty(out.sizes(), out.options());
+    launch_gaudi_gemm(a, b, out_c, accumulate, op_name);
+    gaudi_copy_from(out_c, out, false);
+    return;
+  }
+
+  const bool trans_b = !b_row_ok;
+  const uint32_t lda = (M <= 1u) ? K : static_cast<uint32_t>(a.stride(row_d));
+  const uint32_t ldb = trans_b
+      ? ((N <= 1u) ? K : static_cast<uint32_t>(b.stride(col_d)))
+      : ((K <= 1u) ? N : static_cast<uint32_t>(b.stride(row_d)));
+  const uint32_t ldc = (M <= 1u) ? N : static_cast<uint32_t>(out.stride(row_d));
 
   // Gaudi2 MME systolic CD granularity is 8 elements (BF16/FP16) or 16 elements (FP8).
   // For arbitrary unaligned K (e.g. TP-sharded ViT MLP intermediate sizes such as 4304/4=1076),
