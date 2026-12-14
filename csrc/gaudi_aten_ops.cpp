@@ -4138,16 +4138,54 @@ at::Tensor& gaudi_index_put_impl_(at::Tensor& self,
     return self;
   }
 
-  // Case 1: Boolean mask assignment `self[mask] = scalar` (dispatches to masked_fill_!).
+  // Case 1: Boolean mask assignment `self[mask] = values`.
   if (active.size() == 1u && active[0].first == 0 &&
-      active[0].second.scalar_type() == at::kBool && values.numel() == 1) {
-    if (values.device().type() == kGaudiDeviceType) {
-      at::Tensor res = gaudi_where_self(active[0].second, values.reshape({}), self);
-      gaudi_copy_from(res, self, false);
-      return self;
+      active[0].second.scalar_type() == at::kBool) {
+    const at::Tensor& mask = active[0].second;
+    require_gaudi_device(mask, "gaudi::_index_put_impl_ mask", dev);
+    TORCH_CHECK(mask.dim() <= self.dim(),
+                "gaudi::_index_put_impl_: boolean mask has more dimensions than target");
+    for (int64_t d = 0; d < mask.dim(); ++d) {
+      TORCH_CHECK(mask.size(d) == self.size(d),
+                  "gaudi::_index_put_impl_: boolean mask shape mismatch at dim ", d);
     }
-    at::Scalar sv = values.item();
-    return gaudi_masked_fill_scalar_inplace(self, active[0].second, sv);
+    if (values.numel() == 1) {
+      at::Tensor mask_b = mask;
+      if (mask.dim() < self.dim()) {
+        std::vector<int64_t> m_sz(mask.sizes().begin(), mask.sizes().end());
+        while (static_cast<int64_t>(m_sz.size()) < self.dim()) m_sz.push_back(1);
+        mask_b = mask.view(m_sz);
+      }
+      if (values.device().type() == kGaudiDeviceType) {
+        at::Tensor val_c = (values.scalar_type() == self.scalar_type())
+            ? values : gaudi_cast_same_device(values, self.scalar_type());
+        at::Tensor res = gaudi_where_self(mask_b, val_c.reshape({}), self);
+        gaudi_copy_from(res, self, false);
+        return self;
+      }
+      at::Scalar sv = values.item();
+      return gaudi_masked_fill_scalar_inplace(self, mask_b, sv);
+    }
+    ScopedContext ctx(dev);
+    TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
+                "gaudi::_index_put_impl_: non-scalar boolean mask assignment is not supported during capture");
+    at::Tensor nz_cpu = at::nonzero(mask.to(at::kCPU).reshape({-1}));
+    at::Tensor flat_pos = nz_cpu.select(1, 0).to(self.device(), at::kInt);
+    if (flat_pos.numel() == 0) return self;
+    c10::List<std::optional<at::Tensor>> pos_indices;
+    pos_indices.push_back(flat_pos);
+    if (mask.dim() == 1) {
+      return gaudi_index_put_impl_(self, pos_indices, values, accumulate, /*unsafe=*/false);
+    }
+    std::vector<int64_t> flat_shape = {mask.numel()};
+    for (int64_t d = mask.dim(); d < self.dim(); ++d) flat_shape.push_back(self.size(d));
+    at::Tensor work = self.is_contiguous() ? self : self.contiguous();
+    at::Tensor flat_view = work.view(flat_shape);
+    gaudi_index_put_impl_(flat_view, pos_indices, values, accumulate, /*unsafe=*/false);
+    if (!self.is_contiguous()) {
+      gaudi_copy_from(work, self, false);
+    }
+    return self;
   }
 
   // Case 2: Row scatter `self[idx] = values` (dim 0 integer index).
@@ -4394,6 +4432,183 @@ at::Tensor& gaudi_gather_out(const at::Tensor& self, int64_t dim, const at::Tens
 at::Tensor gaudi_gather(const at::Tensor& self, int64_t dim, const at::Tensor& index, bool sparse_grad) {
   at::Tensor out = at::empty(index.sizes(), self.options());
   return gaudi_gather_out(self, dim, index, sparse_grad, out);
+}
+
+at::Tensor& gaudi_index_copy_inplace(at::Tensor& self, int64_t dim,
+                                     const at::Tensor& index, const at::Tensor& source) {
+  const int dev = require_gaudi_device(self, "gaudi::index_copy_");
+  require_gaudi_device(index, "gaudi::index_copy_ index", dev);
+  require_gaudi_device(source, "gaudi::index_copy_ source", dev);
+  const int64_t ndim = self.dim();
+  const int64_t d = (ndim == 0) ? 0 : ((dim < 0) ? (dim + ndim) : dim);
+  TORCH_CHECK(ndim == 0 || (d >= 0 && d < ndim), "gaudi::index_copy_: dim out of range");
+  TORCH_CHECK(index.dim() <= 1 && (index.scalar_type() == at::kInt || index.scalar_type() == at::kLong),
+              "gaudi::index_copy_: index must be 0D or 1D int32/int64");
+  if (index.numel() == 0) return self;
+  if (ndim == 0) {
+    gaudi_copy_from(source, self, false);
+    return self;
+  }
+  c10::List<std::optional<at::Tensor>> idx_list;
+  idx_list.reserve(static_cast<size_t>(d + 1));
+  for (int64_t i = 0; i < d; ++i) idx_list.push_back(std::nullopt);
+  idx_list.push_back(index.view({-1}));
+  return gaudi_index_put_impl_(self, idx_list, source, /*accumulate=*/false, /*unsafe=*/false);
+}
+
+at::Tensor& gaudi_index_copy_out(const at::Tensor& self, int64_t dim,
+                                 const at::Tensor& index, const at::Tensor& source,
+                                 at::Tensor& out) {
+  if (out.sizes() != self.sizes()) out.resize_(self.sizes());
+  if (self.numel() > 0) gaudi_copy_from(self, out, false);
+  return gaudi_index_copy_inplace(out, dim, index, source);
+}
+
+at::Tensor gaudi_index_copy(const at::Tensor& self, int64_t dim,
+                            const at::Tensor& index, const at::Tensor& source) {
+  at::Tensor out = gaudi_clone(self, at::MemoryFormat::Contiguous);
+  return gaudi_index_copy_inplace(out, dim, index, source);
+}
+
+at::Tensor& gaudi_searchsorted_tensor_out(
+    const at::Tensor& sorted_sequence,
+    const at::Tensor& self,
+    bool out_int32,
+    bool right,
+    std::optional<c10::string_view> side,
+    const std::optional<at::Tensor>& sorter,
+    at::Tensor& out) {
+  const int dev = require_gaudi_device(sorted_sequence, "gaudi::searchsorted");
+  require_gaudi_device(self, "gaudi::searchsorted values", dev);
+  require_gaudi_device(out, "gaudi::searchsorted out", dev);
+  TORCH_CHECK(sorted_sequence.dim() >= 1, "gaudi::searchsorted: sorted_sequence must be >= 1D");
+  bool is_right = right;
+  if (side.has_value()) {
+    TORCH_CHECK(*side == "left" || *side == "right",
+                "gaudi::searchsorted: side must be 'left' or 'right'");
+    is_right = (*side == "right");
+  }
+  (void)out_int32;
+  TORCH_CHECK(out.scalar_type() == at::kInt || out.scalar_type() == at::kLong,
+              "gaudi::searchsorted: out must be int32 or int64");
+  if (out.sizes() != self.sizes()) out.resize_(self.sizes());
+  TORCH_CHECK(out.is_contiguous(), "gaudi::searchsorted: contiguous out required");
+  if (out.numel() == 0) return out;
+
+  const int64_t N = sorted_sequence.size(-1);
+  if (N == 0) {
+    gaudi_zero_(out);
+    return out;
+  }
+  TORCH_CHECK(N <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) / 2,
+              "gaudi::searchsorted: sequence length exceeds INT32_MAX / 2");
+
+  at::Tensor seq = sorted_sequence.is_contiguous() ? sorted_sequence : sorted_sequence.contiguous();
+  if (sorter.has_value() && sorter->defined()) {
+    require_gaudi_device(*sorter, "gaudi::searchsorted sorter", dev);
+    seq = (seq.dim() == 1)
+        ? gaudi_index_select(seq, 0, *sorter)
+        : gaudi_gather(seq, -1, *sorter, /*sparse_grad=*/false);
+  }
+  at::Tensor q = self.is_contiguous() ? self : self.contiguous();
+  const at::ScalarType common_st = c10::promoteTypes(seq.scalar_type(), q.scalar_type());
+  if (seq.scalar_type() != common_st) seq = gaudi_cast_same_device(seq, common_st);
+  if (q.scalar_type() != common_st) q = gaudi_cast_same_device(q, common_st);
+
+  int steps = 0;
+  for (int64_t v = N; v > 0; v >>= 1) ++steps;
+
+  const auto i32_opts = q.options().dtype(at::kInt);
+  at::Tensor res_i32;
+  if (seq.dim() == 1) {
+    const int64_t M = q.numel();
+    at::Tensor q_1d = q.view({M});
+    at::Tensor lo = at::zeros({M}, i32_opts);
+    at::Tensor hi = at::empty({M}, i32_opts);
+    gaudi_fill_scalar_(hi, at::Scalar(N));
+    for (int s = 0; s < steps; ++s) {
+      at::Tensor active = gaudi_lt_tensor(lo, hi);
+      at::Tensor mid = gaudi_bitwise_rshift_scalar(
+          gaudi_add_tensor(lo, hi, at::Scalar(1)), at::Scalar(1));
+      at::Tensor mid_safe = gaudi_clamp_max(mid, at::Scalar(N - 1));
+      at::Tensor v = gaudi_index_select(seq, 0, mid_safe);
+      at::Tensor go_right = is_right ? gaudi_le_tensor(v, q_1d) : gaudi_lt_tensor(v, q_1d);
+      at::Tensor step_r = gaudi_logical_and(active, go_right);
+      at::Tensor step_l = gaudi_logical_and(active, gaudi_logical_not(go_right));
+      lo = gaudi_where_self(step_r, gaudi_add_scalar(mid, at::Scalar(1), at::Scalar(1)), lo);
+      hi = gaudi_where_self(step_l, mid, hi);
+    }
+    res_i32 = lo.view(self.sizes());
+  } else {
+    TORCH_CHECK(seq.dim() == q.dim(),
+                "gaudi::searchsorted: ND sorted_sequence must match values rank");
+    int64_t B = 1;
+    for (int64_t d = 0; d < seq.dim() - 1; ++d) {
+      TORCH_CHECK(seq.size(d) == q.size(d),
+                  "gaudi::searchsorted: leading dim mismatch at dim ", d);
+      B *= seq.size(d);
+    }
+    const int64_t K = q.size(-1);
+    at::Tensor seq_2d = seq.view({B, N});
+    at::Tensor q_2d = q.view({B, K});
+    at::Tensor lo = at::zeros({B, K}, i32_opts);
+    at::Tensor hi = at::empty({B, K}, i32_opts);
+    gaudi_fill_scalar_(hi, at::Scalar(N));
+    for (int s = 0; s < steps; ++s) {
+      at::Tensor active = gaudi_lt_tensor(lo, hi);
+      at::Tensor mid = gaudi_bitwise_rshift_scalar(
+          gaudi_add_tensor(lo, hi, at::Scalar(1)), at::Scalar(1));
+      at::Tensor mid_safe = gaudi_clamp_max(mid, at::Scalar(N - 1));
+      at::Tensor v = gaudi_gather(seq_2d, 1, mid_safe, /*sparse_grad=*/false);
+      at::Tensor go_right = is_right ? gaudi_le_tensor(v, q_2d) : gaudi_lt_tensor(v, q_2d);
+      at::Tensor step_r = gaudi_logical_and(active, go_right);
+      at::Tensor step_l = gaudi_logical_and(active, gaudi_logical_not(go_right));
+      lo = gaudi_where_self(step_r, gaudi_add_scalar(mid, at::Scalar(1), at::Scalar(1)), lo);
+      hi = gaudi_where_self(step_l, mid, hi);
+    }
+    res_i32 = lo.view(self.sizes());
+  }
+
+  gaudi_copy_from(res_i32, out, false);
+  return out;
+}
+
+at::Tensor gaudi_searchsorted_tensor(
+    const at::Tensor& sorted_sequence,
+    const at::Tensor& self,
+    bool out_int32,
+    bool right,
+    std::optional<c10::string_view> side,
+    const std::optional<at::Tensor>& sorter) {
+  at::Tensor out = at::empty(self.sizes(), self.options().dtype(out_int32 ? at::kInt : at::kLong));
+  return gaudi_searchsorted_tensor_out(sorted_sequence, self, out_int32, right, side, sorter, out);
+}
+
+at::Tensor& gaudi_searchsorted_scalar_out(
+    const at::Tensor& sorted_sequence,
+    const at::Scalar& self,
+    bool out_int32,
+    bool right,
+    std::optional<c10::string_view> side,
+    const std::optional<at::Tensor>& sorter,
+    at::Tensor& out) {
+  TORCH_CHECK(sorted_sequence.dim() == 1,
+              "gaudi::searchsorted.Scalar: sorted_sequence must be 1D");
+  const at::ScalarType q_st = at::result_type(sorted_sequence, self);
+  at::Tensor q = at::empty({}, sorted_sequence.options().dtype(q_st));
+  gaudi_fill_scalar_(q, self);
+  return gaudi_searchsorted_tensor_out(sorted_sequence, q, out_int32, right, side, sorter, out);
+}
+
+at::Tensor gaudi_searchsorted_scalar(
+    const at::Tensor& sorted_sequence,
+    const at::Scalar& self,
+    bool out_int32,
+    bool right,
+    std::optional<c10::string_view> side,
+    const std::optional<at::Tensor>& sorter) {
+  at::Tensor out = at::empty({}, sorted_sequence.options().dtype(out_int32 ? at::kInt : at::kLong));
+  return gaudi_searchsorted_scalar_out(sorted_sequence, self, out_int32, right, side, sorter, out);
 }
 
 uint32_t encode_scatter_scalar_bits(at::ScalarType st, const at::Scalar& value) {
@@ -5931,6 +6146,13 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("index_fill_.int_Tensor", TORCH_FN(gaudi_index_fill_tensor_));
   m.impl("index_fill.int_Scalar", TORCH_FN(gaudi_index_fill_scalar));
   m.impl("index_fill.int_Tensor", TORCH_FN(gaudi_index_fill_tensor));
+  m.impl("index_copy_", TORCH_FN(gaudi_index_copy_inplace));
+  m.impl("index_copy", TORCH_FN(gaudi_index_copy));
+  m.impl("index_copy.out", TORCH_FN(gaudi_index_copy_out));
+  m.impl("searchsorted.Tensor", TORCH_FN(gaudi_searchsorted_tensor));
+  m.impl("searchsorted.Tensor_out", TORCH_FN(gaudi_searchsorted_tensor_out));
+  m.impl("searchsorted.Scalar", TORCH_FN(gaudi_searchsorted_scalar));
+  m.impl("searchsorted.Scalar_out", TORCH_FN(gaudi_searchsorted_scalar_out));
   m.impl("gather", TORCH_FN(gaudi_gather));
   m.impl("gather.out", TORCH_FN(gaudi_gather_out));
   m.impl("scatter_.src", TORCH_FN(gaudi_scatter_src_inplace));
