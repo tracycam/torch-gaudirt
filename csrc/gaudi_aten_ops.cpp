@@ -1287,7 +1287,7 @@ at::Tensor& launch_i64_binary_scalar_out(const at::Tensor& self, int64_t b_scala
 // -----------------------------------------------------------------------------
 
 enum class UnaryKind {
-  Neg, Abs, Exp, Log, Rcp, Rsqrt, Sqrt, Silu, Sigmoid, Tanh, Relu, GeluErf, GeluTanh, Sin, Cos
+  Neg, Abs, Exp, Log, Rcp, Rsqrt, Sqrt, Silu, Sigmoid, Tanh, Relu, GeluErf, GeluTanh, Softplus, Sin, Cos
 };
 
 at::Tensor& launch_gaudi_unary_out(const at::Tensor& self, at::Tensor& out,
@@ -1350,6 +1350,7 @@ at::Tensor& launch_gaudi_unary_out(const at::Tensor& self, at::Tensor& out,
       case UnaryKind::Relu:     y = b.relu(x); break;
       case UnaryKind::GeluErf:  y = b.gelu_erf(x); break;
       case UnaryKind::GeluTanh: y = b.gelu_tanh(x); break;
+      case UnaryKind::Softplus: y = b.softplus(x); break;
       case UnaryKind::Sin:      y = b.sin(x); break;
       case UnaryKind::Cos:      y = b.cos(x); break;
     }
@@ -1412,6 +1413,67 @@ at::Tensor& gaudi_gelu_out(const at::Tensor& self, c10::string_view approximate,
 at::Tensor gaudi_gelu(const at::Tensor& self, c10::string_view approximate) {
   at::Tensor out = at::empty(self.sizes(), self.options());
   return gaudi_gelu_out(self, approximate, out);
+}
+
+at::Tensor& gaudi_softplus_out(const at::Tensor& self,
+                               const at::Scalar& beta_s,
+                               const at::Scalar& threshold_s,
+                               at::Tensor& out) {
+  const float beta = static_cast<float>(beta_s.toDouble());
+  const float threshold = static_cast<float>(threshold_s.toDouble());
+  TORCH_CHECK(beta != 0.0f, "gaudi::softplus: beta must be non-zero");
+  if (beta == 1.0f && threshold == 20.0f) {
+    return launch_gaudi_unary_out(self, out, UnaryKind::Softplus, "softplus");
+  }
+  const int dev = require_gaudi_device(self, "gaudi::softplus");
+  require_gaudi_device(out, "gaudi::softplus out", dev);
+  require_float_codegen_dtype(self.scalar_type(), "gaudi::softplus");
+  TORCH_CHECK(self.scalar_type() == out.scalar_type(), "gaudi::softplus: dtype mismatch");
+  if (out.sizes() != self.sizes()) {
+    out.resize_(self.sizes());
+  }
+  TORCH_CHECK(out.is_contiguous(), "gaudi::softplus: contiguous output tensor required");
+  if (self.numel() == 0) return out;
+
+  at::Tensor src = self.is_contiguous() ? self : self.contiguous();
+  const auto dt = to_gaudirt_dtype(src.scalar_type(), "gaudi::softplus");
+  uint32_t rows = 0u, cols = 0u;
+  flatten_2d_shape(src, rows, cols);
+  const std::string key = std::string("aten_u_softplus_bt_") + aten_dt_tag(dt);
+  const auto* spec = get_cached_aten_spec(key, [&]() {
+    gaudirt::ops::PointwiseBuilder b(key);
+    auto x = b.input(dt);
+    auto b_srf = b.scalar_f32();
+    auto inv_b_srf = b.scalar_f32();
+    auto th_srf = b.scalar_f32();
+    auto bx = b.mul(x, b_srf);
+    auto bx_safe = b.min(bx, th_srf);
+    auto sp = b.mul(b.log(b.add(b.constant(1.0f), b.exp(bx_safe))), inv_b_srf);
+    auto y = b.where(b.cmp_gt(bx, th_srf), x, sp);
+    b.output(y, dt);
+    return b.build();
+  });
+
+  ScopedContext ctx(dev);
+  const grt_addr_t xa = resolve_tensor_addr(dev, src);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  gaudirt::ops::launch_pointwise(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), *spec,
+      {gaudirt::capi::to_addr_ref(xa)}, {gaudirt::capi::to_addr_ref(oa)},
+      rows, cols,
+      {gaudirt::SrfArg::f32(beta),
+       gaudirt::SrfArg::f32(1.0f / beta),
+       gaudirt::SrfArg::f32(threshold)});
+  const size_t nb = tensor_nbytes(out);
+  track_op(ctx, {{xa, nb}}, {{oa, nb}});
+  return out;
+}
+
+at::Tensor gaudi_softplus(const at::Tensor& self,
+                          const at::Scalar& beta,
+                          const at::Scalar& threshold) {
+  at::Tensor out = at::empty(self.sizes(), self.options());
+  return gaudi_softplus_out(self, beta, threshold, out);
 }
 at::Tensor& gaudi_gelu_inplace(at::Tensor& self, c10::string_view approximate) {
   return gaudi_gelu_out(self, approximate, self);
@@ -5457,6 +5519,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("gelu", TORCH_FN(gaudi_gelu));
   m.impl("gelu.out", TORCH_FN(gaudi_gelu_out));
   m.impl("gelu_", TORCH_FN(gaudi_gelu_inplace));
+  m.impl("softplus", TORCH_FN(gaudi_softplus));
+  m.impl("softplus.out", TORCH_FN(gaudi_softplus_out));
   m.impl("logical_not", TORCH_FN(gaudi_logical_not));
   m.impl("logical_not.out", TORCH_FN(gaudi_logical_not_out));
   m.impl("logical_not_", TORCH_FN(gaudi_logical_not_inplace));
