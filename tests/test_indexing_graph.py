@@ -119,17 +119,31 @@ def test_arange_strided_out(module, dtype):
 def test_rebind_index_output_unaligned(module):
     device = f"gaudi:{module}"
     n = 4097
+    # 1. Capturing with a 256B-aligned prototype commits the 256B PatchSlot alignment
+    #    contract (unlocking 24-TPC parallel arange); rebinding to an unaligned slice
+    #    must be rejected atomically before replay can touch neighbor cache lines.
     prototype = torch.empty(n, dtype=torch.int32, device=device)
     backing = torch.full((n + 2,), -1, dtype=torch.int32, device=device)
-    with torch.gaudi.graph(module) as graph:
-        slot = graph.mark_param(prototype)
+    with torch.gaudi.graph(module) as aligned_graph:
+        slot = aligned_graph.mark_param(prototype)
         torch.arange(n, out=prototype)
-    graph.set_tensor(slot, backing[1:-1])
-    graph.replay()
+    with pytest.raises(ValueError, match="alignment contract"):
+        aligned_graph.set_tensor(slot, backing[1:-1])
+    aligned_graph.close()
+
+    # 2. Capturing with an unaligned prototype selects the safe 1-TPC unaligned path,
+    #    allowing subsequent rebinding to any other unaligned slice with intact sentinels.
+    proto_backing = torch.full((n + 2,), -1, dtype=torch.int32, device=device)
+    proto_unaligned = proto_backing[1:-1]
+    with torch.gaudi.graph(module) as unaligned_graph:
+        u_slot = unaligned_graph.mark_param(proto_unaligned)
+        torch.arange(n, out=proto_unaligned)
+    unaligned_graph.set_tensor(u_slot, backing[1:-1])
+    unaligned_graph.replay()
     actual = backing.cpu()
     assert actual[0] == actual[-1] == -1
     assert torch.equal(actual[1:-1], torch.arange(n))
-    graph.close()
+    unaligned_graph.close()
 
 
 def test_topk_across_graph_segment(module):
