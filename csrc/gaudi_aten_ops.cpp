@@ -40,6 +40,9 @@ at::Tensor gaudi_to_copy(const at::Tensor& self,
                          bool non_blocking,
                          std::optional<at::MemoryFormat> memory_format_opt);
 at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st);
+at::Tensor gaudi_index_select(const at::Tensor& self, int64_t dim, const at::Tensor& index);
+at::Tensor gaudi_div_scalar_mode(const at::Tensor& self, const at::Scalar& other,
+                                 std::optional<c10::string_view> rounding_mode);
 void launch_gaudi_gemm(const at::Tensor& a, const at::Tensor& b, at::Tensor& out,
                        bool accumulate, const char* op_name);
 
@@ -684,11 +687,35 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
       }
     }
 
-    // Fast O(1)-op broadcast copies for arbitrary leading-dim or trailing-dim `.expand()` views
-    // (eliminates the 4096-slice EDMA limit for `[bs, N, K]` broadcast patterns in Eager & Capture!).
+    // Fast O(1)-op broadcast copies for arbitrary leading-dim, trailing-dim, or middle-dim
+    // `.expand()` views (eliminates the 4096-slice EDMA limit in Eager & Capture!).
     if (dst.is_contiguous() && self.dim() >= 2 && !self.storage().is_alias_of(dst.storage())) {
       const int64_t esz = static_cast<int64_t>(self.element_size());
       const int64_t nd = self.dim();
+
+      // If `self` has any zero-stride broadcast dims AND its un-broadcasted base is
+      // non-contiguous (e.g. `primes[:, i].expand(T, ...)` with strides `[0, 24, 1]`),
+      // materialize the compact base ONCE so Pattern A/B/C broadcasts in O(1) ops.
+      bool has_bcast_dim = false;
+      std::vector<int64_t> unb_sz(static_cast<size_t>(nd));
+      std::vector<int64_t> unb_st(static_cast<size_t>(nd));
+      for (int64_t d = 0; d < nd; ++d) {
+        if (self.size(d) > 1 && self.stride(d) == 0) {
+          has_bcast_dim = true;
+          unb_sz[static_cast<size_t>(d)] = 1;
+          unb_st[static_cast<size_t>(d)] = 0;
+        } else {
+          unb_sz[static_cast<size_t>(d)] = self.size(d);
+          unb_st[static_cast<size_t>(d)] = self.stride(d);
+        }
+      }
+      if (has_bcast_dim) {
+        at::Tensor unb = self.as_strided(unb_sz, unb_st, self.storage_offset());
+        if (!unb.is_contiguous()) {
+          at::Tensor base = unb.contiguous();
+          return gaudi_copy_from(base.expand(dst.sizes()), dst, false);
+        }
+      }
 
       // Pattern A: trailing contiguous suffix of C elements repeated R times (`strides = [0,..,0, ..., 1]`).
       {
@@ -827,6 +854,33 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
             }
           }
         }
+      }
+
+      // Pattern C: general multi-axis / middle-dim broadcast on a contiguous un-broadcasted base
+      // (decomposes axis-by-axis into Pattern A / Pattern B / O(1) row-gather with zero slice limit).
+      if (has_bcast_dim) {
+        at::Tensor cur = self.as_strided(unb_sz, unb_st, self.storage_offset());
+        std::vector<int64_t> cur_sz = unb_sz;
+        for (int64_t d = nd - 1; d >= 0; --d) {
+          const int64_t rep = dst.size(d);
+          if (rep <= cur_sz[static_cast<size_t>(d)]) continue;
+          int64_t outer = 1;
+          for (int64_t i = 0; i < d; ++i) outer *= cur_sz[static_cast<size_t>(i)];
+          int64_t inner = 1;
+          for (int64_t i = d + 1; i < nd; ++i) inner *= cur_sz[static_cast<size_t>(i)];
+          std::vector<int64_t> next_sz = cur_sz;
+          next_sz[static_cast<size_t>(d)] = rep;
+          if (outer == 1 || inner == 1) {
+            cur = cur.expand(next_sz).contiguous();
+          } else {
+            at::Tensor idx = gaudi_div_scalar_mode(
+                at::arange(0, outer * rep, cur.options().dtype(at::kInt)),
+                at::Scalar(rep), c10::string_view("floor"));
+            cur = gaudi_index_select(cur.view({outer, inner}), 0, idx).view(next_sz);
+          }
+          cur_sz = std::move(next_sz);
+        }
+        return gaudi_copy_from(cur, dst, false);
       }
     }
 
