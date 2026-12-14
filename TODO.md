@@ -25,3 +25,11 @@
 | W2 删除 Argmax 重复调度 | ATen 与自定义入口共享 L2 工作区契约，核对设备输出与图回放 | [x] | f89db51 | 闭环解码和索引回放通过。151936 列单行从 12.18 降至 9.18 µs，显式工作区保留 |
 | W3 设备变长行写入 | 每批 0 次主机回读，至多 4 次 TPC 发射，验证空段、跨行、图回放和 128K 行宽实测 | [x] | da8f31a | 跨缓存行、空段、70 段变化回放均通过。128K 宽 48 行从 1202.11 降至 17.98 µs |
 | W4 分块尺度回归 | 对拍 K 尾块、多列块、跨行块、任意 N 组宽、原地残差和图回放 | [x] | 83717b2 | 4 组分块投影精确回放通过，含 K=272、N 组宽 73 和多轴分块。共 53 项选定回归通过 |
+
+## Phase A/B/C：主机大页观测、单图重叠与通用融合
+
+| 步骤编号与内容 | 预期目标与判据 | 完成情况 | Commit ID | 实际效果（实测数据与代价） |
+| :--- | :--- | :---: | :---: | :--- |
+| A3 Host PMMU 大页观测与 2 MiB 对齐注册 | 暴露 `host_mapping_is_hugepage`（映射自 `grt_host_mapping_is_hugepage`）与 2 MiB 对齐验证，闭环设备侧大页观测 | [~] | 25aaee2 | 已打通 `grt_host_mapping_is_hugepage` → `gaudi_runtime` → `gaudi_pybind` → `torch.gaudi.host_mapping_is_hugepage`。纯主机 `_C.so` 构建与 `test_host_unit.py` 4/4 通过，`TORCH_GAUDIRT_WITH_DEVICE=1` C++ 语法零警告；待真机重编验证 PMMU 映射 |
+| B2 单图 Fork-Join 通信计算重叠 | 通过标准 `torch.gaudi.Stream` / `Event` 与 `ProcessGroupGaudi` 贯通底层 Fork-Join 单图并发 | [ ] | — | 规划中 |
+| C2 轻量 FX → VLIW 融合前端与 `complex64` | 将纯 elementwise / row-reduce 子图自动下沉到 `PointwiseBuilder` / `RowReduceBuilder`，补齐 `complex64` 实虚视图 | [ ] | — | 规划中 |
