@@ -322,6 +322,11 @@ PYBIND11_MODULE(_C, m) {
     py::gil_scoped_release nogil;
     host_unregister_memory(d, dev_addr);
   }, py::arg("dev_addr"), py::arg("device") = -1);
+
+  m.def("host_mapping_is_hugepage", [](uint64_t dev_addr, int dev) -> bool {
+    const int d = resolve_dev(dev);
+    return host_mapping_is_hugepage(d, dev_addr);
+  }, py::arg("dev_addr"), py::arg("device") = -1);
 #else
   m.def("has_device_support", []() -> bool { return false; });
   m.def("device_count", []() -> int { return 0; });
@@ -356,6 +361,9 @@ PYBIND11_MODULE(_C, m) {
   }, py::arg("host_ptr"), py::arg("nbytes"), py::arg("device") = -1);
   m.def("host_unregister", [](uint64_t, int) {
     throw_no_device("host_unregister");
+  }, py::arg("dev_addr"), py::arg("device") = -1);
+  m.def("host_mapping_is_hugepage", [](uint64_t, int) -> bool {
+    throw_no_device("host_mapping_is_hugepage");
   }, py::arg("dev_addr"), py::arg("device") = -1);
 #endif
 

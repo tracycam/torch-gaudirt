@@ -251,11 +251,15 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
         torch.gaudi.host_register(torch.empty((4, 4), dtype=torch.uint8).t())  # non-contiguous
     with pytest.raises(ValueError):
         torch.gaudi.host_unregister(0)
+    with pytest.raises(ValueError):
+        torch.gaudi.host_mapping_is_hugepage(0)
     if not torch.gaudi.has_device_support():
         with pytest.raises(RuntimeError):
             torch.gaudi.host_register(torch.empty((64,), dtype=torch.uint8))
         with pytest.raises(RuntimeError):
             torch.gaudi.host_unregister(0x1000)
+        with pytest.raises(RuntimeError):
+            torch.gaudi.host_mapping_is_hugepage(0x1000)
 
     # Verify standard torch.distributed 'gaudi' backend plugin is registered!
     if torch.distributed.is_available():

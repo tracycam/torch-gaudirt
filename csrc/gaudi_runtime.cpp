@@ -747,6 +747,31 @@ void host_unregister_memory(int device_idx, uint64_t dev_addr) {
   }
 }
 
+bool host_mapping_is_hugepage(int device_idx, uint64_t dev_addr) {
+  TORCH_CHECK(device_idx >= 0 && device_idx < kMaxGaudiDevices,
+              "torch_gaudirt::host_mapping_is_hugepage: device index ", device_idx, " out of range");
+  TORCH_CHECK(dev_addr != 0ull,
+              "torch_gaudirt::host_mapping_is_hugepage: dev_addr must be non-zero");
+  std::lock_guard<std::mutex> lk(g_pinned_mu);
+  const auto& tbl = g_pinned_by_dev[static_cast<size_t>(device_idx)];
+  const auto& va_map = g_host_reg_by_dev_va[static_cast<size_t>(device_idx)];
+  auto vit = va_map.find(dev_addr);
+  if (vit != va_map.end()) {
+    auto it = tbl.find(vit->second);
+    if (it != tbl.end() && it->second.mapping && it->second.dev_addr == dev_addr) {
+      return grt_host_mapping_is_hugepage(it->second.mapping) == 1;
+    }
+  }
+  for (const auto& kv : tbl) {
+    if (kv.second.mapping && kv.second.dev_addr == dev_addr) {
+      return grt_host_mapping_is_hugepage(kv.second.mapping) == 1;
+    }
+  }
+  TORCH_CHECK(false,
+              "torch_gaudirt::host_mapping_is_hugepage: dev_addr is not registered on gaudi:",
+              device_idx);
+}
+
 void check_grt(int32_t rc, const char* what) {
   if (rc == GRT_OK) return;
   const char* msg = grt_last_error();

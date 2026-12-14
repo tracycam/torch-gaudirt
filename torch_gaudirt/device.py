@@ -445,6 +445,17 @@ def host_unregister(
     _C.host_unregister(addr, _normalize_device_index(device))
 
 
+def host_mapping_is_hugepage(
+    dev_addr: int,
+    device: Optional[Union[int, str, torch.device]] = None,
+) -> bool:
+    """Return True iff `dev_addr` is mapped into Gaudi2's 2 MiB Host PMMU hugepage VA pool."""
+    addr = int(dev_addr)
+    if addr <= 0:
+        raise ValueError("torch.gaudi.host_mapping_is_hugepage: dev_addr must be > 0")
+    return bool(_C.host_mapping_is_hugepage(addr, _normalize_device_index(device)))
+
+
 device = _DeviceContext
 
 

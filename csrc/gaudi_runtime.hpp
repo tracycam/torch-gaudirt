@@ -136,5 +136,6 @@ bool lookup_pinned_host_dev_addr(int device_idx,
 // PDMA / direct TPC gathers recognize it automatically). Returns device VA.
 uint64_t host_register_memory(int device_idx, uintptr_t host_ptr, size_t nbytes);
 void host_unregister_memory(int device_idx, uint64_t dev_addr);
+bool host_mapping_is_hugepage(int device_idx, uint64_t dev_addr);
 
 }  // namespace torch_gaudirt
