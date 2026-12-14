@@ -1,0 +1,246 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Silicon correctness, negative-contract, launch-count, and bandwidth gates
+for core device primitives (transpose, FP8 E4M3FN cast, searchsorted, index_copy_,
+and zero-sync boolean mask assignment)."""
+
+from __future__ import annotations
+
+import os
+import statistics
+import time
+
+import pytest
+import torch
+
+
+@pytest.fixture(scope="module")
+def module():
+    selected = os.environ.get("GAUDI_TEST_MODULE_ID")
+    if selected is None:
+        pytest.skip("select a free Gaudi with GAUDI_TEST_MODULE_ID")
+    pytest.importorskip("torch_gaudirt")
+    if not torch.gaudi.is_available():
+        pytest.skip("no Gaudi device available")
+    idx = int(selected)
+    torch.gaudi.set_device(idx)
+    return idx
+
+
+def _bench_us(module: int, fn, warmup: int = 8, iters: int = 30) -> float:
+    for _ in range(warmup):
+        fn()
+    torch.gaudi.synchronize(module)
+    times = []
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        fn()
+        torch.gaudi.synchronize(module)
+        times.append((time.perf_counter() - t0) * 1e6)
+    return statistics.median(times)
+
+
+def _capture_stats(module: int, fn):
+    fn()
+    torch.gaudi.synchronize(module)
+    with torch.gaudi.graph(module) as g:
+        fn()
+    stats = g.stats
+    g.close()
+    return stats
+
+
+def test_transpose_batched_bit_exact_all_widths(module):
+    dev = f"gaudi:{module}"
+    for dt in [torch.uint8, torch.bfloat16, torch.float32, torch.int64]:
+        for shape, dims in [
+            ((1, 1), (0, 1)),
+            ((1, 17), (0, 1)),
+            ((17, 1), (0, 1)),
+            ((13, 37), (0, 1)),
+            ((3, 17, 19), (1, 2)),
+            ((5, 129, 257), (1, 2)),
+            ((257, 1024, 8), (0, 1)),
+            ((64, 8, 1014), (1, 2)),
+        ]:
+            if dt == torch.uint8:
+                x = torch.randint(0, 256, shape, dtype=dt)
+            elif dt == torch.int64:
+                x = torch.randint(-(10**12), 10**12, shape, dtype=dt)
+            else:
+                x = torch.randn(shape, dtype=dt)
+            ref = x.transpose(*dims).contiguous()
+            got = x.to(dev).transpose(*dims).contiguous().cpu()
+            assert torch.equal(got, ref), f"Mismatch for {dt} {shape} dims={dims}"
+
+    # Packed small-M 256B-coalesced path (M in {2, 4, 8, 16, 32})
+    for m in [2, 4, 8, 16, 32]:
+        for b, n in [(1, 1), (1, 17), (7, 137), (16, 1014)]:
+            x = torch.randn((b, m, n), dtype=torch.float32)
+            ref = x.transpose(1, 2).contiguous()
+            got = x.to(dev).transpose(1, 2).contiguous().cpu()
+            assert torch.equal(got, ref), f"Mismatch packed u32 B={b} M={m} N={n}"
+
+
+@pytest.mark.parametrize(
+    "src_shape,perm,dtype,min_gb_s",
+    [
+        ((257, 1024, 8), (1, 0, 2), torch.bfloat16, 80.0),
+        ((1014, 8112, 8), (1, 0, 2), torch.bfloat16, 150.0),
+        ((8109, 8, 1014), (0, 2, 1), torch.float32, 80.0),
+    ],
+)
+def test_transpose_bandwidth_and_single_launch_gate(module, src_shape, perm, dtype, min_gb_s):
+    dev = f"gaudi:{module}"
+    x_cpu = torch.randn(src_shape, dtype=dtype)
+    x = x_cpu.to(dev)
+    view = x.permute(*perm)
+    out = torch.empty(view.shape, dtype=dtype, device=dev)
+    out.copy_(view)
+    assert torch.equal(out.cpu(), x_cpu.permute(*perm).contiguous())
+
+    st = _capture_stats(module, lambda: out.copy_(view))
+    assert st.num_tpc_ops == 1, f"Expected 1 TPC launch, got {st}"
+
+    us = _bench_us(module, lambda: out.copy_(view))
+    rw_gb = 2.0 * out.numel() * out.element_size() / 1e9
+    gb_s = rw_gb / (us * 1e-6)
+    assert gb_s >= min_gb_s, f"Transpose bandwidth regression: {gb_s:.1f} GB/s < {min_gb_s} GB/s ({us:.1f} us)"
+
+
+def test_fp8_e4m3fn_cast_bit_exact_and_speed_gate(module):
+    dev = f"gaudi:{module}"
+    # 256/256 fp8 -> f32 bit-exact (including NaN payload)
+    fp8_all = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    ref_f32 = fp8_all.to(torch.float32)
+    got_f32 = fp8_all.to(dev).to(torch.float32).cpu()
+    assert torch.equal(got_f32.view(torch.int32), ref_f32.view(torch.int32))
+
+    # 100,025 f32 -> fp8 bit-exact (subnormals, RTNE ties, overflow, Inf, NaN)
+    edge = torch.tensor(
+        [
+            0.0, -0.0, 2**-12, 2**-11, 2**-10, 1.5 * 2**-9, 2.5 * 2**-9, 7.5 * 2**-9,
+            2**-6, -2**-6, 1.0, -1.0, 448.0, -448.0, 464.0, -464.0, 464.001, 480.0,
+            1e10, -1e10, float("inf"), float("-inf"), float("nan"),
+        ],
+        dtype=torch.float32,
+    )
+    rng = torch.Generator().manual_seed(7)
+    f32_all = torch.cat([edge, torch.randn(100000, generator=rng, dtype=torch.float32) * 300.0])
+    ref_fp8 = f32_all.to(torch.float8_e4m3fn)
+    got_fp8 = f32_all.to(dev).to(torch.float8_e4m3fn).cpu()
+    assert torch.equal(got_fp8.view(torch.uint8), ref_fp8.view(torch.uint8))
+
+    # Vectorized speed gate (512x5120 scalar regression was 7,870 us; SIMD is ~55 us)
+    x = (torch.randn((512, 5120), dtype=torch.float32) * 200.0).to(dev)
+    y = torch.empty((512, 5120), dtype=torch.float8_e4m3fn, device=dev)
+    us = _bench_us(module, lambda: y.copy_(x))
+    assert us < 500.0, f"FP8 cast latency regression: {us:.1f} us >= 500 us"
+
+
+def test_searchsorted_nan_semantics_and_single_launch_gate(module):
+    dev = f"gaudi:{module}"
+    for dt in [torch.float32, torch.bfloat16]:
+        for side in ["left", "right"]:
+            s1 = torch.tensor([0.0, 4.0, 7.0], dtype=dt)
+            q1 = torch.tensor([float("nan"), -1.0, 0.0, 4.0, 7.0, 8.0], dtype=dt)
+            assert torch.equal(
+                torch.searchsorted(s1.to(dev), q1.to(dev), side=side).cpu(),
+                torch.searchsorted(s1, q1, side=side),
+            )
+            s2 = torch.tensor([0.0, 4.0, float("nan"), float("nan")], dtype=dt)
+            q2 = torch.tensor([0.0, 4.0, float("nan")], dtype=dt)
+            assert torch.equal(
+                torch.searchsorted(s2.to(dev), q2.to(dev), side=side).cpu(),
+                torch.searchsorted(s2, q2, side=side),
+            )
+
+    for dt in [torch.float32, torch.bfloat16, torch.int32, torch.int64]:
+        for batched in [False, True]:
+            for side in ["left", "right"]:
+                for out_i32 in [False, True]:
+                    seq_shape = (5, 137) if batched else (137,)
+                    seq = (
+                        torch.randint(-50, 50, seq_shape, dtype=dt)
+                        if dt in (torch.int32, torch.int64)
+                        else torch.randn(seq_shape, dtype=dt)
+                    ).sort(dim=-1).values
+                    q = (
+                        torch.randint(-60, 60, (5, 73), dtype=dt)
+                        if dt in (torch.int32, torch.int64)
+                        else torch.randn((5, 73), dtype=dt)
+                    )
+                    ref = torch.searchsorted(seq, q, side=side, out_int32=out_i32)
+                    got = torch.searchsorted(seq.to(dev), q.to(dev), side=side, out_int32=out_i32).cpu()
+                    assert got.dtype == ref.dtype and torch.equal(got, ref)
+
+    for n in [16, 8192, 131072]:
+        seq = torch.arange(n, dtype=torch.int64).to(dev)
+        q = torch.randint(0, n, (256,), dtype=torch.int64).to(dev)
+        out = torch.empty((256,), dtype=torch.int64, device=dev)
+        st = _capture_stats(module, lambda: torch.searchsorted(seq, q, out=out))
+        assert st.num_tpc_ops == 1, f"Expected 1 TPC launch for searchsorted N={n}, got {st}"
+
+
+def test_index_copy_strict_contract_and_single_launch_gate(module):
+    dev = f"gaudi:{module}"
+    base = torch.zeros((4, 8), dtype=torch.bfloat16, device=dev)
+
+    with pytest.raises(RuntimeError):
+        base.index_copy_(0, torch.tensor([0], dtype=torch.int32, device=dev),
+                         torch.ones((1, 8), dtype=torch.bfloat16, device=dev))
+    with pytest.raises(RuntimeError):
+        base.index_copy_(0, torch.tensor([0, 1], dtype=torch.int64, device=dev),
+                         torch.ones((1, 8), dtype=torch.bfloat16, device=dev))
+    with pytest.raises(IndexError):
+        base.index_copy_(0, torch.tensor([-1], dtype=torch.int64, device=dev),
+                         torch.ones((1, 8), dtype=torch.bfloat16, device=dev))
+    with pytest.raises(IndexError):
+        base.index_copy_(0, torch.tensor([4], dtype=torch.int64, device=dev),
+                         torch.ones((1, 8), dtype=torch.bfloat16, device=dev))
+    with pytest.raises(RuntimeError):
+        base.index_copy_(0, torch.tensor([0], dtype=torch.int64, device=dev),
+                         torch.ones((1, 8), dtype=torch.float32, device=dev))
+    with pytest.raises(RuntimeError):
+        base.index_copy_(0, torch.tensor([0], dtype=torch.int64, device=dev),
+                         torch.ones((1, 7), dtype=torch.bfloat16, device=dev))
+
+    for dt in [torch.bfloat16, torch.float32, torch.int64, torch.uint8]:
+        for shape, dim, idx_list in [
+            ((16, 64), 0, [3, 0, 15, 7]),
+            ((1, 16, 32), 1, [15, 2, 0]),
+            ((16, 32, 8), 1, [31, 0, 12, 5]),
+            ((64, 16, 37), 2, [36, 1, 18, 0]),
+        ]:
+            src_shape = list(shape)
+            src_shape[dim] = len(idx_list)
+            if dt in (torch.int64, torch.uint8):
+                a = torch.randint(0, 100, shape, dtype=dt)
+                s = torch.randint(0, 100, src_shape, dtype=dt)
+            else:
+                a = torch.randn(shape, dtype=dt)
+                s = torch.randn(src_shape, dtype=dt)
+            idx = torch.tensor(idx_list, dtype=torch.int64)
+            ref = a.clone().index_copy_(dim, idx, s)
+            got = a.to(dev).index_copy_(dim, idx.to(dev), s.to(dev)).cpu()
+            assert torch.equal(got, ref)
+
+    for outer in [1, 16, 512]:
+        dst = torch.zeros((outer, 32, 64), dtype=torch.bfloat16, device=dev)
+        src = torch.ones((outer, 8, 64), dtype=torch.bfloat16, device=dev)
+        idx = torch.tensor([0, 4, 8, 12, 16, 20, 24, 28], dtype=torch.int64, device=dev)
+        st = _capture_stats(module, lambda: dst.index_copy_(1, idx, src))
+        assert st.num_tpc_ops == 1, f"Expected 1 TPC launch for index_copy_ outer={outer}, got {st}"
+
+
+def test_bool_mask_row_broadcast_zero_sync_capture(module):
+    dev = f"gaudi:{module}"
+    span = torch.randn((32, 128), dtype=torch.bfloat16).to(dev)
+    types = torch.randint(0, 3, (32,), dtype=torch.int32).to(dev)
+    vec = torch.randn((128,), dtype=torch.bfloat16).to(dev)
+    ref = span.cpu().clone()
+    ref[types.cpu() == 0] = vec.cpu()
+
+    span_out = span.clone()
+    st = _capture_stats(module, lambda: span_out.__setitem__(types == 0, vec))
+    assert st.num_tpc_ops >= 1
+    assert torch.equal(span_out.cpu(), ref)
