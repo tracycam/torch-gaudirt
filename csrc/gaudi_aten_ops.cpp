@@ -846,43 +846,14 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
               track_op(ctx, {{sa, static_cast<size_t>(R * esz)}}, {{da, tensor_nbytes(dst)}});
               return dst;
             }
-            if (esz == 8 && static_cast<uint64_t>(R) * static_cast<uint64_t>(C) <=
-                                static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-              const auto f32_opts = dst.options().dtype(at::kFloat);
-              at::Tensor lo_in = at::empty({R}, f32_opts);
-              at::Tensor hi_in = at::empty({R}, f32_opts);
-              at::Tensor lo_bc = at::empty({R, C}, f32_opts);
-              at::Tensor hi_bc = at::empty({R, C}, f32_opts);
-              const grt_addr_t loa = resolve_tensor_addr(dev, lo_in);
-              const grt_addr_t hia = resolve_tensor_addr(dev, hi_in);
-              const grt_addr_t lba = resolve_tensor_addr(dev, lo_bc);
-              const grt_addr_t hba = resolve_tensor_addr(dev, hi_bc);
-              auto& strm = gaudirt::capi::stream(ctx);
-              const auto sa_ref = gaudirt::capi::to_addr_ref(sa);
-              const auto da_ref = gaudirt::capi::to_addr_ref(da);
-              strm.edma_copy_2d({gaudirt::capi::to_addr_ref(loa), sa_ref, 4u, static_cast<uint32_t>(R), 4u, 8u});
-              strm.edma_copy_2d({gaudirt::capi::to_addr_ref(hia), sa_ref + 4ll, 4u, static_cast<uint32_t>(R), 4u, 8u});
-              const std::string key = "aten_bcast_rowvec_f32";
-              const auto* spec = get_cached_aten_spec(key, [&]() {
-                gaudirt::ops::PointwiseBuilder b(key);
-                b.output(b.input(gaudirt::DType::FP32, gaudirt::ops::Broadcast::RowVec), gaudirt::DType::FP32);
-                return b.build();
-              });
-              gaudirt::ops::launch_pointwise(
-                  strm, gaudirt::capi::kernel_cache(ctx), *spec,
-                  {gaudirt::capi::to_addr_ref(loa)}, {gaudirt::capi::to_addr_ref(lba)},
+            if (esz == 8 &&
+                static_cast<uint64_t>(R) * 2ull <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
+                static_cast<uint64_t>(C) * 2ull <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+              gaudirt::ops::bcast_row_u64(
+                  gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+                  gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(da),
                   static_cast<uint32_t>(R), static_cast<uint32_t>(C));
-              gaudirt::ops::launch_pointwise(
-                  strm, gaudirt::capi::kernel_cache(ctx), *spec,
-                  {gaudirt::capi::to_addr_ref(hia)}, {gaudirt::capi::to_addr_ref(hba)},
-                  static_cast<uint32_t>(R), static_cast<uint32_t>(C));
-              const uint32_t rc = static_cast<uint32_t>(R * C);
-              strm.edma_copy_2d({da_ref, gaudirt::capi::to_addr_ref(lba), 4u, rc, 8u, 4u});
-              strm.edma_copy_2d({da_ref + 4ll, gaudirt::capi::to_addr_ref(hba), 4u, rc, 8u, 4u});
-              track_op(ctx, {{sa, static_cast<size_t>(R * 8)}},
-                       {{loa, static_cast<size_t>(R * 4)}, {hia, static_cast<size_t>(R * 4)},
-                        {lba, static_cast<size_t>(R * C * 4)}, {hba, static_cast<size_t>(R * C * 4)},
-                        {da, tensor_nbytes(dst)}});
+              track_op(ctx, {{sa, static_cast<size_t>(R * 8)}}, {{da, tensor_nbytes(dst)}});
               return dst;
             }
           }
@@ -4533,6 +4504,67 @@ at::Tensor& gaudi_gather_out(const at::Tensor& self, int64_t dim, const at::Tens
     return gaudi_index_select_out(self, 0, index, out);
   }
   if (d != ndim - 1) {
+    // Direct single-launch 24-TPC block gather when trailing index dims (k > d) are
+    // broadcast copies (stride == 0) covering the full trailing inner block of `self`.
+    // Eliminates 2x transposes, expanded-index materialization, and intermediate scratch.
+    bool trailing_broadcast_match = true;
+    int64_t inner = 1;
+    for (int64_t k = d + 1; k < ndim; ++k) {
+      if (index.size(k) != self.size(k) ||
+          (index.size(k) > 1 && index.stride(k) != 0)) {
+        trailing_broadcast_match = false;
+        break;
+      }
+      inner *= self.size(k);
+    }
+    if (trailing_broadcast_match &&
+        (index.scalar_type() == at::kInt || index.scalar_type() == at::kLong)) {
+      at::Tensor src_view = self;
+      int64_t outer = 1;
+      for (int64_t k = 0; k < d; ++k) {
+        TORCH_CHECK(index.size(k) <= src_view.size(k), "gaudi::gather: index dim exceeds input dim");
+        if (index.size(k) < src_view.size(k)) {
+          src_view = src_view.narrow(k, 0, index.size(k));
+        }
+        outer *= index.size(k);
+      }
+      const int64_t src_dim = src_view.size(d);
+      const int64_t out_dim = index.size(d);
+      const int64_t inner_bytes = inner * static_cast<int64_t>(self.element_size());
+      const uint64_t src_slice_b = static_cast<uint64_t>(src_dim) * static_cast<uint64_t>(inner_bytes);
+      const uint64_t dst_slice_b = static_cast<uint64_t>(out_dim) * static_cast<uint64_t>(inner_bytes);
+      if (outer <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+          src_dim <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+          out_dim <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+          inner_bytes <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+          src_slice_b <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) &&
+          dst_slice_b <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        at::Tensor idx_slice = index;
+        for (int64_t k = ndim - 1; k > d; --k) {
+          idx_slice = idx_slice.select(k, 0);
+        }
+        at::Tensor idx_2d = idx_slice.contiguous().view({outer, out_dim});
+        at::Tensor src_c = (src_view.is_contiguous() && !src_view.storage().is_alias_of(out.storage()))
+            ? src_view
+            : src_view.contiguous().clone();
+        if (idx_2d.storage().is_alias_of(out.storage())) {
+          idx_2d = idx_2d.clone();
+        }
+        ScopedContext ctx(dev);
+        const grt_addr_t sa = resolve_tensor_addr(dev, src_c);
+        const grt_addr_t ia = resolve_tensor_addr(dev, idx_2d);
+        const grt_addr_t oa = resolve_tensor_addr(dev, out);
+        gaudirt::ops::gather_axis_block(
+            gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+            gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(ia), gaudirt::capi::to_addr_ref(oa),
+            static_cast<uint32_t>(outer), static_cast<uint32_t>(src_dim),
+            static_cast<uint32_t>(out_dim), static_cast<uint32_t>(inner_bytes),
+            idx_2d.scalar_type() == at::kLong);
+        track_op(ctx, {{sa, tensor_nbytes(src_c)}, {ia, tensor_nbytes(idx_2d)}},
+                 {{oa, tensor_nbytes(out)}});
+        return out;
+      }
+    }
     at::Tensor self_m = self.movedim(d, -1);
     at::Tensor idx_m = index.movedim(d, -1);
     at::Tensor tmp = at::empty(idx_m.sizes(), out.options());
@@ -4548,10 +4580,26 @@ at::Tensor& gaudi_gather_out(const at::Tensor& self, int64_t dim, const at::Tens
     }
   }
   if (src_view.scalar_type() == at::kLong) {
-    at::Tensor s_i32 = cast_i64_to_i32_device(src_view);
-    at::Tensor o_i32 = at::empty(out.sizes(), out.options().dtype(at::kInt));
-    gaudi_gather_out(s_i32, d, index, false, o_i32);
-    gaudi_copy_from(cast_i32_to_i64_device(o_i32), out, false);
+    // Exact single-launch full 64-bit gather via gather_axis_block (inner_bytes = 8; zero 32-bit truncation!).
+    at::Tensor src_c = (src_view.is_contiguous() && !src_view.storage().is_alias_of(out.storage()))
+        ? src_view
+        : src_view.contiguous().clone();
+    at::Tensor idx_c = (index.is_contiguous() && !index.storage().is_alias_of(out.storage()))
+        ? index
+        : index.contiguous().clone();
+    uint32_t rows = 0u, src_cols = 0u;
+    flatten_2d_shape(src_c, rows, src_cols);
+    const uint32_t out_cols = static_cast<uint32_t>(idx_c.size(-1));
+    ScopedContext ctx(dev);
+    const grt_addr_t sa = resolve_tensor_addr(dev, src_c);
+    const grt_addr_t ia = resolve_tensor_addr(dev, idx_c);
+    const grt_addr_t oa = resolve_tensor_addr(dev, out);
+    gaudirt::ops::gather_axis_block(
+        gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+        gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(ia), gaudirt::capi::to_addr_ref(oa),
+        rows, src_cols, out_cols, 8u, idx_c.scalar_type() == at::kLong);
+    track_op(ctx, {{sa, tensor_nbytes(src_c)}, {ia, tensor_nbytes(idx_c)}},
+             {{oa, tensor_nbytes(out)}});
     return out;
   }
   at::Tensor src = src_view.is_contiguous() ? src_view : src_view.contiguous();

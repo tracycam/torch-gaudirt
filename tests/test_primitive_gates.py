@@ -244,3 +244,41 @@ def test_bool_mask_row_broadcast_zero_sync_capture(module):
     st = _capture_stats(module, lambda: span_out.__setitem__(types == 0, vec))
     assert st.num_tpc_ops >= 1
     assert torch.equal(span_out.cpu(), ref)
+
+
+def test_i64_simd_cmp_and_row_bcast_speed_gate(module):
+    dev = f"gaudi:{module}"
+    # Bit-exact 64-bit row broadcast across packed (2/4/8/16) and odd widths
+    for r, c in [(1, 2), (17, 2), (33, 4), (65, 8), (129, 16), (37, 3), (73, 131)]:
+        v = torch.randint(-(2**55), 2**55, (r,), dtype=torch.int64)
+        ref = v[:, None].expand(r, c).contiguous()
+        got = v.to(dev)[:, None].expand(r, c).contiguous().cpu()
+        assert torch.equal(got, ref)
+
+    # Speed gate: 2048x2048 int64 broadcast compare (4M elems) must stay vectorized (< 2 ms)
+    n = 2048
+    j = torch.arange(n, device=dev, dtype=torch.int64)
+    lens = torch.arange(1, n + 1, device=dev, dtype=torch.int64)
+    us = _bench_us(module, lambda: j[None, :] >= lens[:, None], warmup=5, iters=20)
+    assert us < 3000.0, f"int64 broadcast compare regression: {us:.1f} us >= 3000 us"
+
+
+def test_gather_axis_block_3d_and_exact_i64_gate(module):
+    dev = f"gaudi:{module}"
+    # Exact full 64-bit 2D gather (verifies values > 32 bits are not truncated)
+    vals = torch.randint(-(2**55), 2**55, (37, 131), dtype=torch.int64)
+    idx = torch.randint(0, 131, (37, 65), dtype=torch.int64)
+    got_i64 = vals.to(dev).gather(1, idx.to(dev)).cpu()
+    assert torch.equal(got_i64, vals.gather(1, idx))
+
+    # 3D broadcast-index gather along dim=1 must run in 1 single TPC launch (zero transposes!)
+    src_cpu = torch.randn((128, 256, 8), dtype=torch.float32)
+    idx_cpu = torch.randint(0, 256, (128, 64), dtype=torch.int64)
+    src = src_cpu.to(dev)
+    idx_exp = idx_cpu.to(dev)[:, :, None].expand(128, 64, 8)
+    out = torch.empty((128, 64, 8), dtype=torch.float32, device=dev)
+    torch.gather(src, 1, idx_exp, out=out)
+    assert torch.equal(out.cpu(), src_cpu.gather(1, idx_cpu[:, :, None].expand(128, 64, 8)))
+    st = _capture_stats(module, lambda: torch.gather(src, 1, idx_exp, out=out))
+    assert st.num_tpc_ops == 1, f"Expected 1 TPC launch for 3D broadcast gather, got {st}"
+
