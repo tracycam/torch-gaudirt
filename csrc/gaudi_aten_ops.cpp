@@ -1069,6 +1069,36 @@ at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st)
     return at::empty(src.sizes(), src.options().dtype(dst_st));
   }
 
+  if (dst_st == at::kFloat8_e4m3fn) {
+    at::Tensor f32 = (src.scalar_type() == at::kFloat) ? src : gaudi_cast_same_device(src, at::kFloat);
+    TORCH_CHECK(f32.numel() <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+                "gaudi::_to_copy(->fp8_e4m3fn): numel exceeds INT32_MAX");
+    at::Tensor out = at::empty(f32.sizes(), f32.options().dtype(at::kFloat8_e4m3fn));
+    ScopedContext ctx(dev);
+    const grt_addr_t sa = resolve_tensor_addr(dev, f32);
+    const grt_addr_t oa = resolve_tensor_addr(dev, out);
+    gaudirt::ops::fp8_e4m3fn_cast(
+        gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+        gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(oa),
+        static_cast<uint32_t>(f32.numel()), /*to_fp8=*/true);
+    track_op(ctx, {{sa, tensor_nbytes(f32)}}, {{oa, tensor_nbytes(out)}});
+    return out;
+  }
+  if (src.scalar_type() == at::kFloat8_e4m3fn) {
+    TORCH_CHECK(src.numel() <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+                "gaudi::_to_copy(fp8_e4m3fn->): numel exceeds INT32_MAX");
+    at::Tensor f32 = at::empty(src.sizes(), src.options().dtype(at::kFloat));
+    ScopedContext ctx(dev);
+    const grt_addr_t sa = resolve_tensor_addr(dev, src);
+    const grt_addr_t oa = resolve_tensor_addr(dev, f32);
+    gaudirt::ops::fp8_e4m3fn_cast(
+        gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+        gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(oa),
+        static_cast<uint32_t>(src.numel()), /*to_fp8=*/false);
+    track_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(f32)}});
+    return (dst_st == at::kFloat) ? f32 : gaudi_cast_same_device(f32, dst_st);
+  }
+
   if (src.scalar_type() == at::kLong) {
     if (dst_st == at::kInt) return cast_i64_to_i32_device(src);
     if (dst_st == at::kBool) {
@@ -1287,14 +1317,24 @@ at::Tensor& launch_i64_binary_scalar_out(const at::Tensor& self, int64_t b_scala
 // -----------------------------------------------------------------------------
 
 enum class UnaryKind {
-  Neg, Abs, Exp, Log, Rcp, Rsqrt, Sqrt, Silu, Sigmoid, Tanh, Relu, GeluErf, GeluTanh, Softplus, Sin, Cos
+  Neg, Abs, Exp, Log, Rcp, Rsqrt, Sqrt, Silu, Sigmoid, Tanh, Relu, GeluErf, GeluTanh, Softplus, Sin, Cos, Round, Sign
 };
 
 at::Tensor& launch_gaudi_unary_out(const at::Tensor& self, at::Tensor& out,
                                    UnaryKind kind, const char* tag) {
   const int dev = require_gaudi_device(self, tag);
   require_gaudi_device(out, tag, dev);
-  const bool allow_int = (kind == UnaryKind::Neg || kind == UnaryKind::Abs || kind == UnaryKind::Relu);
+  if (kind == UnaryKind::Round && c10::isIntegralType(self.scalar_type(), /*includeBool=*/false)) {
+    TORCH_CHECK(self.scalar_type() == out.scalar_type(), tag, ": dtype mismatch");
+    if (out.sizes() != self.sizes()) out.resize_(self.sizes());
+    TORCH_CHECK(out.is_contiguous(), tag, ": contiguous output tensor required");
+    if (self.numel() > 0) {
+      gaudi_copy_from(self, out, false);
+    }
+    return out;
+  }
+  const bool allow_int = (kind == UnaryKind::Neg || kind == UnaryKind::Abs ||
+                          kind == UnaryKind::Relu || kind == UnaryKind::Sign);
   if (allow_int && (self.scalar_type() == at::kInt || self.scalar_type() == at::kLong)) {
     TORCH_CHECK(self.scalar_type() == out.scalar_type(), tag, ": dtype mismatch");
     if (out.sizes() != self.sizes()) out.resize_(self.sizes());
@@ -1308,6 +1348,10 @@ at::Tensor& launch_gaudi_unary_out(const at::Tensor& self, at::Tensor& out,
       if (kind == UnaryKind::Abs) {
         return launch_i32_binary_scalar_out(self, 0, out, gaudirt::ops::Int32BinaryOp::Abs, tag);
       }
+      if (kind == UnaryKind::Sign) {
+        launch_i32_binary_scalar_out(self, -1, out, gaudirt::ops::Int32BinaryOp::Max, tag);
+        return launch_i32_binary_scalar_out(out, 1, out, gaudirt::ops::Int32BinaryOp::Min, tag);
+      }
       return launch_i32_binary_scalar_out(self, 0, out, gaudirt::ops::Int32BinaryOp::Max, tag);
     }
     if (kind == UnaryKind::Neg) {
@@ -1316,6 +1360,10 @@ at::Tensor& launch_gaudi_unary_out(const at::Tensor& self, at::Tensor& out,
     }
     if (kind == UnaryKind::Abs) {
       return launch_i64_binary_scalar_out(self, 0, out, gaudirt::ops::Int64BinaryOp::Abs, tag);
+    }
+    if (kind == UnaryKind::Sign) {
+      launch_i64_binary_scalar_out(self, -1, out, gaudirt::ops::Int64BinaryOp::Max, tag);
+      return launch_i64_binary_scalar_out(out, 1, out, gaudirt::ops::Int64BinaryOp::Min, tag);
     }
     return launch_i64_binary_scalar_out(self, 0, out, gaudirt::ops::Int64BinaryOp::Max, tag);
   }
@@ -1353,6 +1401,22 @@ at::Tensor& launch_gaudi_unary_out(const at::Tensor& self, at::Tensor& out,
       case UnaryKind::Softplus: y = b.softplus(x); break;
       case UnaryKind::Sin:      y = b.sin(x); break;
       case UnaryKind::Cos:      y = b.cos(x); break;
+      case UnaryKind::Round: {
+        // Exact IEEE-754 RTNE in FP32 via 2^23 magic addition: preserves |x| >= 2^23, Inf, NaN.
+        auto mag = b.abs(x);
+        auto z = b.constant(0.0f);
+        auto m = b.where(b.cmp_ge(x, z), b.constant(8388608.0f), b.constant(-8388608.0f));
+        auto r = b.sub(b.add(x, m), m);
+        y = b.where(b.cmp_lt(mag, b.constant(8388608.0f)), r, x);
+        break;
+      }
+      case UnaryKind::Sign: {
+        // Matches PyTorch torch.sign semantics: >0 -> 1, <0 -> -1, 0 or NaN -> 0.
+        auto z = b.constant(0.0f);
+        y = b.where(b.cmp_gt(x, z), b.constant(1.0f),
+                    b.where(b.cmp_lt(x, z), b.constant(-1.0f), z));
+        break;
+      }
     }
     b.output(y, dt);
     return b.build();
@@ -1393,6 +1457,8 @@ DEFINE_GAUDI_UNARY(sigmoid, Sigmoid)
 DEFINE_GAUDI_UNARY(tanh, Tanh)
 DEFINE_GAUDI_UNARY(sin, Sin)
 DEFINE_GAUDI_UNARY(cos, Cos)
+DEFINE_GAUDI_UNARY(round, Round)
+DEFINE_GAUDI_UNARY(sign, Sign)
 #undef DEFINE_GAUDI_UNARY
 
 at::Tensor gaudi_relu(const at::Tensor& self) {
@@ -2427,38 +2493,88 @@ at::Tensor& gaudi_logical_or_inplace(at::Tensor& self, const at::Tensor& other) 
 at::Tensor& gaudi_ne_tensor_out(const at::Tensor& a, const at::Tensor& b, at::Tensor& out);
 at::Tensor& gaudi_ne_scalar_out(const at::Tensor& a, const at::Scalar& b, at::Tensor& out);
 
+gaudirt::ops::Int32BinaryOp map_i64_bitwise_to_i32(gaudirt::ops::Int64BinaryOp op) {
+  switch (op) {
+    case gaudirt::ops::Int64BinaryOp::BitwiseAnd: return gaudirt::ops::Int32BinaryOp::BitwiseAnd;
+    case gaudirt::ops::Int64BinaryOp::BitwiseOr:  return gaudirt::ops::Int32BinaryOp::BitwiseOr;
+    case gaudirt::ops::Int64BinaryOp::BitwiseXor: return gaudirt::ops::Int32BinaryOp::BitwiseXor;
+    case gaudirt::ops::Int64BinaryOp::Shl:        return gaudirt::ops::Int32BinaryOp::Shl;
+    case gaudirt::ops::Int64BinaryOp::Ashr:       return gaudirt::ops::Int32BinaryOp::Ashr;
+    default:
+      TORCH_CHECK(false, "gaudi::bitwise: unsupported op");
+  }
+}
+
 at::Tensor& launch_bitwise_binary_out(const at::Tensor& a, const at::Tensor& b,
                                       at::Tensor& out, gaudirt::ops::Int64BinaryOp op,
                                       const char* tag) {
-  if (a.scalar_type() == at::kBool && b.scalar_type() == at::kBool && out.scalar_type() == at::kBool) {
+  const bool is_shift = (op == gaudirt::ops::Int64BinaryOp::Shl ||
+                         op == gaudirt::ops::Int64BinaryOp::Ashr);
+  if (!is_shift && a.scalar_type() == at::kBool && b.scalar_type() == at::kBool &&
+      out.scalar_type() == at::kBool) {
     if (op == gaudirt::ops::Int64BinaryOp::BitwiseAnd) return gaudi_logical_and_out(a, b, out);
     if (op == gaudirt::ops::Int64BinaryOp::BitwiseOr) return gaudi_logical_or_out(a, b, out);
     return gaudi_ne_tensor_out(a, b, out);
   }
-  TORCH_CHECK(c10::isIntegralType(a.scalar_type(), /*includeBool=*/true) &&
-                  c10::isIntegralType(b.scalar_type(), /*includeBool=*/true) &&
-                  c10::isIntegralType(out.scalar_type(), /*includeBool=*/true),
-              tag, ": integral or bool tensors required");
+  TORCH_CHECK(c10::isIntegralType(a.scalar_type(), /*includeBool=*/!is_shift) &&
+                  c10::isIntegralType(b.scalar_type(), /*includeBool=*/!is_shift) &&
+                  c10::isIntegralType(out.scalar_type(), /*includeBool=*/!is_shift),
+              tag, ": integral tensors required");
   if (out.scalar_type() == at::kLong) {
     return launch_i64_binary_out(a, b, out, op, tag);
   }
+  const auto i32_op = map_i64_bitwise_to_i32(op);
   if (out.scalar_type() == at::kInt) {
-    const auto i32_op = (op == gaudirt::ops::Int64BinaryOp::BitwiseAnd)
-        ? gaudirt::ops::Int32BinaryOp::BitwiseAnd
-        : (op == gaudirt::ops::Int64BinaryOp::BitwiseOr)
-              ? gaudirt::ops::Int32BinaryOp::BitwiseOr
-              : gaudirt::ops::Int32BinaryOp::BitwiseXor;
     return launch_i32_binary_out(a, b, out, i32_op, tag);
   }
   const auto out_sizes = at::infer_size(a.sizes(), b.sizes());
   if (out.sizes() != out_sizes) out.resize_(out_sizes);
   at::Tensor tmp = at::empty(out_sizes, out.options().dtype(at::kInt));
-  const auto i32_op = (op == gaudirt::ops::Int64BinaryOp::BitwiseAnd)
-      ? gaudirt::ops::Int32BinaryOp::BitwiseAnd
-      : (op == gaudirt::ops::Int64BinaryOp::BitwiseOr)
-            ? gaudirt::ops::Int32BinaryOp::BitwiseOr
-            : gaudirt::ops::Int32BinaryOp::BitwiseXor;
   launch_i32_binary_out(a, b, tmp, i32_op, tag);
+  at::Tensor narrowed = gaudi_cast_same_device(tmp, out.scalar_type());
+  gaudi_copy_from(narrowed, out, false);
+  return out;
+}
+
+at::Tensor& launch_bitwise_scalar_out(const at::Tensor& self, const at::Scalar& other,
+                                      at::Tensor& out, gaudirt::ops::Int64BinaryOp op,
+                                      const char* tag, bool scalar_on_lhs = false) {
+  const bool is_shift = (op == gaudirt::ops::Int64BinaryOp::Shl ||
+                         op == gaudirt::ops::Int64BinaryOp::Ashr);
+  if (!is_shift && self.scalar_type() == at::kBool && out.scalar_type() == at::kBool) {
+    if (out.sizes() != self.sizes()) out.resize_(self.sizes());
+    if (op == gaudirt::ops::Int64BinaryOp::BitwiseXor) {
+      return gaudi_ne_scalar_out(self, other, out);
+    }
+    const bool bv = other.toBool();
+    if (op == gaudirt::ops::Int64BinaryOp::BitwiseAnd) {
+      if (bv) {
+        gaudi_copy_from(self, out, false);
+        return out;
+      }
+      return gaudi_fill_scalar_(out, at::Scalar(false));
+    }
+    if (bv) {
+      return gaudi_fill_scalar_(out, at::Scalar(true));
+    }
+    gaudi_copy_from(self, out, false);
+    return out;
+  }
+  TORCH_CHECK(c10::isIntegralType(self.scalar_type(), /*includeBool=*/!is_shift) &&
+                  c10::isIntegralType(out.scalar_type(), /*includeBool=*/!is_shift),
+              tag, ": integral tensors required");
+  if (out.scalar_type() == at::kLong) {
+    return launch_i64_binary_scalar_out(self, other.toLong(), out, op, tag, scalar_on_lhs);
+  }
+  const auto i32_op = map_i64_bitwise_to_i32(op);
+  if (out.scalar_type() == at::kInt) {
+    return launch_i32_binary_scalar_out(
+        self, static_cast<int32_t>(other.toLong()), out, i32_op, tag, scalar_on_lhs);
+  }
+  if (out.sizes() != self.sizes()) out.resize_(self.sizes());
+  at::Tensor tmp = at::empty(self.sizes(), out.options().dtype(at::kInt));
+  launch_i32_binary_scalar_out(
+      self, static_cast<int32_t>(other.toLong()), tmp, i32_op, tag, scalar_on_lhs);
   at::Tensor narrowed = gaudi_cast_same_device(tmp, out.scalar_type());
   gaudi_copy_from(narrowed, out, false);
   return out;
@@ -2474,6 +2590,21 @@ at::Tensor gaudi_bitwise_and(const at::Tensor& a, const at::Tensor& b) {
 at::Tensor& gaudi_bitwise_and_inplace(at::Tensor& self, const at::Tensor& other) {
   return gaudi_bitwise_and_out(self, other, self);
 }
+at::Tensor& gaudi_bitwise_and_scalar_out(const at::Tensor& self, const at::Scalar& other, at::Tensor& out) {
+  return launch_bitwise_scalar_out(self, other, out, gaudirt::ops::Int64BinaryOp::BitwiseAnd, "gaudi::bitwise_and");
+}
+at::Tensor gaudi_bitwise_and_scalar(const at::Tensor& self, const at::Scalar& other) {
+  at::Tensor out = at::empty(self.sizes(), self.options().dtype(at::result_type(self, other)));
+  return gaudi_bitwise_and_scalar_out(self, other, out);
+}
+at::Tensor& gaudi_bitwise_and_scalar_tensor_out(const at::Scalar& self, const at::Tensor& other, at::Tensor& out) {
+  return launch_bitwise_scalar_out(other, self, out, gaudirt::ops::Int64BinaryOp::BitwiseAnd, "gaudi::bitwise_and", /*scalar_on_lhs=*/true);
+}
+at::Tensor gaudi_bitwise_and_scalar_tensor(const at::Scalar& self, const at::Tensor& other) {
+  at::Tensor out = at::empty(other.sizes(), other.options().dtype(at::result_type(self, other)));
+  return gaudi_bitwise_and_scalar_tensor_out(self, other, out);
+}
+
 at::Tensor& gaudi_bitwise_or_out(const at::Tensor& a, const at::Tensor& b, at::Tensor& out) {
   return launch_bitwise_binary_out(a, b, out, gaudirt::ops::Int64BinaryOp::BitwiseOr, "gaudi::bitwise_or");
 }
@@ -2484,6 +2615,21 @@ at::Tensor gaudi_bitwise_or(const at::Tensor& a, const at::Tensor& b) {
 at::Tensor& gaudi_bitwise_or_inplace(at::Tensor& self, const at::Tensor& other) {
   return gaudi_bitwise_or_out(self, other, self);
 }
+at::Tensor& gaudi_bitwise_or_scalar_out(const at::Tensor& self, const at::Scalar& other, at::Tensor& out) {
+  return launch_bitwise_scalar_out(self, other, out, gaudirt::ops::Int64BinaryOp::BitwiseOr, "gaudi::bitwise_or");
+}
+at::Tensor gaudi_bitwise_or_scalar(const at::Tensor& self, const at::Scalar& other) {
+  at::Tensor out = at::empty(self.sizes(), self.options().dtype(at::result_type(self, other)));
+  return gaudi_bitwise_or_scalar_out(self, other, out);
+}
+at::Tensor& gaudi_bitwise_or_scalar_tensor_out(const at::Scalar& self, const at::Tensor& other, at::Tensor& out) {
+  return launch_bitwise_scalar_out(other, self, out, gaudirt::ops::Int64BinaryOp::BitwiseOr, "gaudi::bitwise_or", /*scalar_on_lhs=*/true);
+}
+at::Tensor gaudi_bitwise_or_scalar_tensor(const at::Scalar& self, const at::Tensor& other) {
+  at::Tensor out = at::empty(other.sizes(), other.options().dtype(at::result_type(self, other)));
+  return gaudi_bitwise_or_scalar_tensor_out(self, other, out);
+}
+
 at::Tensor& gaudi_bitwise_xor_out(const at::Tensor& a, const at::Tensor& b, at::Tensor& out) {
   return launch_bitwise_binary_out(a, b, out, gaudirt::ops::Int64BinaryOp::BitwiseXor, "gaudi::bitwise_xor");
 }
@@ -2495,30 +2641,55 @@ at::Tensor& gaudi_bitwise_xor_inplace(at::Tensor& self, const at::Tensor& other)
   return gaudi_bitwise_xor_out(self, other, self);
 }
 at::Tensor& gaudi_bitwise_xor_scalar_out(const at::Tensor& self, const at::Scalar& other, at::Tensor& out) {
-  if (self.scalar_type() == at::kBool && out.scalar_type() == at::kBool) {
-    return gaudi_ne_scalar_out(self, other, out);
-  }
-  if (out.scalar_type() == at::kLong) {
-    return launch_i64_binary_scalar_out(
-        self, other.toLong(), out, gaudirt::ops::Int64BinaryOp::BitwiseXor, "gaudi::bitwise_xor");
-  }
-  if (out.scalar_type() == at::kInt) {
-    return launch_i32_binary_scalar_out(
-        self, static_cast<int32_t>(other.toLong()), out,
-        gaudirt::ops::Int32BinaryOp::BitwiseXor, "gaudi::bitwise_xor");
-  }
-  if (out.sizes() != self.sizes()) out.resize_(self.sizes());
-  at::Tensor tmp = at::empty(self.sizes(), out.options().dtype(at::kInt));
-  launch_i32_binary_scalar_out(
-      self, static_cast<int32_t>(other.toLong()), tmp,
-      gaudirt::ops::Int32BinaryOp::BitwiseXor, "gaudi::bitwise_xor");
-  at::Tensor narrowed = gaudi_cast_same_device(tmp, out.scalar_type());
-  gaudi_copy_from(narrowed, out, false);
-  return out;
+  return launch_bitwise_scalar_out(self, other, out, gaudirt::ops::Int64BinaryOp::BitwiseXor, "gaudi::bitwise_xor");
 }
 at::Tensor gaudi_bitwise_xor_scalar(const at::Tensor& self, const at::Scalar& other) {
-  at::Tensor out = at::empty(self.sizes(), self.options());
+  at::Tensor out = at::empty(self.sizes(), self.options().dtype(at::result_type(self, other)));
   return gaudi_bitwise_xor_scalar_out(self, other, out);
+}
+
+at::Tensor& gaudi_bitwise_lshift_tensor_out(const at::Tensor& a, const at::Tensor& b, at::Tensor& out) {
+  return launch_bitwise_binary_out(a, b, out, gaudirt::ops::Int64BinaryOp::Shl, "gaudi::bitwise_left_shift");
+}
+at::Tensor gaudi_bitwise_lshift_tensor(const at::Tensor& a, const at::Tensor& b) {
+  at::Tensor out = alloc_binary_out(a, b);
+  return gaudi_bitwise_lshift_tensor_out(a, b, out);
+}
+at::Tensor& gaudi_bitwise_lshift_scalar_out(const at::Tensor& self, const at::Scalar& other, at::Tensor& out) {
+  return launch_bitwise_scalar_out(self, other, out, gaudirt::ops::Int64BinaryOp::Shl, "gaudi::bitwise_left_shift");
+}
+at::Tensor gaudi_bitwise_lshift_scalar(const at::Tensor& self, const at::Scalar& other) {
+  at::Tensor out = at::empty(self.sizes(), self.options().dtype(at::result_type(self, other)));
+  return gaudi_bitwise_lshift_scalar_out(self, other, out);
+}
+at::Tensor& gaudi_bitwise_lshift_scalar_tensor_out(const at::Scalar& self, const at::Tensor& other, at::Tensor& out) {
+  return launch_bitwise_scalar_out(other, self, out, gaudirt::ops::Int64BinaryOp::Shl, "gaudi::bitwise_left_shift", /*scalar_on_lhs=*/true);
+}
+at::Tensor gaudi_bitwise_lshift_scalar_tensor(const at::Scalar& self, const at::Tensor& other) {
+  at::Tensor out = at::empty(other.sizes(), other.options().dtype(at::result_type(self, other)));
+  return gaudi_bitwise_lshift_scalar_tensor_out(self, other, out);
+}
+
+at::Tensor& gaudi_bitwise_rshift_tensor_out(const at::Tensor& a, const at::Tensor& b, at::Tensor& out) {
+  return launch_bitwise_binary_out(a, b, out, gaudirt::ops::Int64BinaryOp::Ashr, "gaudi::bitwise_right_shift");
+}
+at::Tensor gaudi_bitwise_rshift_tensor(const at::Tensor& a, const at::Tensor& b) {
+  at::Tensor out = alloc_binary_out(a, b);
+  return gaudi_bitwise_rshift_tensor_out(a, b, out);
+}
+at::Tensor& gaudi_bitwise_rshift_scalar_out(const at::Tensor& self, const at::Scalar& other, at::Tensor& out) {
+  return launch_bitwise_scalar_out(self, other, out, gaudirt::ops::Int64BinaryOp::Ashr, "gaudi::bitwise_right_shift");
+}
+at::Tensor gaudi_bitwise_rshift_scalar(const at::Tensor& self, const at::Scalar& other) {
+  at::Tensor out = at::empty(self.sizes(), self.options().dtype(at::result_type(self, other)));
+  return gaudi_bitwise_rshift_scalar_out(self, other, out);
+}
+at::Tensor& gaudi_bitwise_rshift_scalar_tensor_out(const at::Scalar& self, const at::Tensor& other, at::Tensor& out) {
+  return launch_bitwise_scalar_out(other, self, out, gaudirt::ops::Int64BinaryOp::Ashr, "gaudi::bitwise_right_shift", /*scalar_on_lhs=*/true);
+}
+at::Tensor gaudi_bitwise_rshift_scalar_tensor(const at::Scalar& self, const at::Tensor& other) {
+  at::Tensor out = at::empty(other.sizes(), other.options().dtype(at::result_type(self, other)));
+  return gaudi_bitwise_rshift_scalar_tensor_out(self, other, out);
 }
 
 at::Tensor& gaudi_pow_scalar_out(const at::Tensor& self, const at::Scalar& exponent, at::Tensor& out) {
@@ -5466,14 +5637,42 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("bitwise_and.Tensor", TORCH_FN(gaudi_bitwise_and));
   m.impl("bitwise_and.Tensor_out", TORCH_FN(gaudi_bitwise_and_out));
   m.impl("bitwise_and_.Tensor", TORCH_FN(gaudi_bitwise_and_inplace));
+  m.impl("bitwise_and.Scalar", TORCH_FN(gaudi_bitwise_and_scalar));
+  m.impl("bitwise_and.Scalar_out", TORCH_FN(gaudi_bitwise_and_scalar_out));
+  m.impl("bitwise_and.Scalar_Tensor", TORCH_FN(gaudi_bitwise_and_scalar_tensor));
+  m.impl("bitwise_and.Scalar_Tensor_out", TORCH_FN(gaudi_bitwise_and_scalar_tensor_out));
   m.impl("bitwise_or.Tensor", TORCH_FN(gaudi_bitwise_or));
   m.impl("bitwise_or.Tensor_out", TORCH_FN(gaudi_bitwise_or_out));
   m.impl("bitwise_or_.Tensor", TORCH_FN(gaudi_bitwise_or_inplace));
+  m.impl("bitwise_or.Scalar", TORCH_FN(gaudi_bitwise_or_scalar));
+  m.impl("bitwise_or.Scalar_out", TORCH_FN(gaudi_bitwise_or_scalar_out));
+  m.impl("bitwise_or.Scalar_Tensor", TORCH_FN(gaudi_bitwise_or_scalar_tensor));
+  m.impl("bitwise_or.Scalar_Tensor_out", TORCH_FN(gaudi_bitwise_or_scalar_tensor_out));
   m.impl("bitwise_xor.Tensor", TORCH_FN(gaudi_bitwise_xor));
   m.impl("bitwise_xor.Tensor_out", TORCH_FN(gaudi_bitwise_xor_out));
   m.impl("bitwise_xor_.Tensor", TORCH_FN(gaudi_bitwise_xor_inplace));
   m.impl("bitwise_xor.Scalar", TORCH_FN(gaudi_bitwise_xor_scalar));
   m.impl("bitwise_xor.Scalar_out", TORCH_FN(gaudi_bitwise_xor_scalar_out));
+  m.impl("bitwise_left_shift.Tensor", TORCH_FN(gaudi_bitwise_lshift_tensor));
+  m.impl("bitwise_left_shift.Tensor_out", TORCH_FN(gaudi_bitwise_lshift_tensor_out));
+  m.impl("bitwise_left_shift.Tensor_Scalar", TORCH_FN(gaudi_bitwise_lshift_scalar));
+  m.impl("bitwise_left_shift.Tensor_Scalar_out", TORCH_FN(gaudi_bitwise_lshift_scalar_out));
+  m.impl("bitwise_left_shift.Scalar_Tensor", TORCH_FN(gaudi_bitwise_lshift_scalar_tensor));
+  m.impl("bitwise_left_shift.Scalar_Tensor_out", TORCH_FN(gaudi_bitwise_lshift_scalar_tensor_out));
+  m.impl("bitwise_right_shift.Tensor", TORCH_FN(gaudi_bitwise_rshift_tensor));
+  m.impl("bitwise_right_shift.Tensor_out", TORCH_FN(gaudi_bitwise_rshift_tensor_out));
+  m.impl("bitwise_right_shift.Tensor_Scalar", TORCH_FN(gaudi_bitwise_rshift_scalar));
+  m.impl("bitwise_right_shift.Tensor_Scalar_out", TORCH_FN(gaudi_bitwise_rshift_scalar_out));
+  m.impl("bitwise_right_shift.Scalar_Tensor", TORCH_FN(gaudi_bitwise_rshift_scalar_tensor));
+  m.impl("bitwise_right_shift.Scalar_Tensor_out", TORCH_FN(gaudi_bitwise_rshift_scalar_tensor_out));
+  m.impl("__lshift__.Tensor", TORCH_FN(gaudi_bitwise_lshift_tensor));
+  m.impl("__lshift__.Tensor_out", TORCH_FN(gaudi_bitwise_lshift_tensor_out));
+  m.impl("__lshift__.Scalar", TORCH_FN(gaudi_bitwise_lshift_scalar));
+  m.impl("__lshift__.Scalar_out", TORCH_FN(gaudi_bitwise_lshift_scalar_out));
+  m.impl("__rshift__.Tensor", TORCH_FN(gaudi_bitwise_rshift_tensor));
+  m.impl("__rshift__.Tensor_out", TORCH_FN(gaudi_bitwise_rshift_tensor_out));
+  m.impl("__rshift__.Scalar", TORCH_FN(gaudi_bitwise_rshift_scalar));
+  m.impl("__rshift__.Scalar_out", TORCH_FN(gaudi_bitwise_rshift_scalar_out));
 
   // Unary Arithmetic, Activations, Predicates, Clamp
   m.impl("neg", TORCH_FN(gaudi_neg));
@@ -5512,6 +5711,12 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("cos", TORCH_FN(gaudi_cos));
   m.impl("cos.out", TORCH_FN(gaudi_cos_out));
   m.impl("cos_", TORCH_FN(gaudi_cos_inplace));
+  m.impl("round", TORCH_FN(gaudi_round));
+  m.impl("round.out", TORCH_FN(gaudi_round_out));
+  m.impl("round_", TORCH_FN(gaudi_round_inplace));
+  m.impl("sign", TORCH_FN(gaudi_sign));
+  m.impl("sign.out", TORCH_FN(gaudi_sign_out));
+  m.impl("sign_", TORCH_FN(gaudi_sign_inplace));
   m.impl("polar", TORCH_FN(gaudi_polar));
   m.impl("polar.out", TORCH_FN(gaudi_polar_out));
   m.impl("relu", TORCH_FN(gaudi_relu));
