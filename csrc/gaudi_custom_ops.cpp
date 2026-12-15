@@ -1655,7 +1655,10 @@ at::Tensor& sample_vocab_out_impl(const at::Tensor& logits,
                                   const at::Tensor& min_ps,
                                   const at::Tensor& seeds,
                                   at::Tensor& out_ids,
-                                  bool nan_to_neg_inf) {
+                                  bool nan_to_neg_inf,
+                                  const std::optional<at::Tensor>& out_chosen_logit,
+                                  const std::optional<at::Tensor>& out_logsumexp,
+                                  bool logprob_unscaled) {
   const int dev = require_gaudi_device(logits, "sample_vocab logits");
   require_gaudi_device(temperatures, "sample_vocab temperatures", dev);
   require_gaudi_device(top_ps, "sample_vocab top_ps", dev);
@@ -1663,6 +1666,10 @@ at::Tensor& sample_vocab_out_impl(const at::Tensor& logits,
   require_gaudi_device(min_ps, "sample_vocab min_ps", dev);
   require_gaudi_device(seeds, "sample_vocab seeds", dev);
   require_gaudi_device(out_ids, "sample_vocab out_ids", dev);
+  const bool has_chosen = out_chosen_logit.has_value() && out_chosen_logit->defined();
+  const bool has_lse = out_logsumexp.has_value() && out_logsumexp->defined();
+  TORCH_CHECK(has_chosen == has_lse,
+              "gaudi::sample_vocab_out: out_chosen_logit and out_logsumexp must either both be provided or both be None");
   TORCH_CHECK(logits.dim() == 2 && logits.is_contiguous() &&
                   (logits.scalar_type() == at::kBFloat16 || logits.scalar_type() == at::kFloat),
               "gaudi::sample_vocab_out: logits must be contiguous 2D [rows, vocab] BF16 or FP32");
@@ -1681,6 +1688,17 @@ at::Tensor& sample_vocab_out_impl(const at::Tensor& logits,
                   out_ids.sizes() == at::IntArrayRef({rows}) && out_ids.is_contiguous() &&
                   out_ids.scalar_type() == at::kInt,
               "gaudi::sample_vocab_out: invalid sampling parameter shapes or dtypes");
+  if (has_chosen) {
+    require_gaudi_device(*out_chosen_logit, "sample_vocab out_chosen_logit", dev);
+    require_gaudi_device(*out_logsumexp, "sample_vocab out_logsumexp", dev);
+    TORCH_CHECK(out_chosen_logit->sizes() == at::IntArrayRef({rows}) &&
+                    out_chosen_logit->is_contiguous() &&
+                    out_chosen_logit->scalar_type() == at::kFloat &&
+                    out_logsumexp->sizes() == at::IntArrayRef({rows}) &&
+                    out_logsumexp->is_contiguous() &&
+                    out_logsumexp->scalar_type() == at::kFloat,
+                "gaudi::sample_vocab_out: out_chosen_logit and out_logsumexp must be contiguous [rows] FP32");
+  }
   if (rows == 0 || vocab == 0) return out_ids;
 
   ScopedContext ctx(dev);
@@ -1691,6 +1709,8 @@ at::Tensor& sample_vocab_out_impl(const at::Tensor& logits,
   const grt_addr_t ma = resolve_tensor_addr(dev, min_ps);
   const grt_addr_t sa = resolve_tensor_addr(dev, seeds);
   const grt_addr_t oa = resolve_tensor_addr(dev, out_ids);
+  const grt_addr_t cla = has_chosen ? resolve_tensor_addr(dev, *out_chosen_logit) : grt_addr_t{};
+  const grt_addr_t lsea = has_lse ? resolve_tensor_addr(dev, *out_logsumexp) : grt_addr_t{};
   gaudirt::ops::sample_vocab(
       gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
       gaudirt::capi::to_addr_ref(la),
@@ -1702,13 +1722,347 @@ at::Tensor& sample_vocab_out_impl(const at::Tensor& logits,
       gaudirt::capi::to_addr_ref(oa),
       static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab),
       to_gaudirt_dtype(logits.scalar_type(), "gaudi::sample_vocab_out"),
-      nan_to_neg_inf);
+      nan_to_neg_inf,
+      has_chosen ? gaudirt::capi::to_addr_ref(cla) : gaudirt::AddrRef{},
+      has_lse ? gaudirt::capi::to_addr_ref(lsea) : gaudirt::AddrRef{},
+      logprob_unscaled);
+  std::vector<TensorSpan> outs = {{oa, tensor_nbytes(out_ids)}};
+  if (has_chosen) {
+    outs.push_back({cla, tensor_nbytes(*out_chosen_logit)});
+    outs.push_back({lsea, tensor_nbytes(*out_logsumexp)});
+  }
   track_op(ctx,
            {{la, tensor_nbytes(logits)}, {ta, tensor_nbytes(temperatures)},
             {pa, tensor_nbytes(top_ps)}, {ka, tensor_nbytes(top_ks)},
             {ma, tensor_nbytes(min_ps)}, {sa, tensor_nbytes(seeds)}},
-           {{oa, tensor_nbytes(out_ids)}});
+           outs);
   return out_ids;
+}
+
+at::Tensor& top_k_renorm_prob_out_impl(const at::Tensor& probs,
+                                       const at::Tensor& top_ks,
+                                       at::Tensor& out) {
+  const int dev = require_gaudi_device(probs, "top_k_renorm_prob probs");
+  require_gaudi_device(top_ks, "top_k_renorm_prob top_ks", dev);
+  require_gaudi_device(out, "top_k_renorm_prob out", dev);
+  TORCH_CHECK(probs.dim() == 2 && probs.is_contiguous() &&
+                  (probs.scalar_type() == at::kFloat || probs.scalar_type() == at::kBFloat16),
+              "gaudi::top_k_renorm_prob_out: probs must be contiguous 2D [rows, vocab] FP32 or BF16");
+  const int64_t rows = probs.size(0);
+  const int64_t vocab = probs.size(1);
+  TORCH_CHECK(top_ks.sizes() == at::IntArrayRef({rows}) && top_ks.is_contiguous() &&
+                  top_ks.scalar_type() == at::kInt &&
+                  out.sizes() == probs.sizes() && out.is_contiguous() &&
+                  out.scalar_type() == probs.scalar_type(),
+              "gaudi::top_k_renorm_prob_out: invalid top_ks or out shape/dtype");
+  if (rows == 0 || vocab == 0) return out;
+
+  ScopedContext ctx(dev);
+  const grt_addr_t pa = resolve_tensor_addr(dev, probs);
+  const grt_addr_t ka = resolve_tensor_addr(dev, top_ks);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  gaudirt::ops::top_k_renorm_prob(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(pa), gaudirt::capi::to_addr_ref(ka),
+      gaudirt::capi::to_addr_ref(oa),
+      static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab),
+      to_gaudirt_dtype(probs.scalar_type(), "gaudi::top_k_renorm_prob_out"));
+  track_op(ctx, {{pa, tensor_nbytes(probs)}, {ka, tensor_nbytes(top_ks)}},
+           {{oa, tensor_nbytes(out)}});
+  return out;
+}
+
+at::Tensor& top_p_renorm_prob_out_impl(const at::Tensor& probs,
+                                       const at::Tensor& top_ps,
+                                       at::Tensor& out) {
+  const int dev = require_gaudi_device(probs, "top_p_renorm_prob probs");
+  require_gaudi_device(top_ps, "top_p_renorm_prob top_ps", dev);
+  require_gaudi_device(out, "top_p_renorm_prob out", dev);
+  TORCH_CHECK(probs.dim() == 2 && probs.is_contiguous() &&
+                  (probs.scalar_type() == at::kFloat || probs.scalar_type() == at::kBFloat16),
+              "gaudi::top_p_renorm_prob_out: probs must be contiguous 2D [rows, vocab] FP32 or BF16");
+  const int64_t rows = probs.size(0);
+  const int64_t vocab = probs.size(1);
+  TORCH_CHECK(top_ps.sizes() == at::IntArrayRef({rows}) && top_ps.is_contiguous() &&
+                  top_ps.scalar_type() == at::kFloat &&
+                  out.sizes() == probs.sizes() && out.is_contiguous() &&
+                  out.scalar_type() == probs.scalar_type(),
+              "gaudi::top_p_renorm_prob_out: invalid top_ps or out shape/dtype");
+  if (rows == 0 || vocab == 0) return out;
+
+  ScopedContext ctx(dev);
+  const grt_addr_t pa = resolve_tensor_addr(dev, probs);
+  const grt_addr_t tpa = resolve_tensor_addr(dev, top_ps);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  gaudirt::ops::top_p_renorm_prob(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(pa), gaudirt::capi::to_addr_ref(tpa),
+      gaudirt::capi::to_addr_ref(oa),
+      static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab),
+      to_gaudirt_dtype(probs.scalar_type(), "gaudi::top_p_renorm_prob_out"));
+  track_op(ctx, {{pa, tensor_nbytes(probs)}, {tpa, tensor_nbytes(top_ps)}},
+           {{oa, tensor_nbytes(out)}});
+  return out;
+}
+
+void build_verify_tree_out_impl(const std::optional<at::Tensor>& top_scores_index,
+                                const std::optional<at::Tensor>& parent_list,
+                                const at::Tensor& seq_lens,
+                                int64_t topk,
+                                int64_t spec_steps,
+                                int64_t num_verify_tokens,
+                                at::Tensor& out_positions,
+                                at::Tensor& out_retrieve_index,
+                                at::Tensor& out_retrieve_next,
+                                at::Tensor& out_retrieve_sib,
+                                const std::optional<at::Tensor>& out_tree_mask) {
+  const int dev = require_gaudi_device(seq_lens, "build_verify_tree seq_lens");
+  require_gaudi_device(out_positions, "build_verify_tree out_positions", dev);
+  require_gaudi_device(out_retrieve_index, "build_verify_tree out_retrieve_index", dev);
+  require_gaudi_device(out_retrieve_next, "build_verify_tree out_retrieve_next", dev);
+  require_gaudi_device(out_retrieve_sib, "build_verify_tree out_retrieve_sib", dev);
+  TORCH_CHECK(seq_lens.dim() == 1 && seq_lens.is_contiguous() && seq_lens.scalar_type() == at::kInt,
+              "gaudi::build_verify_tree_out: seq_lens must be contiguous 1D [bs] INT32");
+  TORCH_CHECK(num_verify_tokens >= 1 && num_verify_tokens <= 256 && topk >= 1 && spec_steps >= 0,
+              "gaudi::build_verify_tree_out: invalid topk/spec_steps/num_verify_tokens");
+  const int64_t bs = seq_lens.size(0);
+  const std::array<int64_t, 2> k_shape_arr = {bs, num_verify_tokens};
+  const at::IntArrayRef k_shape(k_shape_arr);
+  TORCH_CHECK(out_positions.sizes() == k_shape && out_positions.is_contiguous() &&
+                  out_positions.scalar_type() == at::kInt &&
+                  out_retrieve_index.sizes() == k_shape && out_retrieve_index.is_contiguous() &&
+                  out_retrieve_index.scalar_type() == at::kInt &&
+                  out_retrieve_next.sizes() == k_shape && out_retrieve_next.is_contiguous() &&
+                  out_retrieve_next.scalar_type() == at::kInt &&
+                  out_retrieve_sib.sizes() == k_shape && out_retrieve_sib.is_contiguous() &&
+                  out_retrieve_sib.scalar_type() == at::kInt,
+              "gaudi::build_verify_tree_out: outputs must be contiguous [bs, k] INT32");
+
+  const bool has_sel = top_scores_index.has_value() && top_scores_index->defined();
+  if (num_verify_tokens > 1) {
+    TORCH_CHECK(has_sel, "gaudi::build_verify_tree_out: top_scores_index required when k > 1");
+    require_gaudi_device(*top_scores_index, "build_verify_tree top_scores_index", dev);
+    TORCH_CHECK(top_scores_index->sizes() == at::IntArrayRef({bs, num_verify_tokens - 1}) &&
+                    top_scores_index->is_contiguous() &&
+                    top_scores_index->scalar_type() == at::kInt,
+                "gaudi::build_verify_tree_out: top_scores_index must be contiguous [bs, k-1] INT32");
+  }
+  const bool has_par =
+      parent_list.has_value() && parent_list->defined() && parent_list->numel() > 0;
+  uint32_t parent_len = 0u;
+  if (has_par) {
+    require_gaudi_device(*parent_list, "build_verify_tree parent_list", dev);
+    TORCH_CHECK(parent_list->dim() == 2 && parent_list->size(0) == bs &&
+                    parent_list->is_contiguous() && parent_list->scalar_type() == at::kInt,
+                "gaudi::build_verify_tree_out: parent_list must be contiguous [bs, parent_len] INT32");
+    parent_len = static_cast<uint32_t>(parent_list->size(1));
+  }
+  const bool has_mask = out_tree_mask.has_value() && out_tree_mask->defined();
+  if (has_mask) {
+    require_gaudi_device(*out_tree_mask, "build_verify_tree out_tree_mask", dev);
+    TORCH_CHECK(out_tree_mask->is_contiguous() &&
+                    (out_tree_mask->scalar_type() == at::kBool ||
+                     out_tree_mask->scalar_type() == at::kByte) &&
+                    out_tree_mask->numel() == bs * num_verify_tokens * num_verify_tokens,
+                "gaudi::build_verify_tree_out: out_tree_mask must be contiguous BOOL/UINT8 of size bs*k*k");
+  }
+  if (bs == 0) return;
+
+  ScopedContext ctx(dev);
+  const grt_addr_t sla = resolve_tensor_addr(dev, seq_lens);
+  const grt_addr_t sela =
+      (has_sel && top_scores_index->numel() > 0) ? resolve_tensor_addr(dev, *top_scores_index) : grt_addr_t{};
+  const grt_addr_t para = has_par ? resolve_tensor_addr(dev, *parent_list) : grt_addr_t{};
+  const grt_addr_t posa = resolve_tensor_addr(dev, out_positions);
+  const grt_addr_t ria = resolve_tensor_addr(dev, out_retrieve_index);
+  const grt_addr_t rna = resolve_tensor_addr(dev, out_retrieve_next);
+  const grt_addr_t rsa = resolve_tensor_addr(dev, out_retrieve_sib);
+  const grt_addr_t maska = has_mask ? resolve_tensor_addr(dev, *out_tree_mask) : grt_addr_t{};
+  gaudirt::ops::build_verify_tree(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      (has_sel && top_scores_index->numel() > 0) ? gaudirt::capi::to_addr_ref(sela) : gaudirt::AddrRef{},
+      has_par ? gaudirt::capi::to_addr_ref(para) : gaudirt::AddrRef{},
+      gaudirt::capi::to_addr_ref(sla),
+      gaudirt::capi::to_addr_ref(posa), gaudirt::capi::to_addr_ref(ria),
+      gaudirt::capi::to_addr_ref(rna), gaudirt::capi::to_addr_ref(rsa),
+      has_mask ? gaudirt::capi::to_addr_ref(maska) : gaudirt::AddrRef{},
+      static_cast<uint32_t>(bs), static_cast<uint32_t>(topk),
+      static_cast<uint32_t>(spec_steps), static_cast<uint32_t>(num_verify_tokens),
+      parent_len);
+  std::vector<TensorSpan> ins = {{sla, tensor_nbytes(seq_lens)}};
+  if (has_sel && top_scores_index->numel() > 0) ins.push_back({sela, tensor_nbytes(*top_scores_index)});
+  if (has_par) ins.push_back({para, tensor_nbytes(*parent_list)});
+  std::vector<TensorSpan> outs = {
+      {posa, tensor_nbytes(out_positions)}, {ria, tensor_nbytes(out_retrieve_index)},
+      {rna, tensor_nbytes(out_retrieve_next)}, {rsa, tensor_nbytes(out_retrieve_sib)}};
+  if (has_mask) outs.push_back({maska, tensor_nbytes(*out_tree_mask)});
+  track_op(ctx, ins, outs);
+}
+
+void verify_tree_greedy_out_impl(const at::Tensor& candidates,
+                                 const at::Tensor& retrieve_index,
+                                 const at::Tensor& retrieve_next_token,
+                                 const at::Tensor& retrieve_next_sib,
+                                 const at::Tensor& target_predict,
+                                 at::Tensor& out_predicts,
+                                 at::Tensor& out_accept_index,
+                                 at::Tensor& out_accept_num) {
+  const int dev = require_gaudi_device(candidates, "verify_tree_greedy candidates");
+  require_gaudi_device(retrieve_index, "verify_tree_greedy retrieve_index", dev);
+  require_gaudi_device(retrieve_next_token, "verify_tree_greedy retrieve_next_token", dev);
+  require_gaudi_device(retrieve_next_sib, "verify_tree_greedy retrieve_next_sib", dev);
+  require_gaudi_device(target_predict, "verify_tree_greedy target_predict", dev);
+  require_gaudi_device(out_predicts, "verify_tree_greedy out_predicts", dev);
+  require_gaudi_device(out_accept_index, "verify_tree_greedy out_accept_index", dev);
+  require_gaudi_device(out_accept_num, "verify_tree_greedy out_accept_num", dev);
+  TORCH_CHECK(candidates.dim() == 2 && candidates.is_contiguous() &&
+                  candidates.scalar_type() == at::kInt,
+              "gaudi::verify_tree_greedy_out: candidates must be contiguous [bs, k] INT32");
+  const int64_t bs = candidates.size(0);
+  const int64_t k = candidates.size(1);
+  const std::array<int64_t, 2> k_shape_arr = {bs, k};
+  const at::IntArrayRef k_shape(k_shape_arr);
+  TORCH_CHECK(retrieve_index.sizes() == k_shape && retrieve_index.is_contiguous() &&
+                  retrieve_index.scalar_type() == at::kInt &&
+                  retrieve_next_token.sizes() == k_shape && retrieve_next_token.is_contiguous() &&
+                  retrieve_next_token.scalar_type() == at::kInt &&
+                  retrieve_next_sib.sizes() == k_shape && retrieve_next_sib.is_contiguous() &&
+                  retrieve_next_sib.scalar_type() == at::kInt &&
+                  target_predict.sizes() == k_shape && target_predict.is_contiguous() &&
+                  target_predict.scalar_type() == at::kInt &&
+                  out_predicts.dim() == 1 && out_predicts.size(0) == bs * k &&
+                  out_predicts.is_contiguous() && out_predicts.scalar_type() == at::kInt &&
+                  out_accept_index.dim() == 2 && out_accept_index.size(0) == bs &&
+                  out_accept_index.size(1) >= 1 && out_accept_index.is_contiguous() &&
+                  out_accept_index.scalar_type() == at::kInt &&
+                  out_accept_num.sizes() == at::IntArrayRef({bs}) &&
+                  out_accept_num.is_contiguous() && out_accept_num.scalar_type() == at::kInt,
+              "gaudi::verify_tree_greedy_out: invalid tensor shapes or dtypes");
+  if (bs == 0 || k == 0) return;
+
+  ScopedContext ctx(dev);
+  const grt_addr_t ca = resolve_tensor_addr(dev, candidates);
+  const grt_addr_t ria = resolve_tensor_addr(dev, retrieve_index);
+  const grt_addr_t rna = resolve_tensor_addr(dev, retrieve_next_token);
+  const grt_addr_t rsa = resolve_tensor_addr(dev, retrieve_next_sib);
+  const grt_addr_t tpa = resolve_tensor_addr(dev, target_predict);
+  const grt_addr_t opa = resolve_tensor_addr(dev, out_predicts);
+  const grt_addr_t aia = resolve_tensor_addr(dev, out_accept_index);
+  const grt_addr_t ana = resolve_tensor_addr(dev, out_accept_num);
+  gaudirt::ops::verify_tree_greedy(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(ca), gaudirt::capi::to_addr_ref(ria),
+      gaudirt::capi::to_addr_ref(rna), gaudirt::capi::to_addr_ref(rsa),
+      gaudirt::capi::to_addr_ref(tpa), gaudirt::capi::to_addr_ref(opa),
+      gaudirt::capi::to_addr_ref(aia), gaudirt::capi::to_addr_ref(ana),
+      static_cast<uint32_t>(bs), static_cast<uint32_t>(k),
+      static_cast<uint32_t>(out_accept_index.size(1)));
+  track_op(ctx,
+           {{ca, tensor_nbytes(candidates)}, {ria, tensor_nbytes(retrieve_index)},
+            {rna, tensor_nbytes(retrieve_next_token)}, {rsa, tensor_nbytes(retrieve_next_sib)},
+            {tpa, tensor_nbytes(target_predict)}},
+           {{opa, tensor_nbytes(out_predicts)}, {aia, tensor_nbytes(out_accept_index)},
+            {ana, tensor_nbytes(out_accept_num)}});
+}
+
+void verify_tree_sample_out_impl(const at::Tensor& candidates,
+                                 const at::Tensor& retrieve_index,
+                                 const at::Tensor& retrieve_next_token,
+                                 const at::Tensor& retrieve_next_sib,
+                                 const at::Tensor& uniform_samples,
+                                 const at::Tensor& final_uniform,
+                                 const at::Tensor& target_probs,
+                                 const std::optional<at::Tensor>& draft_probs,
+                                 double threshold_single,
+                                 bool use_rejection,
+                                 at::Tensor& out_predicts,
+                                 at::Tensor& out_accept_index,
+                                 at::Tensor& out_accept_num) {
+  const int dev = require_gaudi_device(candidates, "verify_tree_sample candidates");
+  require_gaudi_device(retrieve_index, "verify_tree_sample retrieve_index", dev);
+  require_gaudi_device(retrieve_next_token, "verify_tree_sample retrieve_next_token", dev);
+  require_gaudi_device(retrieve_next_sib, "verify_tree_sample retrieve_next_sib", dev);
+  require_gaudi_device(uniform_samples, "verify_tree_sample uniform_samples", dev);
+  require_gaudi_device(final_uniform, "verify_tree_sample final_uniform", dev);
+  require_gaudi_device(target_probs, "verify_tree_sample target_probs", dev);
+  require_gaudi_device(out_predicts, "verify_tree_sample out_predicts", dev);
+  require_gaudi_device(out_accept_index, "verify_tree_sample out_accept_index", dev);
+  require_gaudi_device(out_accept_num, "verify_tree_sample out_accept_num", dev);
+  TORCH_CHECK(candidates.dim() == 2 && candidates.is_contiguous() &&
+                  candidates.scalar_type() == at::kInt,
+              "gaudi::verify_tree_sample_out: candidates must be contiguous [bs, k] INT32");
+  const int64_t bs = candidates.size(0);
+  const int64_t k = candidates.size(1);
+  const std::array<int64_t, 2> k_shape_arr = {bs, k};
+  const at::IntArrayRef k_shape(k_shape_arr);
+  TORCH_CHECK(retrieve_index.sizes() == k_shape && retrieve_index.is_contiguous() &&
+                  retrieve_index.scalar_type() == at::kInt &&
+                  retrieve_next_token.sizes() == k_shape && retrieve_next_token.is_contiguous() &&
+                  retrieve_next_token.scalar_type() == at::kInt &&
+                  retrieve_next_sib.sizes() == k_shape && retrieve_next_sib.is_contiguous() &&
+                  retrieve_next_sib.scalar_type() == at::kInt &&
+                  uniform_samples.sizes() == k_shape && uniform_samples.is_contiguous() &&
+                  uniform_samples.scalar_type() == at::kFloat &&
+                  final_uniform.sizes() == at::IntArrayRef({bs}) && final_uniform.is_contiguous() &&
+                  final_uniform.scalar_type() == at::kFloat &&
+                  target_probs.dim() == 3 && target_probs.size(0) == bs &&
+                  target_probs.size(1) == k && target_probs.is_contiguous() &&
+                  target_probs.scalar_type() == at::kFloat &&
+                  out_predicts.dim() == 1 && out_predicts.size(0) == bs * k &&
+                  out_predicts.is_contiguous() && out_predicts.scalar_type() == at::kInt &&
+                  out_accept_index.dim() == 2 && out_accept_index.size(0) == bs &&
+                  out_accept_index.size(1) >= 1 && out_accept_index.is_contiguous() &&
+                  out_accept_index.scalar_type() == at::kInt &&
+                  out_accept_num.sizes() == at::IntArrayRef({bs}) &&
+                  out_accept_num.is_contiguous() && out_accept_num.scalar_type() == at::kInt,
+              "gaudi::verify_tree_sample_out: invalid tensor shapes or dtypes");
+  const int64_t vocab = target_probs.size(2);
+  uint32_t draft_cols = 0u;
+  if (use_rejection) {
+    TORCH_CHECK(draft_probs.has_value() && draft_probs->defined(),
+                "gaudi::verify_tree_sample_out: draft_probs required when use_rejection=True");
+    require_gaudi_device(*draft_probs, "verify_tree_sample draft_probs", dev);
+    TORCH_CHECK(draft_probs->dim() == 3 && draft_probs->size(0) == bs &&
+                    draft_probs->size(1) >= 1 && draft_probs->size(2) == vocab &&
+                    draft_probs->is_contiguous() && draft_probs->scalar_type() == at::kFloat,
+                "gaudi::verify_tree_sample_out: draft_probs must be contiguous [bs, cols, vocab] FP32");
+    draft_cols = static_cast<uint32_t>(draft_probs->size(1));
+  }
+  if (bs == 0 || k == 0 || vocab == 0) return;
+
+  ScopedContext ctx(dev);
+  const grt_addr_t ca = resolve_tensor_addr(dev, candidates);
+  const grt_addr_t ria = resolve_tensor_addr(dev, retrieve_index);
+  const grt_addr_t rna = resolve_tensor_addr(dev, retrieve_next_token);
+  const grt_addr_t rsa = resolve_tensor_addr(dev, retrieve_next_sib);
+  const grt_addr_t usa = resolve_tensor_addr(dev, uniform_samples);
+  const grt_addr_t ufa = resolve_tensor_addr(dev, final_uniform);
+  const grt_addr_t tpa = resolve_tensor_addr(dev, target_probs);
+  const grt_addr_t dpa = use_rejection ? resolve_tensor_addr(dev, *draft_probs) : grt_addr_t{};
+  const grt_addr_t opa = resolve_tensor_addr(dev, out_predicts);
+  const grt_addr_t aia = resolve_tensor_addr(dev, out_accept_index);
+  const grt_addr_t ana = resolve_tensor_addr(dev, out_accept_num);
+  gaudirt::ops::verify_tree_sample(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(ca), gaudirt::capi::to_addr_ref(ria),
+      gaudirt::capi::to_addr_ref(rna), gaudirt::capi::to_addr_ref(rsa),
+      gaudirt::capi::to_addr_ref(usa), gaudirt::capi::to_addr_ref(ufa),
+      gaudirt::capi::to_addr_ref(tpa),
+      use_rejection ? gaudirt::capi::to_addr_ref(dpa) : gaudirt::AddrRef{},
+      gaudirt::capi::to_addr_ref(opa), gaudirt::capi::to_addr_ref(aia),
+      gaudirt::capi::to_addr_ref(ana),
+      static_cast<uint32_t>(bs), static_cast<uint32_t>(k),
+      static_cast<uint32_t>(out_accept_index.size(1)), static_cast<uint32_t>(vocab),
+      draft_cols, static_cast<float>(threshold_single), use_rejection);
+  std::vector<TensorSpan> ins = {
+      {ca, tensor_nbytes(candidates)}, {ria, tensor_nbytes(retrieve_index)},
+      {rna, tensor_nbytes(retrieve_next_token)}, {rsa, tensor_nbytes(retrieve_next_sib)},
+      {usa, tensor_nbytes(uniform_samples)}, {ufa, tensor_nbytes(final_uniform)},
+      {tpa, tensor_nbytes(target_probs)}};
+  if (use_rejection) ins.push_back({dpa, tensor_nbytes(*draft_probs)});
+  track_op(ctx, ins,
+           {{opa, tensor_nbytes(out_predicts)}, {aia, tensor_nbytes(out_accept_index)},
+            {ana, tensor_nbytes(out_accept_num)}});
 }
 
 std::tuple<at::Tensor, at::Tensor> fp8_row_quant_out_impl(const at::Tensor& x,
@@ -3584,9 +3938,29 @@ at::Tensor& apply_vocab_bitmask_out_meta(const at::Tensor&, const at::Tensor&, a
 }
 at::Tensor& sample_vocab_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                                   const at::Tensor&, const at::Tensor&, const at::Tensor&,
-                                  at::Tensor& out_ids, bool) {
+                                  at::Tensor& out_ids, bool,
+                                  const std::optional<at::Tensor>&,
+                                  const std::optional<at::Tensor>&, bool) {
   return out_ids;
 }
+at::Tensor& top_k_renorm_prob_out_meta(const at::Tensor&, const at::Tensor&, at::Tensor& out) {
+  return out;
+}
+at::Tensor& top_p_renorm_prob_out_meta(const at::Tensor&, const at::Tensor&, at::Tensor& out) {
+  return out;
+}
+void build_verify_tree_out_meta(const std::optional<at::Tensor>&,
+                                const std::optional<at::Tensor>&,
+                                const at::Tensor&, int64_t, int64_t, int64_t,
+                                at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+                                const std::optional<at::Tensor>&) {}
+void verify_tree_greedy_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                                 const at::Tensor&, const at::Tensor&,
+                                 at::Tensor&, at::Tensor&, at::Tensor&) {}
+void verify_tree_sample_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                                 const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                                 const at::Tensor&, const std::optional<at::Tensor>&,
+                                 double, bool, at::Tensor&, at::Tensor&, at::Tensor&) {}
 std::tuple<at::Tensor, at::Tensor> fp8_row_quant_out_meta(const at::Tensor&,
                                                           at::Tensor& out_fp8,
                                                           at::Tensor& out_scale, double) {
@@ -3765,7 +4139,12 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("quantized_embedding_gather_out(Tensor? weight, Tensor? scale, Tensor indices, Tensor(o!) out, int num_rows, int dim, int row_lo=0, str quant_mode='fp8_e4m3_ue8m0', int block_size=32, int? weight_dev_addr=None, int? scale_dev_addr=None) -> Tensor(o!)");
   m.def("argmax_out(Tensor logits, Tensor(o!) out_indices, Tensor? workspace=None) -> Tensor(o!)");
   m.def("apply_vocab_bitmask_out(Tensor logits, Tensor bitmask, Tensor(o!) out, int active_cols=0, bool mask_tail=True) -> Tensor(o!)");
-  m.def("sample_vocab_out(Tensor logits, Tensor temperatures, Tensor top_ps, Tensor top_ks, Tensor min_ps, Tensor seeds, Tensor(o!) out_ids, bool nan_to_neg_inf=True) -> Tensor(o!)");
+  m.def("sample_vocab_out(Tensor logits, Tensor temperatures, Tensor top_ps, Tensor top_ks, Tensor min_ps, Tensor seeds, Tensor(o!) out_ids, bool nan_to_neg_inf=True, Tensor(c!)? out_chosen_logit=None, Tensor(l!)? out_logsumexp=None, bool logprob_unscaled=False) -> Tensor(o!)");
+  m.def("top_k_renorm_prob_out(Tensor probs, Tensor top_ks, Tensor(a!) out) -> Tensor(a!)");
+  m.def("top_p_renorm_prob_out(Tensor probs, Tensor top_ps, Tensor(a!) out) -> Tensor(a!)");
+  m.def("build_verify_tree_out(Tensor? top_scores_index, Tensor? parent_list, Tensor seq_lens, int topk, int spec_steps, int num_verify_tokens, Tensor(a!) out_positions, Tensor(b!) out_retrieve_index, Tensor(c!) out_retrieve_next, Tensor(d!) out_retrieve_sib, Tensor(e!)? out_tree_mask=None) -> ()");
+  m.def("verify_tree_greedy_out(Tensor candidates, Tensor retrieve_index, Tensor retrieve_next_token, Tensor retrieve_next_sib, Tensor target_predict, Tensor(a!) out_predicts, Tensor(b!) out_accept_index, Tensor(c!) out_accept_num) -> ()");
+  m.def("verify_tree_sample_out(Tensor candidates, Tensor retrieve_index, Tensor retrieve_next_token, Tensor retrieve_next_sib, Tensor uniform_samples, Tensor final_uniform, Tensor target_probs, Tensor? draft_probs, float threshold_single, bool use_rejection, Tensor(a!) out_predicts, Tensor(b!) out_accept_index, Tensor(c!) out_accept_num) -> ()");
   m.def("fp8_row_quant_out(Tensor x, Tensor(f!) out_fp8, Tensor(s!) out_scale, float fp8_max=240.0) -> (Tensor, Tensor)");
   m.def("fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, float fp8_max=240.0, Tensor? input_scale=None) -> Tensor(o!)");
   m.def("block_fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, int block_n=128, int block_k=128, float fp8_max=240.0) -> Tensor(o!)");
@@ -3823,6 +4202,11 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("argmax_out", TORCH_FN(argmax_out_impl));
   m.impl("apply_vocab_bitmask_out", TORCH_FN(apply_vocab_bitmask_out_impl));
   m.impl("sample_vocab_out", TORCH_FN(sample_vocab_out_impl));
+  m.impl("top_k_renorm_prob_out", TORCH_FN(top_k_renorm_prob_out_impl));
+  m.impl("top_p_renorm_prob_out", TORCH_FN(top_p_renorm_prob_out_impl));
+  m.impl("build_verify_tree_out", TORCH_FN(build_verify_tree_out_impl));
+  m.impl("verify_tree_greedy_out", TORCH_FN(verify_tree_greedy_out_impl));
+  m.impl("verify_tree_sample_out", TORCH_FN(verify_tree_sample_out_impl));
   m.impl("fp8_row_quant_out", TORCH_FN(fp8_row_quant_out_impl));
   m.impl("fp8_linear_out", TORCH_FN(fp8_linear_out_impl));
   m.impl("block_fp8_linear_out", TORCH_FN(block_fp8_linear_out_impl));
@@ -3880,6 +4264,11 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("argmax_out", TORCH_FN(argmax_out_meta));
   m.impl("apply_vocab_bitmask_out", TORCH_FN(apply_vocab_bitmask_out_meta));
   m.impl("sample_vocab_out", TORCH_FN(sample_vocab_out_meta));
+  m.impl("top_k_renorm_prob_out", TORCH_FN(top_k_renorm_prob_out_meta));
+  m.impl("top_p_renorm_prob_out", TORCH_FN(top_p_renorm_prob_out_meta));
+  m.impl("build_verify_tree_out", TORCH_FN(build_verify_tree_out_meta));
+  m.impl("verify_tree_greedy_out", TORCH_FN(verify_tree_greedy_out_meta));
+  m.impl("verify_tree_sample_out", TORCH_FN(verify_tree_sample_out_meta));
   m.impl("fp8_row_quant_out", TORCH_FN(fp8_row_quant_out_meta));
   m.impl("fp8_linear_out", TORCH_FN(fp8_linear_out_meta));
   m.impl("block_fp8_linear_out", TORCH_FN(block_fp8_linear_out_meta));

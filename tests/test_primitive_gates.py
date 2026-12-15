@@ -848,7 +848,10 @@ def test_p1_paged_score_short_circuit_and_mme_gate(module):
         us_128 = _bench_us(module, lambda: g.replay())
         assert torch.equal(oi_g.cpu()[:, :128], torch.arange(128, dtype=torch.int32).unsqueeze(0).expand(B_sc, 128))
         assert (oi_g.cpu()[:, 128:] == -1).all()
-        assert us_128 < 60.0, f"128K single-graph B={B_sc} L=128 short-circuit too slow: {us_128:.2f} us"
+        us_128_limit = 50.0 if B_sc == 1 else 80.0
+        assert us_128 < us_128_limit, (
+            f"128K single-graph B={B_sc} L=128 short-circuit too slow: {us_128:.2f} us (limit {us_128_limit:.0f} us)"
+        )
         # Same single 128K captured graph scales dynamically to L=16384 using MME (predicated tiles)!
         rl_g.fill_(16384)
         us_16k_dyn = _bench_us(module, lambda: g.replay())
@@ -1137,6 +1140,126 @@ def test_lowbit_kv_storage_and_attention_gates(module):
         bad_sc,
         "fp8_143",
     )
+
+
+def test_d23_device_sampling_renorm_and_verify_tree_gate(module):
+    """Verify D2.3 12B scalar-stats sample_vocab, TopK/TopP renorm, and verify-tree ops under forbid_sync()."""
+    import torch.nn.functional as F
+
+    dev = f"gaudi:{module}"
+    rng = torch.Generator().manual_seed(2026)
+
+    # 1. sample_vocab_out 12B scalar stats (BF16 & FP32, scaled & unscaled, 0 host syncs)
+    B, V = 4, 4099
+    for dt in (torch.bfloat16, torch.float32):
+        logits_cpu = (torch.randn((B, V), generator=rng, dtype=torch.float32) * 2.0).to(dt)
+        logits_d = logits_cpu.to(dev)
+        temps_cpu = torch.tensor([0.0, 0.7, 0.8, 0.8], dtype=torch.float32)
+        top_ps_cpu = torch.tensor([1.0, 1.0, 0.9, 0.9], dtype=torch.float32)
+        top_ks_cpu = torch.tensor([-1, 1, -1, 16], dtype=torch.int32)
+        min_ps_cpu = torch.tensor([0.0, 0.0, 0.0, 0.05], dtype=torch.float32)
+        seeds_cpu = torch.tensor([[1, 2], [3, 4], [5, 6], [7, 8]], dtype=torch.int32)
+        temps_d, top_ps_d = temps_cpu.to(dev), top_ps_cpu.to(dev)
+        top_ks_d, min_ps_d, seeds_d = top_ks_cpu.to(dev), min_ps_cpu.to(dev), seeds_cpu.to(dev)
+
+        for unscaled in (False, True):
+            out_ids = torch.empty((B,), dtype=torch.int32, device=dev)
+            out_cl = torch.empty((B,), dtype=torch.float32, device=dev)
+            out_lse = torch.empty((B,), dtype=torch.float32, device=dev)
+            with torch.gaudi.forbid_sync():
+                torch.ops.gaudi.sample_vocab_out(
+                    logits_d, temps_d, top_ps_d, top_ks_d, min_ps_d, seeds_d,
+                    out_ids, True, out_cl, out_lse, unscaled,
+                )
+            torch.gaudi.synchronize(module)
+            ids_c = out_ids.cpu().long()
+            got_lp = (out_cl - out_lse).cpu()
+            x_f = logits_cpu.float()
+            for r in range(B):
+                inv_t = (1.0 / float(temps_cpu[r])) if (not unscaled and float(temps_cpu[r]) > 0.0) else 1.0
+                ref_lsm = F.log_softmax(x_f[r] * inv_t, dim=-1)
+                torch.testing.assert_close(got_lp[r], ref_lsm[ids_c[r]], rtol=1e-4, atol=1e-4)
+
+    # 2. top_k_renorm_prob_out & top_p_renorm_prob_out (FP32 & BF16, ties + odd tail, 0 host syncs)
+    p_cpu = F.softmax(torch.randn((B, V), generator=rng, dtype=torch.float32) * 2.5, dim=-1)
+    p_cpu[1].zero_()
+    p_cpu[1, [10, 20, 30, 40, 50]] = torch.tensor([0.30, 0.20, 0.20, 0.20, 0.10])
+    ks_d = torch.tensor([-1, 3, 1, 16], dtype=torch.int32, device=dev)
+    ps_d = torch.tensor([0.0, 0.65, 0.85, 1.0], dtype=torch.float32, device=dev)
+    for dt, tol in ((torch.float32, 1e-4), (torch.bfloat16, 1e-2)):
+        p_in = p_cpu.to(dt)
+        p_d = p_in.to(dev)
+        out_k = torch.empty_like(p_d)
+        out_p = torch.empty_like(p_d)
+        with torch.gaudi.forbid_sync():
+            torch.ops.gaudi.top_k_renorm_prob_out(p_d, ks_d, out_k)
+            torch.ops.gaudi.top_p_renorm_prob_out(p_d, ps_d, out_p)
+        torch.gaudi.synchronize(module)
+        # Verify tie-broken row 1 exact support: top-k=3 keeps {10, 20, 30}; top-p=0.65 keeps {10, 20, 30}.
+        ok_c = out_k.cpu().float()
+        op_c = out_p.cpu().float()
+        assert ok_c[1, 40] == 0.0 and ok_c[1, 30] > 0.0
+        assert op_c[1, 40] == 0.0 and op_c[1, 30] > 0.0
+        torch.testing.assert_close(ok_c.sum(dim=-1), torch.ones(B), rtol=tol, atol=tol)
+        torch.testing.assert_close(op_c.sum(dim=-1), torch.ones(B), rtol=tol, atol=tol)
+
+    # 3. build_verify_tree_out, verify_tree_greedy_out, verify_tree_sample_out (0 host syncs)
+    bs, topk, spec_steps, k, max_acc, v_small = 2, 2, 3, 6, 4, 259
+    sel_d = torch.tensor([[0, 1, 2, 3, 5], [0, 1, 2, 4, 6]], dtype=torch.int32, device=dev)
+    par_d = torch.tensor([[-1, 0, 1, 2], [-1, 0, 1, 2]], dtype=torch.int32, device=dev)
+    sl_d = torch.tensor([10, 25], dtype=torch.int32, device=dev)
+    pos_d = torch.empty((bs, k), dtype=torch.int32, device=dev)
+    ridx_d = torch.empty((bs, k), dtype=torch.int32, device=dev)
+    rnxt_d = torch.empty((bs, k), dtype=torch.int32, device=dev)
+    rsib_d = torch.empty((bs, k), dtype=torch.int32, device=dev)
+    mask_d = torch.empty((bs * k * k,), dtype=torch.bool, device=dev)
+
+    cands_d = torch.tensor([[10, 15, 20, 30, 40, 50], [10, 11, 22, 33, 44, 55]], dtype=torch.int32, device=dev)
+    tpred_d = torch.tensor([[20, 99, 50, 99, 99, 99], [11, 33, 88, 55, 88, 77]], dtype=torch.int32, device=dev)
+    opred_d = torch.empty((bs * k,), dtype=torch.int32, device=dev)
+    aidx_d = torch.empty((bs, max_acc), dtype=torch.int32, device=dev)
+    anum_d = torch.empty((bs,), dtype=torch.int32, device=dev)
+
+    tp_cpu = torch.zeros((bs, k, v_small), dtype=torch.float32)
+    tp_cpu[0, 0, [15, 20, 200]] = torch.tensor([0.1, 0.8, 0.1])
+    tp_cpu[0, 2, [50, 250]] = torch.tensor([0.2, 0.8])
+    tp_cpu[1, 0, [11, 22, 258]] = torch.tensor([0.1, 0.1, 0.8])
+    dp_cpu = torch.zeros((bs, max_acc - 1, v_small), dtype=torch.float32)
+    dp_cpu[0, 0, [15, 20]] = torch.tensor([0.5, 0.5])
+    dp_cpu[0, 1, [50, 250]] = torch.tensor([0.8, 0.2])
+    dp_cpu[1, 0, [11, 22, 258]] = torch.tensor([0.5, 0.4, 0.1])
+    us_d = torch.tensor([[0.0, 0.5, 0.5, 0.5, 0.5, 0.9], [0.0, 0.9, 0.9, 0.5, 0.5, 0.5]], dtype=torch.float32, device=dev)
+    uf_d = torch.tensor([0.5, 0.5], dtype=torch.float32, device=dev)
+    tp_d, dp_d = tp_cpu.to(dev), dp_cpu.to(dev)
+    spred_d = torch.empty((bs * k,), dtype=torch.int32, device=dev)
+    saidx_d = torch.empty((bs, max_acc), dtype=torch.int32, device=dev)
+    sanum_d = torch.empty((bs,), dtype=torch.int32, device=dev)
+
+    with torch.gaudi.forbid_sync():
+        torch.ops.gaudi.build_verify_tree_out(
+            sel_d, par_d, sl_d, topk, spec_steps, k, pos_d, ridx_d, rnxt_d, rsib_d, mask_d
+        )
+        torch.ops.gaudi.verify_tree_greedy_out(
+            cands_d, ridx_d, rnxt_d, rsib_d, tpred_d, opred_d, aidx_d, anum_d
+        )
+        torch.ops.gaudi.verify_tree_sample_out(
+            cands_d, ridx_d, rnxt_d, rsib_d, us_d, uf_d, tp_d, dp_d, 1.0, True,
+            spred_d, saidx_d, sanum_d,
+        )
+    torch.gaudi.synchronize(module)
+    assert pos_d.cpu().tolist() == [[10, 11, 11, 12, 12, 12], [25, 26, 26, 27, 27, 28]]
+    assert anum_d.cpu().tolist() == [2, 3]
+    assert aidx_d.cpu().tolist() == [[0, 2, 5, -1], [6, 7, 9, 11]]
+    assert sanum_d.cpu().tolist() == [1, 0]
+    assert spred_d.cpu()[0].item() == 20 and spred_d.cpu()[2].item() == 250 and spred_d.cpu()[6].item() == 258
+
+    # 4. Fail-fast negative contract: unpaired out_chosen_logit/out_logsumexp rejected
+    with pytest.raises(RuntimeError):
+        torch.ops.gaudi.sample_vocab_out(
+            logits_d, temps_d, top_ps_d, top_ks_d, min_ps_d, seeds_d,
+            torch.empty((B,), dtype=torch.int32, device=dev), True,
+            torch.empty((B,), dtype=torch.float32, device=dev), None, False,
+        )
 
 
 

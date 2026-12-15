@@ -169,6 +169,25 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     f4_m = torch.empty((4,), dtype=torch.float32, device="meta")
     seeds_m = torch.empty((4, 2), dtype=torch.int32, device="meta")
     assert torch.ops.gaudi.sample_vocab_out(logits_m, f4_m, f4_m, ids_m, f4_m, seeds_m, ids_m, True).shape == (4,)
+    assert torch.ops.gaudi.sample_vocab_out(
+        logits_m, f4_m, f4_m, ids_m, f4_m, seeds_m, ids_m, True, f4_m, f4_m, False
+    ).shape == (4,)
+    p_m = torch.empty((4, 1024), dtype=torch.float32, device="meta")
+    assert torch.ops.gaudi.top_k_renorm_prob_out(p_m, ids_m, p_m).shape == (4, 1024)
+    assert torch.ops.gaudi.top_p_renorm_prob_out(p_m, f4_m, p_m).shape == (4, 1024)
+    tk_m = torch.empty((4, 5), dtype=torch.int32, device="meta")
+    k6_m = torch.empty((4, 6), dtype=torch.int32, device="meta")
+    u6_m = torch.empty((4, 6), dtype=torch.float32, device="meta")
+    mask_u8_m = torch.empty((4, 36), dtype=torch.bool, device="meta")
+    torch.ops.gaudi.build_verify_tree_out(tk_m, tk_m, ids_m, 2, 3, 6, k6_m, k6_m, k6_m, k6_m, mask_u8_m)
+    pred_m = torch.empty((24,), dtype=torch.int32, device="meta")
+    acc_m = torch.empty((4, 4), dtype=torch.int32, device="meta")
+    torch.ops.gaudi.verify_tree_greedy_out(k6_m, k6_m, k6_m, k6_m, k6_m, pred_m, acc_m, ids_m)
+    tp_m = torch.empty((4, 6, 32), dtype=torch.float32, device="meta")
+    dp_m = torch.empty((4, 3, 32), dtype=torch.float32, device="meta")
+    torch.ops.gaudi.verify_tree_sample_out(
+        k6_m, k6_m, k6_m, k6_m, u6_m, f4_m, tp_m, dp_m, 1.0, True, pred_m, acc_m, ids_m
+    )
 
     fp8_x = torch.empty((4, 256), dtype=torch.float8_e4m3fn, device="meta")
     q_f8, q_sc = torch.ops.gaudi.fp8_row_quant_out(xm, fp8_x, f4_m, 240.0)

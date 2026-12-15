@@ -316,12 +316,45 @@ def sample_vocab(
     out_ids: Optional[torch.Tensor] = None,
     *,
     nan_to_neg_inf: bool = True,
+    out_chosen_logit: Optional[torch.Tensor] = None,
+    out_logsumexp: Optional[torch.Tensor] = None,
+    logprob_unscaled: bool = False,
 ) -> torch.Tensor:
     if out_ids is None:
         out_ids = torch.empty((logits.shape[0],), dtype=torch.int32, device=logits.device)
     return torch.ops.gaudi.sample_vocab_out(
-        logits, temperatures, top_ps, top_ks, min_ps, seeds, out_ids, nan_to_neg_inf
+        logits,
+        temperatures,
+        top_ps,
+        top_ks,
+        min_ps,
+        seeds,
+        out_ids,
+        nan_to_neg_inf,
+        out_chosen_logit,
+        out_logsumexp,
+        logprob_unscaled,
     )
+
+
+def top_k_renorm_prob(
+    probs: torch.Tensor,
+    top_ks: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if out is None:
+        out = torch.empty_like(probs)
+    return torch.ops.gaudi.top_k_renorm_prob_out(probs, top_ks, out)
+
+
+def top_p_renorm_prob(
+    probs: torch.Tensor,
+    top_ps: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if out is None:
+        out = torch.empty_like(probs)
+    return torch.ops.gaudi.top_p_renorm_prob_out(probs, top_ps, out)
 
 
 def fp8_row_quant(
