@@ -112,7 +112,7 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     w2 = torch.empty((8, 128, 256), dtype=torch.bfloat16, device="meta")
     assert torch.ops.gaudi.moe_block_out(xm, wr, w13, w2, o256, 2).shape == (4, 256)
 
-    # Device-dynamic paged KV store & bucketed Paged Attention
+    # Device-dynamic paged KV store & bucketed Paged Attention (BF16 / FP8_143 / MXFP4)
     kc_m = torch.empty((16, 2, 16, 128), dtype=torch.bfloat16, device="meta")
     vc_m = torch.empty((16, 2, 16, 128), dtype=torch.bfloat16, device="meta")
     sl_m = torch.empty((4,), dtype=torch.int32, device="meta")
@@ -122,6 +122,25 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     assert torch.ops.gaudi.paged_attention_dynamic_out(
         qm, kc_m, vc_m, bt_m, sl_m, qm, 128, "hnd", True, 63, 0.0, None
     ).shape == (4, 8, 128)
+    kc_f8 = torch.empty((16, 2, 16, 128), dtype=torch.float8_e4m3fn, device="meta")
+    kc_sc = torch.empty((16, 2, 16, 4), dtype=torch.uint8, device="meta")
+    kc_fp4 = torch.empty((16, 2, 16, 64), dtype=torch.uint8, device="meta")
+    torch.ops.gaudi.kv_store_inplace_(km, km, sl_m, kc_f8, kc_f8, "hnd", True, "fp8_143", kc_sc, kc_sc)
+    torch.ops.gaudi.kv_store_inplace_(km, km, sl_m, kc_fp4, kc_fp4, "hnd", True, "mxfp4", kc_sc, kc_sc)
+    assert torch.ops.gaudi.paged_attention_dynamic_out(
+        qm, kc_f8, kc_f8, bt_m, sl_m, qm, 128, "hnd", True, -1, 0.0, None, 0, 0, True, 0, "fp8_143", kc_sc, kc_sc
+    ).shape == (4, 8, 128)
+    assert torch.ops.gaudi.paged_attention_dynamic_out(
+        qm, kc_fp4, kc_fp4, bt_m, sl_m, qm, 128, "hnd", True, -1, 0.0, None, 0, 0, True, 0, "mxfp4", kc_sc, kc_sc
+    ).shape == (4, 8, 128)
+    kr_src = torch.empty((4, 512), dtype=torch.bfloat16, device="meta")
+    kr_bf16 = torch.empty((64, 512), dtype=torch.bfloat16, device="meta")
+    kr_f8 = torch.empty((64, 512), dtype=torch.float8_e4m3fn, device="meta")
+    kr_fp4 = torch.empty((64, 256), dtype=torch.uint8, device="meta")
+    kr_sc = torch.empty((64, 16), dtype=torch.uint8, device="meta")
+    torch.ops.gaudi.kv_store_rows_(kr_src, sl_m, kr_bf16, None, "bf16")
+    torch.ops.gaudi.kv_store_rows_(kr_src, sl_m, kr_f8, kr_sc, "fp8_143")
+    torch.ops.gaudi.kv_store_rows_(kr_src, sl_m, kr_fp4, kr_sc, "mxfp4")
 
     # M2: Embedding, Quantized >4 GiB Gather, Argmax, Vocab Bitmask, SampleVocab, FP8
     ew_m = torch.empty((1024, 256), dtype=torch.bfloat16, device="meta")

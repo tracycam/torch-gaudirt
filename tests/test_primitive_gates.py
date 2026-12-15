@@ -987,6 +987,159 @@ def test_forbid_sync_silicon_gate(module):
     assert torch.allclose(c.cpu().float(), torch.full((4, 64), 2.0))
 
 
+def test_lowbit_kv_storage_and_attention_gates(module):
+    """Verify storage-orthogonal BF16 / FP8_143 / MXFP4 KV store, paged/sparse/SWA
+    attention, paged score+topk, graph capture/replay, and fail-fast negative contracts."""
+    import torch.nn.functional as F
+
+    dev = f"gaudi:{module}"
+    rng = torch.Generator().manual_seed(2026)
+
+    # 1. HND kv_store_inplace_ + paged_attention_dynamic_out across BF16 / FP8_143 / MXFP4
+    B, Hq, Hkv, D, page_size, num_pages = 4, 8, 2, 128, 16, 16
+    seq_lens_cpu = torch.tensor([17, 32, 49, 64], dtype=torch.int32)
+    bt_cpu = torch.zeros((B, 4), dtype=torch.int32)
+    total_tok = int(seq_lens_cpu.sum().item())
+    slots_list = []
+    for b in range(B):
+        n_pages = (int(seq_lens_cpu[b]) + page_size - 1) // page_size
+        for p in range(n_pages):
+            pid = b * 4 + p
+            bt_cpu[b, p] = pid
+        for t in range(int(seq_lens_cpu[b])):
+            slots_list.append(int(bt_cpu[b, t // page_size]) * page_size + (t % page_size))
+    slots = torch.tensor(slots_list, dtype=torch.int32, device=dev)
+    k_in = (torch.randn((total_tok, Hkv, D), generator=rng, dtype=torch.bfloat16) * 0.5).to(dev)
+    v_in = (torch.randn((total_tok, Hkv, D), generator=rng, dtype=torch.bfloat16) * 0.5).to(dev)
+    q_in = (torch.randn((B, Hq, D), generator=rng, dtype=torch.bfloat16) * 0.5).to(dev)
+    bt_dev = bt_cpu.to(dev)
+    sl_dev = seq_lens_cpu.to(dev)
+
+    ref_out = None
+    for fmt, dt, d0, cos_min in [
+        ("bf16", torch.bfloat16, D, 0.99999),
+        ("fp8_e4m3", torch.float8_e4m3fn, D, 0.998),
+        ("mxfp4", torch.uint8, D // 2, 0.985),
+    ]:
+        kc = torch.zeros((num_pages, Hkv, page_size, d0), dtype=dt, device=dev)
+        vc = torch.zeros((num_pages, Hkv, page_size, d0), dtype=dt, device=dev)
+        ks = None if fmt == "bf16" else torch.zeros((num_pages, Hkv, page_size, D // 32), dtype=torch.uint8, device=dev)
+        vs = None if fmt == "bf16" else torch.zeros((num_pages, Hkv, page_size, D // 32), dtype=torch.uint8, device=dev)
+        torch.ops.gaudi.kv_store_inplace_(k_in, v_in, slots, kc, vc, "hnd", True, fmt, ks, vs)
+        out_eager = torch.empty_like(q_in)
+        torch.ops.gaudi.paged_attention_dynamic_out(
+            q_in, kc, vc, bt_dev, sl_dev, out_eager, 64, "hnd", True, -1, 0.0, None, 0, 0, True, 0, fmt, ks, vs
+        )
+        # Capture + replay bit-exact check
+        out_graph = torch.empty_like(q_in)
+        with torch.gaudi.graph(module) as g:
+            torch.ops.gaudi.paged_attention_dynamic_out(
+                q_in, kc, vc, bt_dev, sl_dev, out_graph, 64, "hnd", True, -1, 0.0, None, 0, 0, True, 0, fmt, ks, vs
+            )
+        g.replay()
+        torch.gaudi.synchronize(module)
+        g.close()
+        assert torch.equal(out_eager.cpu(), out_graph.cpu()), f"Graph mismatch for {fmt}"
+        if ref_out is None:
+            ref_out = out_eager.cpu().float()
+        else:
+            cos = F.cosine_similarity(out_eager.cpu().float().flatten(), ref_out.flatten(), dim=0).item()
+            assert cos >= cos_min, f"PagedAttn {fmt} cosine {cos:.6f} < {cos_min}"
+
+    # 2. 2D kv_store_rows_ + sparse_kv_attention_sram_out + sliding_window_attention_sram_out (D=512)
+    T, H, D5 = 32, 16, 512
+    pool_n = 256
+    kv_src = (torch.randn((pool_n, D5), generator=rng, dtype=torch.bfloat16) * 0.4).to(dev)
+    row_slots = torch.randperm(pool_n, generator=rng, dtype=torch.int32).to(dev)
+    q5 = (torch.randn((T, H, D5), generator=rng, dtype=torch.bfloat16) * 0.4).to(dev)
+    idx_a = torch.randint(0, pool_n, (T, 64), generator=rng, dtype=torch.int32).to(dev)
+    len_a = torch.full((T,), 64, dtype=torch.int32, device=dev)
+    kv_slots_swa = torch.arange(T, dtype=torch.int32, device=dev)
+
+    ref_sp, ref_swa = None, None
+    for fmt, dt, d0, cos_min in [
+        ("bf16", torch.bfloat16, D5, 0.99999),
+        ("fp8_143", torch.float8_e4m3fn, D5, 0.998),
+        ("mxfp4", torch.uint8, D5 // 2, 0.985),
+    ]:
+        pool_d = torch.zeros((pool_n, d0), dtype=dt, device=dev)
+        pool_s = None if fmt == "bf16" else torch.zeros((pool_n, D5 // 32), dtype=torch.uint8, device=dev)
+        torch.ops.gaudi.kv_store_rows_(kv_src, row_slots, pool_d, pool_s, fmt)
+        out_sp = torch.empty_like(q5)
+        torch.ops.gaudi.sparse_kv_attention_sram_out(
+            q5, pool_d, idx_a, out_sp, len_a, None, None, None, None, None, None, fmt, pool_s, None
+        )
+        out_swa = torch.empty_like(q5)
+        torch.ops.gaudi.sliding_window_attention_sram_out(
+            q5, pool_d, kv_slots_swa, [0, T], [0, T], 16, out_swa, None, None, None, fmt, pool_s
+        )
+        torch.gaudi.synchronize(module)
+        if ref_sp is None:
+            ref_sp = out_sp.cpu().float()
+            ref_swa = out_swa.cpu().float()
+        else:
+            cos_sp = F.cosine_similarity(out_sp.cpu().float().flatten(), ref_sp.flatten(), dim=0).item()
+            cos_swa = F.cosine_similarity(out_swa.cpu().float().flatten(), ref_swa.flatten(), dim=0).item()
+            assert cos_sp >= cos_min, f"SparseAttn {fmt} cosine {cos_sp:.6f} < {cos_min}"
+            assert cos_swa >= cos_min, f"SwaAttn {fmt} cosine {cos_swa:.6f} < {cos_min}"
+
+    # 3. paged_weighted_score_topk_out across BF16 / FP8_143 / MXFP4
+    Bi, Hi, Di, Ni, Ki = 4, 32, 128, 1024, 32
+    qi = (torch.randn((Bi, Hi, Di), generator=rng, dtype=torch.bfloat16) * 0.5).to(dev)
+    wi = (torch.rand((Bi, Hi), generator=rng, dtype=torch.float32) + 0.1).to(dev)
+    ki_src = (torch.randn((Ni, Di), generator=rng, dtype=torch.bfloat16) * 0.5).to(dev)
+    ki_slots = torch.arange(Ni, dtype=torch.int32, device=dev)
+    stbl = torch.arange(Ni, dtype=torch.int32, device=dev).unsqueeze(0).expand(Bi, Ni).contiguous()
+    rlens = torch.tensor([16, 256, 512, 1024], dtype=torch.int32, device=dev)
+
+    ref_bmax = None
+    ref_idx0 = None
+    for fmt, dt, d0, cos_min in [
+        ("bf16", torch.bfloat16, Di, 0.99999),
+        ("fp8_143", torch.float8_e4m3fn, Di, 0.999),
+        ("mxfp4", torch.uint8, Di // 2, 0.995),
+    ]:
+        kp = torch.zeros((Ni, d0), dtype=dt, device=dev)
+        ks = None if fmt == "bf16" else torch.zeros((Ni, Di // 32), dtype=torch.uint8, device=dev)
+        torch.ops.gaudi.kv_store_rows_(ki_src, ki_slots, kp, ks, fmt)
+        out_i = torch.empty((Bi, Ki), dtype=torch.int32, device=dev)
+        out_bm = torch.empty((Bi, Ni // 8), dtype=torch.float32, device=dev)
+        torch.ops.gaudi.paged_weighted_score_topk_out(
+            qi, wi, kp, stbl, None, out_i, None, rlens, out_bm, Ni, 1, 0, 8, fmt, ks
+        )
+        torch.gaudi.synchronize(module)
+        if ref_bmax is None:
+            ref_bmax = out_bm.cpu()
+            ref_idx0 = out_i[0].cpu()
+        else:
+            # Row 0 has len=16 <= K=32, so all 16 valid cols must match identically.
+            assert torch.equal(out_i[0].cpu(), ref_idx0), f"TopK short-row mismatch for {fmt}"
+            cos_bm = F.cosine_similarity(out_bm[3].cpu(), ref_bmax[3], dim=0).item()
+            assert cos_bm >= cos_min, f"PagedScoreTopK {fmt} bmax cosine {cos_bm:.6f} < {cos_min}"
+
+    # 4. Fail-fast negative contracts (missing scale, bad kv_format, unexpected scale on bf16)
+    bad_f8 = torch.zeros((16, 128), dtype=torch.float8_e4m3fn, device=dev)
+    bad_bf16 = torch.zeros((16, 128), dtype=torch.bfloat16, device=dev)
+    bad_sc = torch.zeros((16, 4), dtype=torch.uint8, device=dev)
+    src128 = torch.zeros((4, 128), dtype=torch.bfloat16, device=dev)
+    sl4 = torch.arange(4, dtype=torch.int32, device=dev)
+    with pytest.raises(RuntimeError):
+        torch.ops.gaudi.kv_store_rows_(src128, sl4, bad_f8, None, "fp8_143")
+    with pytest.raises(RuntimeError):
+        torch.ops.gaudi.kv_store_rows_(src128, sl4, bad_bf16, bad_sc, "bf16")
+    with pytest.raises(RuntimeError):
+        torch.ops.gaudi.kv_store_rows_(src128, sl4, bad_f8, bad_sc, "int2_bogus")
+    # Zero-length call must succeed cleanly after validation
+    torch.ops.gaudi.kv_store_rows_(
+        torch.empty((0, 128), dtype=torch.bfloat16, device=dev),
+        torch.empty((0,), dtype=torch.int32, device=dev),
+        bad_f8,
+        bad_sc,
+        "fp8_143",
+    )
+
+
+
 
 
 

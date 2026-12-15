@@ -1214,44 +1214,148 @@ gaudirt::ops::KvLayout parse_kv_layout(const std::string& s, const char* op_name
   TORCH_CHECK(false, op_name, ": kv_layout must be 'nhd' or 'hnd', got '", s, "'");
 }
 
+gaudirt::ops::KvFormat parse_kv_format(const std::string& s, const char* op_name) {
+  const std::string k = lower_str(s);
+  if (k == "bf16" || k == "bfloat16") return gaudirt::ops::KvFormat::BF16;
+  if (k == "fp8" || k == "fp8_e4m3" || k == "fp8_143") return gaudirt::ops::KvFormat::FP8_143;
+  if (k == "mxfp4" || k == "fp4") return gaudirt::ops::KvFormat::MXFP4;
+  TORCH_CHECK(false, op_name, ": kv_format must be 'bf16', 'fp8_e4m3'/'fp8_143', or 'mxfp4', got '",
+              s, "'");
+}
+
+void validate_kv_storage(const at::Tensor& data,
+                         const std::optional<at::Tensor>& scale_opt,
+                         gaudirt::ops::KvFormat fmt,
+                         uint32_t head_dim,
+                         int dev,
+                         const char* op_name,
+                         const char* tag) {
+  require_gaudi_device(data, tag, dev);
+  TORCH_CHECK(data.is_contiguous(), op_name, ": ", tag, " must be contiguous");
+  const bool has_scale = scale_opt.has_value() && scale_opt->defined();
+  if (fmt == gaudirt::ops::KvFormat::BF16) {
+    TORCH_CHECK(data.scalar_type() == at::kBFloat16,
+                op_name, ": ", tag, " must be BF16 for kv_format='bf16'");
+    TORCH_CHECK(static_cast<uint32_t>(data.size(-1)) == head_dim,
+                op_name, ": ", tag, " last dim mismatch (expected ", head_dim, ")");
+    TORCH_CHECK(!has_scale,
+                op_name, ": ", tag, " scale tensor must be None for kv_format='bf16'");
+    return;
+  }
+  TORCH_CHECK((head_dim % 32u) == 0u,
+              op_name, ": ", tag, " quantized kv_format requires head_dim % 32 == 0");
+  if (fmt == gaudirt::ops::KvFormat::FP8_143) {
+    TORCH_CHECK(data.scalar_type() == at::kFloat8_e4m3fn || data.scalar_type() == at::kByte,
+                op_name, ": ", tag, " must be float8_e4m3fn or uint8 for kv_format='fp8_143'");
+  } else {
+    TORCH_CHECK(data.scalar_type() == at::kByte,
+                op_name, ": ", tag, " must be uint8 for kv_format='mxfp4'");
+  }
+  const uint32_t expected_d0 = gaudirt::ops::kv_format_data_dim0(fmt, head_dim);
+  TORCH_CHECK(static_cast<uint32_t>(data.size(-1)) == expected_d0,
+              op_name, ": ", tag, " last dim mismatch (expected ", expected_d0, ")");
+  TORCH_CHECK(has_scale,
+              op_name, ": ", tag, " scale tensor is required for quantized kv_format");
+  const at::Tensor& sc = *scale_opt;
+  require_gaudi_device(sc, tag, dev);
+  TORCH_CHECK(sc.is_contiguous() && sc.scalar_type() == at::kByte,
+              op_name, ": ", tag, " scale tensor must be contiguous uint8");
+  TORCH_CHECK(sc.dim() == data.dim() &&
+                  static_cast<uint32_t>(sc.size(-1)) == head_dim / 32u,
+              op_name, ": ", tag, " scale shape mismatch (expected last dim ", head_dim / 32u, ")");
+  for (int64_t i = 0; i + 1 < data.dim(); ++i) {
+    TORCH_CHECK(sc.size(i) == data.size(i),
+                op_name, ": ", tag, " scale leading dim ", i, " mismatch");
+  }
+}
+
+void kv_store_rows_impl(const at::Tensor& src, const at::Tensor& slots,
+                        at::Tensor& dst_data,
+                        const std::optional<at::Tensor>& dst_scale_opt,
+                        const std::string& kv_format) {
+  const int dev = require_gaudi_device(src, "kv_store_rows src");
+  require_gaudi_device(slots, "kv_store_rows slots", dev);
+  const auto fmt = parse_kv_format(kv_format, "gaudi::kv_store_rows_");
+  TORCH_CHECK(src.dim() == 2 && src.is_contiguous() && src.scalar_type() == at::kBFloat16,
+              "gaudi::kv_store_rows_: src must be contiguous 2D [T, D] BF16");
+  TORCH_CHECK(slots.dim() == 1 && slots.is_contiguous() && slots.scalar_type() == at::kInt,
+              "gaudi::kv_store_rows_: slots must be contiguous 1D [T] INT32");
+  TORCH_CHECK(dst_data.dim() == 2,
+              "gaudi::kv_store_rows_: dst_data must be 2D [max_slots, D_stored]");
+  const uint32_t nnz = static_cast<uint32_t>(src.size(0));
+  TORCH_CHECK(static_cast<uint32_t>(slots.size(0)) == nnz,
+              "gaudi::kv_store_rows_: slots length mismatch");
+  const uint32_t head_dim = static_cast<uint32_t>(src.size(1));
+  validate_kv_storage(dst_data, dst_scale_opt, fmt, head_dim, dev,
+                      "gaudi::kv_store_rows_", "dst_data");
+  const uint64_t max_slots64 = static_cast<uint64_t>(dst_data.size(0));
+  TORCH_CHECK(max_slots64 <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::kv_store_rows_: max_slots exceeds INT32_MAX");
+  if (nnz == 0u) return;
+
+  ScopedContext ctx(dev);
+  const grt_addr_t sa = resolve_tensor_addr(dev, src);
+  const grt_addr_t la = resolve_tensor_addr(dev, slots);
+  const grt_addr_t da = resolve_tensor_addr(dev, dst_data);
+  grt_addr_t dsa{};
+  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
+  if (has_sc) dsa = resolve_tensor_addr(dev, *dst_scale_opt);
+
+  gaudirt::ops::kv_store_rows(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(la),
+      gaudirt::capi::to_addr_ref(da),
+      has_sc ? gaudirt::capi::to_addr_ref(dsa) : gaudirt::AddrRef{},
+      nnz, head_dim, static_cast<uint32_t>(max_slots64), fmt);
+
+  std::vector<TensorSpan> writes = {{da, tensor_nbytes(dst_data)}};
+  if (has_sc) writes.push_back({dsa, tensor_nbytes(*dst_scale_opt)});
+  track_op(ctx, {{sa, tensor_nbytes(src)}, {la, tensor_nbytes(slots)}}, writes);
+}
+
 void kv_store_inplace_impl(const at::Tensor& key, const at::Tensor& value,
                            const at::Tensor& slots,
                            at::Tensor& k_cache, at::Tensor& v_cache,
                            const std::string& kv_layout,
-                           bool logical_slots) {
+                           bool logical_slots,
+                           const std::string& kv_format,
+                           const std::optional<at::Tensor>& k_scale_cache_opt,
+                           const std::optional<at::Tensor>& v_scale_cache_opt) {
   const int dev = require_gaudi_device(key, "kv_store_inplace key");
   require_gaudi_device(value, "kv_store_inplace value", dev);
   require_gaudi_device(slots, "kv_store_inplace slots", dev);
-  require_gaudi_device(k_cache, "kv_store_inplace k_cache", dev);
-  require_gaudi_device(v_cache, "kv_store_inplace v_cache", dev);
+  const auto lay = parse_kv_layout(kv_layout, "gaudi::kv_store_inplace_");
+  const auto fmt = parse_kv_format(kv_format, "gaudi::kv_store_inplace_");
   TORCH_CHECK(key.dim() == 3 && value.sizes() == key.sizes() && slots.dim() == 1 &&
                   k_cache.dim() == 4 && v_cache.sizes() == k_cache.sizes(),
               "gaudi::kv_store_inplace_: invalid tensor dimensions");
-  TORCH_CHECK(slots.is_contiguous() && k_cache.is_contiguous() && v_cache.is_contiguous(),
-              "gaudi::kv_store_inplace_: contiguous slots/k_cache/v_cache required");
+  TORCH_CHECK(slots.is_contiguous(),
+              "gaudi::kv_store_inplace_: contiguous slots required");
   const uint32_t k_tok_stride = resolve_3d_tok_stride(key, "gaudi::kv_store_inplace_ key");
   const uint32_t v_tok_stride = resolve_3d_tok_stride(value, "gaudi::kv_store_inplace_ value");
   TORCH_CHECK(key.scalar_type() == at::kBFloat16 && value.scalar_type() == at::kBFloat16 &&
-                  k_cache.scalar_type() == at::kBFloat16 && v_cache.scalar_type() == at::kBFloat16 &&
                   slots.scalar_type() == at::kInt,
-              "gaudi::kv_store_inplace_: expected BF16 key/value/cache and INT32 slots");
+              "gaudi::kv_store_inplace_: expected BF16 key/value and INT32 slots");
   const uint32_t nnz = static_cast<uint32_t>(key.size(0));
-  if (nnz == 0u) return;
   TORCH_CHECK(static_cast<uint32_t>(slots.size(0)) == nnz,
               "gaudi::kv_store_inplace_: slots length mismatch");
-  const auto lay = parse_kv_layout(kv_layout, "gaudi::kv_store_inplace_");
   const uint32_t num_kv_heads = static_cast<uint32_t>(key.size(1));
   const uint32_t head_dim = static_cast<uint32_t>(key.size(2));
+  validate_kv_storage(k_cache, k_scale_cache_opt, fmt, head_dim, dev,
+                      "gaudi::kv_store_inplace_", "k_cache");
+  validate_kv_storage(v_cache, v_scale_cache_opt, fmt, head_dim, dev,
+                      "gaudi::kv_store_inplace_", "v_cache");
   const uint32_t num_pages = static_cast<uint32_t>(k_cache.size(0));
   const uint32_t page_size = static_cast<uint32_t>(
       lay == gaudirt::ops::KvLayout::HND ? k_cache.size(2) : k_cache.size(1));
   const uint32_t cache_hkv = static_cast<uint32_t>(
       lay == gaudirt::ops::KvLayout::HND ? k_cache.size(1) : k_cache.size(2));
-  TORCH_CHECK(cache_hkv == num_kv_heads && static_cast<uint32_t>(k_cache.size(3)) == head_dim,
-              "gaudi::kv_store_inplace_: cache head/dim mismatch");
+  TORCH_CHECK(cache_hkv == num_kv_heads,
+              "gaudi::kv_store_inplace_: cache head count mismatch");
   const uint64_t max_slots64 = static_cast<uint64_t>(num_pages) * page_size;
   TORCH_CHECK(max_slots64 <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
               "gaudi::kv_store_inplace_: max_slots exceeds INT32_MAX");
+  if (nnz == 0u) return;
 
   ScopedContext ctx(dev);
   const grt_addr_t ka = resolve_tensor_addr(dev, key);
@@ -1259,6 +1363,12 @@ void kv_store_inplace_impl(const at::Tensor& key, const at::Tensor& value,
   const grt_addr_t sa = resolve_tensor_addr(dev, slots);
   const grt_addr_t kca = resolve_tensor_addr(dev, k_cache);
   const grt_addr_t vca = resolve_tensor_addr(dev, v_cache);
+  grt_addr_t ksca{}, vsca{};
+  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
+  if (has_sc) {
+    ksca = resolve_tensor_addr(dev, *k_scale_cache_opt);
+    vsca = resolve_tensor_addr(dev, *v_scale_cache_opt);
+  }
 
   gaudirt::ops::kv_store_inplace(
       gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
@@ -1266,12 +1376,19 @@ void kv_store_inplace_impl(const at::Tensor& key, const at::Tensor& value,
       gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(kca),
       gaudirt::capi::to_addr_ref(vca),
       nnz, num_kv_heads, head_dim, static_cast<uint32_t>(max_slots64), lay, page_size,
-      logical_slots, k_tok_stride, v_tok_stride);
+      logical_slots, k_tok_stride, v_tok_stride, fmt,
+      has_sc ? gaudirt::capi::to_addr_ref(ksca) : gaudirt::AddrRef{},
+      has_sc ? gaudirt::capi::to_addr_ref(vsca) : gaudirt::AddrRef{});
 
+  std::vector<TensorSpan> writes = {{kca, tensor_nbytes(k_cache)}, {vca, tensor_nbytes(v_cache)}};
+  if (has_sc) {
+    writes.push_back({ksca, tensor_nbytes(*k_scale_cache_opt)});
+    writes.push_back({vsca, tensor_nbytes(*v_scale_cache_opt)});
+  }
   track_op(ctx,
            {{ka, tensor_view_span_bytes(key)}, {va, tensor_view_span_bytes(value)},
             {sa, tensor_nbytes(slots)}},
-           {{kca, tensor_nbytes(k_cache)}, {vca, tensor_nbytes(v_cache)}});
+           writes);
 }
 
 at::Tensor& paged_attention_dynamic_out_impl(
@@ -1279,26 +1396,27 @@ at::Tensor& paged_attention_dynamic_out_impl(
     const at::Tensor& block_tables, const at::Tensor& seq_lens, at::Tensor& out,
     int64_t kv_bucket_len, const std::string& kv_layout, bool causal,
     int64_t window_left, double softcap, std::optional<double> sm_scale,
-    int64_t tile_q, int64_t tile_k, bool derive_q_start, int64_t q_start_offset) {
+    int64_t tile_q, int64_t tile_k, bool derive_q_start, int64_t q_start_offset,
+    const std::string& kv_format,
+    const std::optional<at::Tensor>& k_scale_cache_opt,
+    const std::optional<at::Tensor>& v_scale_cache_opt) {
   const int dev = require_gaudi_device(q, "paged_attention_dynamic q");
-  require_gaudi_device(k_cache, "paged_attention_dynamic k_cache", dev);
-  require_gaudi_device(v_cache, "paged_attention_dynamic v_cache", dev);
   require_gaudi_device(block_tables, "paged_attention_dynamic block_tables", dev);
   require_gaudi_device(seq_lens, "paged_attention_dynamic seq_lens", dev);
   require_gaudi_device(out, "paged_attention_dynamic out", dev);
+  const auto lay = parse_kv_layout(kv_layout, "gaudi::paged_attention_dynamic_out");
+  const auto fmt = parse_kv_format(kv_format, "gaudi::paged_attention_dynamic_out");
 
   TORCH_CHECK(q.dim() == 3 && out.sizes() == q.sizes() &&
                   k_cache.dim() == 4 && v_cache.sizes() == k_cache.sizes() &&
                   block_tables.dim() == 2 && seq_lens.dim() == 1,
               "gaudi::paged_attention_dynamic_out: invalid tensor dimensions");
   TORCH_CHECK(q.is_contiguous() && out.is_contiguous() &&
-                  k_cache.is_contiguous() && v_cache.is_contiguous() &&
                   block_tables.is_contiguous() && seq_lens.is_contiguous(),
               "gaudi::paged_attention_dynamic_out: contiguous tensors required");
   TORCH_CHECK(q.scalar_type() == at::kBFloat16 && out.scalar_type() == at::kBFloat16 &&
-                  k_cache.scalar_type() == at::kBFloat16 && v_cache.scalar_type() == at::kBFloat16 &&
                   block_tables.scalar_type() == at::kInt && seq_lens.scalar_type() == at::kInt,
-              "gaudi::paged_attention_dynamic_out: expected BF16 q/kv/out and INT32 block_tables/seq_lens");
+              "gaudi::paged_attention_dynamic_out: expected BF16 q/out and INT32 block_tables/seq_lens");
 
   const uint32_t batch_size = static_cast<uint32_t>(block_tables.size(0));
   const uint32_t max_blocks = static_cast<uint32_t>(block_tables.size(1));
@@ -1311,14 +1429,15 @@ at::Tensor& paged_attention_dynamic_out_impl(
   const uint32_t q_len = total_q / batch_size;
   const uint32_t num_q_heads = static_cast<uint32_t>(q.size(1));
   const uint32_t head_dim = static_cast<uint32_t>(q.size(2));
-  const auto lay = parse_kv_layout(kv_layout, "gaudi::paged_attention_dynamic_out");
+  validate_kv_storage(k_cache, k_scale_cache_opt, fmt, head_dim, dev,
+                      "gaudi::paged_attention_dynamic_out", "k_cache");
+  validate_kv_storage(v_cache, v_scale_cache_opt, fmt, head_dim, dev,
+                      "gaudi::paged_attention_dynamic_out", "v_cache");
   const uint32_t max_num_pages = static_cast<uint32_t>(k_cache.size(0));
   const uint32_t num_kv_heads = static_cast<uint32_t>(
       lay == gaudirt::ops::KvLayout::HND ? k_cache.size(1) : k_cache.size(2));
   const uint32_t page_size = static_cast<uint32_t>(
       lay == gaudirt::ops::KvLayout::HND ? k_cache.size(2) : k_cache.size(1));
-  TORCH_CHECK(static_cast<uint32_t>(k_cache.size(3)) == head_dim,
-              "gaudi::paged_attention_dynamic_out: head_dim mismatch");
   TORCH_CHECK(window_left >= -1 && window_left < std::numeric_limits<int32_t>::max(),
               "gaudi::paged_attention_dynamic_out: window_left out of range");
   TORCH_CHECK(kv_bucket_len >= 0 && kv_bucket_len <= std::numeric_limits<int32_t>::max(),
@@ -1367,6 +1486,12 @@ at::Tensor& paged_attention_dynamic_out_impl(
   const grt_addr_t bta = resolve_tensor_addr(dev, block_tables);
   const grt_addr_t sla = resolve_tensor_addr(dev, seq_lens);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  grt_addr_t ksca{}, vsca{};
+  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
+  if (has_sc) {
+    ksca = resolve_tensor_addr(dev, *k_scale_cache_opt);
+    vsca = resolve_tensor_addr(dev, *v_scale_cache_opt);
+  }
 
   gaudirt::ops::paged_attention_dynamic_sram(
       gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
@@ -1377,13 +1502,19 @@ at::Tensor& paged_attention_dynamic_out_impl(
       gaudirt::capi::to_addr_ref(sla),
       page_size, max_num_pages,
       gaudirt::capi::to_addr_ref(oa),
-      derive_q_start);
+      derive_q_start, fmt,
+      has_sc ? gaudirt::capi::to_addr_ref(ksca) : gaudirt::AddrRef{},
+      has_sc ? gaudirt::capi::to_addr_ref(vsca) : gaudirt::AddrRef{});
 
-  track_op(ctx,
-           {{qa, tensor_nbytes(q)}, {kca, tensor_nbytes(k_cache)}, {vca, tensor_nbytes(v_cache)},
-            {bta, tensor_nbytes(block_tables)}, {sla, tensor_nbytes(seq_lens)}},
-           {{oa, tensor_nbytes(out)}},
-           plan.sram_bytes_required);
+  std::vector<TensorSpan> reads = {
+      {qa, tensor_nbytes(q)}, {kca, tensor_nbytes(k_cache)}, {vca, tensor_nbytes(v_cache)},
+      {bta, tensor_nbytes(block_tables)}, {sla, tensor_nbytes(seq_lens)},
+  };
+  if (has_sc) {
+    reads.push_back({ksca, tensor_nbytes(*k_scale_cache_opt)});
+    reads.push_back({vsca, tensor_nbytes(*v_scale_cache_opt)});
+  }
+  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, plan.sram_bytes_required);
   return out;
 }
 
@@ -2137,9 +2268,13 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
                                               const std::optional<at::Tensor>& lengths_b_opt,
                                               const std::optional<at::Tensor>& attn_sink_opt,
                                               std::optional<double> sm_scale_opt,
-                                              const std::optional<at::Tensor>& out_lse_opt) {
+                                              const std::optional<at::Tensor>& out_lse_opt,
+                                              const std::string& kv_format,
+                                              const std::optional<at::Tensor>& k_scale_a_opt,
+                                              const std::optional<at::Tensor>& k_scale_b_opt) {
   const int dev = require_gaudi_device(q, "sparse_kv_attention_sram q");
   require_gaudi_device(out, "sparse_kv_attention_sram out", dev);
+  const auto fmt = parse_kv_format(kv_format, "gaudi::sparse_kv_attention_sram_out");
   TORCH_CHECK(q.dim() == 3 && q.is_contiguous() && q.scalar_type() == at::kBFloat16,
               "gaudi::sparse_kv_attention_sram_out: q must be contiguous 3D [T, H_q, D] BF16");
   TORCH_CHECK(out.sizes() == q.sizes() && out.is_contiguous() && out.scalar_type() == at::kBFloat16,
@@ -2154,35 +2289,45 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
   const float scale = sm_scale_opt.has_value()
       ? static_cast<float>(*sm_scale_opt)
       : (1.0f / std::sqrt(static_cast<float>(D)));
+  const uint32_t expected_d0 = gaudirt::ops::kv_format_data_dim0(fmt, D);
+  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
 
   auto validate_source = [&](const std::optional<at::Tensor>& kc_opt,
+                             const std::optional<at::Tensor>& ksc_opt,
                              const std::optional<at::Tensor>& idx_opt,
                              const std::optional<at::Tensor>& len_opt,
                              const char* tag,
-                             grt_addr_t& kc_a, grt_addr_t& idx_a, grt_addr_t& len_a,
+                             grt_addr_t& kc_a, grt_addr_t& ksc_a,
+                             grt_addr_t& idx_a, grt_addr_t& len_a,
                              uint32_t& num_slots, uint32_t& k_cnt,
                              std::vector<TensorSpan>& reads) {
-    kc_a = {}; idx_a = {}; len_a = {};
+    kc_a = {}; ksc_a = {}; idx_a = {}; len_a = {};
     num_slots = 0u; k_cnt = 0u;
     const bool has_kc = kc_opt.has_value() && kc_opt->defined();
     const bool has_idx = idx_opt.has_value() && idx_opt->defined();
-    if (!has_kc && !has_idx) return;
+    if (!has_kc && !has_idx) {
+      TORCH_CHECK(!ksc_opt.has_value() || !ksc_opt->defined(),
+                  "gaudi::sparse_kv_attention_sram_out: ", tag, " scale passed without k_cache");
+      return;
+    }
     TORCH_CHECK(has_kc && has_idx, "gaudi::sparse_kv_attention_sram_out: ", tag, " cache and indices must both be provided");
-    require_gaudi_device(*kc_opt, tag, dev);
+    validate_kv_storage(*kc_opt, ksc_opt, fmt, D, dev,
+                        "gaudi::sparse_kv_attention_sram_out", tag);
     require_gaudi_device(*idx_opt, tag, dev);
-    TORCH_CHECK(kc_opt->is_contiguous() && kc_opt->scalar_type() == at::kBFloat16 &&
-                    kc_opt->size(-1) == D,
-                "gaudi::sparse_kv_attention_sram_out: ", tag, " k_cache must be contiguous BF16 [..., D]");
     TORCH_CHECK(idx_opt->dim() == 2 && idx_opt->is_contiguous() &&
                     idx_opt->scalar_type() == at::kInt && idx_opt->size(0) == T,
                 "gaudi::sparse_kv_attention_sram_out: ", tag, " indices must be contiguous [T, K] int32");
-    num_slots = static_cast<uint32_t>(kc_opt->numel() / static_cast<int64_t>(D));
+    num_slots = static_cast<uint32_t>(kc_opt->numel() / static_cast<int64_t>(expected_d0));
     k_cnt = static_cast<uint32_t>(idx_opt->size(1));
     if (k_cnt == 0u) return;
     kc_a = resolve_tensor_addr(dev, *kc_opt);
     idx_a = resolve_tensor_addr(dev, *idx_opt);
     reads.push_back({kc_a, tensor_nbytes(*kc_opt)});
     reads.push_back({idx_a, tensor_nbytes(*idx_opt)});
+    if (has_sc) {
+      ksc_a = resolve_tensor_addr(dev, *ksc_opt);
+      reads.push_back({ksc_a, tensor_nbytes(*ksc_opt)});
+    }
     if (len_opt.has_value() && len_opt->defined()) {
       require_gaudi_device(*len_opt, tag, dev);
       TORCH_CHECK(len_opt->dim() == 1 && len_opt->is_contiguous() &&
@@ -2199,10 +2344,12 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
   std::vector<TensorSpan> reads = {{qa, tensor_nbytes(q)}};
 
-  grt_addr_t kca{}, ia{}, la{}, kcb{}, ib{}, lb{};
+  grt_addr_t kca{}, ksca{}, ia{}, la{}, kcb{}, kscb{}, ib{}, lb{};
   uint32_t nsa = 0u, ka = 0u, nsb = 0u, kb = 0u;
-  validate_source(k_cache_a_opt, indices_a_opt, lengths_a_opt, "source_a", kca, ia, la, nsa, ka, reads);
-  validate_source(k_cache_b_opt, indices_b_opt, lengths_b_opt, "source_b", kcb, ib, lb, nsb, kb, reads);
+  validate_source(k_cache_a_opt, k_scale_a_opt, indices_a_opt, lengths_a_opt,
+                  "source_a", kca, ksca, ia, la, nsa, ka, reads);
+  validate_source(k_cache_b_opt, k_scale_b_opt, indices_b_opt, lengths_b_opt,
+                  "source_b", kcb, kscb, ib, lb, nsb, kb, reads);
 
   grt_addr_t sinka{};
   const bool has_sink = attn_sink_opt.has_value() && attn_sink_opt->defined();
@@ -2239,7 +2386,10 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
       has_sink ? gaudirt::capi::to_addr_ref(sinka) : gaudirt::AddrRef{},
       gaudirt::capi::to_addr_ref(oa),
       T, H, D, nsa, ka, nsb, kb, scale,
-      has_lse ? gaudirt::capi::to_addr_ref(lsea) : gaudirt::AddrRef{});
+      has_lse ? gaudirt::capi::to_addr_ref(lsea) : gaudirt::AddrRef{},
+      fmt,
+      (ka > 0u && has_sc) ? gaudirt::capi::to_addr_ref(ksca) : gaudirt::AddrRef{},
+      (kb > 0u && has_sc) ? gaudirt::capi::to_addr_ref(kscb) : gaudirt::AddrRef{});
   track_op(ctx, reads, writes, scratch);
   return out;
 }
@@ -2253,10 +2403,12 @@ at::Tensor& sliding_window_attention_sram_out_impl(const at::Tensor& q,
                                                    at::Tensor& out,
                                                    const std::optional<at::Tensor>& attn_sink_opt,
                                                    const std::optional<at::Tensor>& out_lse_opt,
-                                                   std::optional<double> sm_scale_opt) {
+                                                   std::optional<double> sm_scale_opt,
+                                                   const std::string& kv_format,
+                                                   const std::optional<at::Tensor>& k_scale_opt) {
   const int dev = require_gaudi_device(q, "sliding_window_attention_sram q");
-  require_gaudi_device(k_cache, "sliding_window_attention_sram k_cache", dev);
   require_gaudi_device(out, "sliding_window_attention_sram out", dev);
+  const auto fmt = parse_kv_format(kv_format, "gaudi::sliding_window_attention_sram_out");
   TORCH_CHECK(q.dim() == 3 && q.is_contiguous() && q.scalar_type() == at::kBFloat16,
               "gaudi::sliding_window_attention_sram_out: q must be contiguous [T, H_q, D] BF16");
   TORCH_CHECK(out.sizes() == q.sizes() && out.is_contiguous() && out.scalar_type() == at::kBFloat16,
@@ -2264,9 +2416,8 @@ at::Tensor& sliding_window_attention_sram_out_impl(const at::Tensor& q,
   const uint32_t T = static_cast<uint32_t>(q.size(0));
   const uint32_t H = static_cast<uint32_t>(q.size(1));
   const uint32_t D = static_cast<uint32_t>(q.size(2));
-  TORCH_CHECK(k_cache.is_contiguous() && k_cache.scalar_type() == at::kBFloat16 &&
-                  k_cache.size(-1) == D,
-              "gaudi::sliding_window_attention_sram_out: k_cache must be contiguous BF16 [..., D]");
+  validate_kv_storage(k_cache, k_scale_opt, fmt, D, dev,
+                      "gaudi::sliding_window_attention_sram_out", "k_cache");
   TORCH_CHECK(cu_seqlens_q_arr.size() >= 2 && cu_seqlens_q_arr.size() == cu_seqlens_kv_arr.size(),
               "gaudi::sliding_window_attention_sram_out: cu_seqlens_q and cu_seqlens_kv must have equal length >= 2");
   TORCH_CHECK(window_size >= 0, "gaudi::sliding_window_attention_sram_out: window_size must be >= 0");
@@ -2280,7 +2431,8 @@ at::Tensor& sliding_window_attention_sram_out_impl(const at::Tensor& q,
     cu_q[i] = static_cast<uint32_t>(cu_seqlens_q_arr[i]);
     cu_kv[i] = static_cast<uint32_t>(cu_seqlens_kv_arr[i]);
   }
-  const uint32_t num_slots = static_cast<uint32_t>(k_cache.numel() / static_cast<int64_t>(D));
+  const uint32_t expected_d0 = gaudirt::ops::kv_format_data_dim0(fmt, D);
+  const uint32_t num_slots = static_cast<uint32_t>(k_cache.numel() / static_cast<int64_t>(expected_d0));
   const float scale = sm_scale_opt.has_value()
       ? static_cast<float>(*sm_scale_opt)
       : (1.0f / std::sqrt(static_cast<float>(D)));
@@ -2292,6 +2444,12 @@ at::Tensor& sliding_window_attention_sram_out_impl(const at::Tensor& q,
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
   std::vector<TensorSpan> reads = {{qa, tensor_nbytes(q)}, {ka, tensor_nbytes(k_cache)}};
   std::vector<TensorSpan> writes = {{oa, tensor_nbytes(out)}};
+  grt_addr_t ksca{};
+  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
+  if (has_sc) {
+    ksca = resolve_tensor_addr(dev, *k_scale_opt);
+    reads.push_back({ksca, tensor_nbytes(*k_scale_opt)});
+  }
 
   grt_addr_t sla{};
   uint32_t total_kv = num_slots;
@@ -2336,7 +2494,8 @@ at::Tensor& sliding_window_attention_sram_out_impl(const at::Tensor& q,
       has_sink ? gaudirt::capi::to_addr_ref(sinka) : gaudirt::AddrRef{},
       gaudirt::capi::to_addr_ref(oa),
       has_lse ? gaudirt::capi::to_addr_ref(lsea) : gaudirt::AddrRef{},
-      T, H, D, num_slots, total_kv, static_cast<uint32_t>(window_size), scale);
+      T, H, D, num_slots, total_kv, static_cast<uint32_t>(window_size), scale,
+      fmt, has_sc ? gaudirt::capi::to_addr_ref(ksca) : gaudirt::AddrRef{});
   track_op(ctx, reads, writes, scratch);
   return out;
 }
@@ -3168,12 +3327,14 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
     int64_t max_cols,
     int64_t slot_stride,
     int64_t slot_shift,
-    int64_t block_size) {
+    int64_t block_size,
+    const std::string& kv_format,
+    const std::optional<at::Tensor>& k_scale_pool_opt) {
   const int dev = require_gaudi_device(q, "gaudi::paged_weighted_score_topk_out q");
   require_gaudi_device(weights, "gaudi::paged_weighted_score_topk_out weights", dev);
-  require_gaudi_device(k_pool, "gaudi::paged_weighted_score_topk_out k_pool", dev);
   require_gaudi_device(slot_table, "gaudi::paged_weighted_score_topk_out slot_table", dev);
   require_gaudi_device(out_topk_idx, "gaudi::paged_weighted_score_topk_out out_topk_idx", dev);
+  const auto fmt = parse_kv_format(kv_format, "gaudi::paged_weighted_score_topk_out");
 
   const bool emit_vals = out_topk_vals_opt.has_value() && out_topk_vals_opt->defined();
   TORCH_CHECK(q.dim() == 3 && q.scalar_type() == at::kBFloat16 && q.is_contiguous(),
@@ -3185,9 +3346,10 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
                   weights.is_contiguous() &&
                   (weights.scalar_type() == at::kBFloat16 || weights.scalar_type() == at::kFloat),
               "gaudi::paged_weighted_score_topk_out: weights must be contiguous BF16/FP32 [B, H]");
-  TORCH_CHECK(k_pool.dim() == 2 && k_pool.size(1) == head_dim &&
-                  k_pool.scalar_type() == at::kBFloat16 && k_pool.is_contiguous(),
-              "gaudi::paged_weighted_score_topk_out: k_pool must be contiguous 2D BF16 [N, D]");
+  TORCH_CHECK(k_pool.dim() == 2,
+              "gaudi::paged_weighted_score_topk_out: k_pool must be 2D [N, D_stored]");
+  validate_kv_storage(k_pool, k_scale_pool_opt, fmt, static_cast<uint32_t>(head_dim), dev,
+                      "gaudi::paged_weighted_score_topk_out", "k_pool");
   TORCH_CHECK(slot_table.dim() == 2 && slot_table.scalar_type() == at::kInt && slot_table.is_contiguous(),
               "gaudi::paged_weighted_score_topk_out: slot_table must be contiguous 2D int32");
   TORCH_CHECK(out_topk_idx.dim() == 2 && out_topk_idx.size(0) == batch &&
@@ -3255,11 +3417,13 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
   const grt_addr_t ka = resolve_tensor_addr(dev, k_pool);
   const grt_addr_t sa = resolve_tensor_addr(dev, slot_table);
   const grt_addr_t ia = resolve_tensor_addr(dev, out_topk_idx);
-  grt_addr_t va{}, rra{}, rla{}, bma{};
+  grt_addr_t va{}, rra{}, rla{}, bma{}, ksca{};
+  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
   if (emit_vals) va = resolve_tensor_addr(dev, *out_topk_vals_opt);
   if (indirect) rra = resolve_tensor_addr(dev, *req_rows_opt);
   if (has_lens) rla = resolve_tensor_addr(dev, *row_lens_opt);
   if (emit_bmax) bma = resolve_tensor_addr(dev, *out_block_max_opt);
+  if (has_sc) ksca = resolve_tensor_addr(dev, *k_scale_pool_opt);
 
   const gaudirt::DType w_dt =
       (weights.scalar_type() == at::kBFloat16) ? gaudirt::DType::BF16 : gaudirt::DType::FP32;
@@ -3279,7 +3443,8 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
       w_dt, static_cast<uint32_t>(slot_table.size(0)),
       static_cast<uint32_t>(slot_table.size(1)),
       static_cast<uint32_t>(slot_stride), static_cast<uint32_t>(slot_shift),
-      static_cast<uint32_t>(block_size));
+      static_cast<uint32_t>(block_size),
+      fmt, has_sc ? gaudirt::capi::to_addr_ref(ksca) : gaudirt::AddrRef{});
 
   std::vector<TensorSpan> reads = {
       {qa, tensor_nbytes(q)},
@@ -3287,6 +3452,7 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
       {ka, tensor_nbytes(k_pool)},
       {sa, tensor_nbytes(slot_table)},
   };
+  if (has_sc) reads.push_back({ksca, tensor_nbytes(*k_scale_pool_opt)});
   if (indirect) reads.push_back({rra, tensor_nbytes(*req_rows_opt)});
   if (has_lens) reads.push_back({rla, tensor_nbytes(*row_lens_opt)});
   std::vector<TensorSpan> writes = {
@@ -3379,13 +3545,18 @@ at::Tensor& moe_routed_experts_out_meta(
     const std::string&, const std::string&, const std::string&, int64_t, double) {
   return out;
 }
+void kv_store_rows_meta(const at::Tensor&, const at::Tensor&, at::Tensor&,
+                        const std::optional<at::Tensor>&, const std::string&) {}
 void kv_store_inplace_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
-                           at::Tensor&, at::Tensor&, const std::string&, bool) {}
+                           at::Tensor&, at::Tensor&, const std::string&, bool,
+                           const std::string&, const std::optional<at::Tensor>&,
+                           const std::optional<at::Tensor>&) {}
 at::Tensor& paged_attention_dynamic_out_meta(
     const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const at::Tensor&, const at::Tensor&, at::Tensor& out,
     int64_t, const std::string&, bool, int64_t, double, std::optional<double>,
-    int64_t, int64_t, bool, int64_t) {
+    int64_t, int64_t, bool, int64_t, const std::string&,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&) {
   return out;
 }
 at::Tensor& embedding_out_meta(const at::Tensor&, const at::Tensor&, at::Tensor& out) { return out; }
@@ -3465,6 +3636,9 @@ at::Tensor& sparse_kv_attention_sram_out_meta(const at::Tensor&, const std::opti
                                               const std::optional<at::Tensor>&,
                                               const std::optional<at::Tensor>&,
                                               std::optional<double>,
+                                              const std::optional<at::Tensor>&,
+                                              const std::string&,
+                                              const std::optional<at::Tensor>&,
                                               const std::optional<at::Tensor>&) {
   return out;
 }
@@ -3474,7 +3648,9 @@ at::Tensor& sliding_window_attention_sram_out_meta(const at::Tensor&, const at::
                                                    at::Tensor& out,
                                                    const std::optional<at::Tensor>&,
                                                    const std::optional<at::Tensor>&,
-                                                   std::optional<double>) {
+                                                   std::optional<double>,
+                                                   const std::string&,
+                                                   const std::optional<at::Tensor>&) {
   return out;
 }
 at::Tensor& merge_attention_outputs_out_meta(const at::Tensor&, const at::Tensor&,
@@ -3548,7 +3724,8 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const std::optional<at::Tensor>& out_topk_vals, at::Tensor& out_topk_idx,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
-    const std::optional<at::Tensor>&, int64_t, int64_t, int64_t, int64_t) {
+    const std::optional<at::Tensor>&, int64_t, int64_t, int64_t, int64_t,
+    const std::string&, const std::optional<at::Tensor>&) {
   return {out_topk_vals, out_topk_idx};
 }
 
@@ -3564,8 +3741,8 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("rotary_pos_out(Tensor query, Tensor key, Tensor positions, Tensor cos_sin_cache, Tensor(qo!) query_out, Tensor(ko!) key_out, bool is_neox=True) -> ()");
   m.def("rotary_pos_(Tensor(q!) query, Tensor(k!) key, Tensor positions, Tensor cos_sin_cache, bool is_neox=True) -> ()");
   m.def("rotary_pos_tail_out(Tensor x, Tensor freqs_cos_sin, Tensor positions, Tensor(o!) out, bool inverse=False) -> Tensor(o!)");
-  m.def("sparse_kv_attention_sram_out(Tensor q, Tensor? k_cache_a, Tensor? indices_a, Tensor(o!) out, Tensor? lengths_a=None, Tensor? k_cache_b=None, Tensor? indices_b=None, Tensor? lengths_b=None, Tensor? attn_sink=None, float? sm_scale=None, Tensor? out_lse=None) -> Tensor(o!)");
-  m.def("sliding_window_attention_sram_out(Tensor q, Tensor k_cache, Tensor? kv_slots, int[] cu_seqlens_q, int[] cu_seqlens_kv, int window_size, Tensor(o!) out, Tensor? attn_sink=None, Tensor? out_lse=None, float? sm_scale=None) -> Tensor(o!)");
+  m.def("sparse_kv_attention_sram_out(Tensor q, Tensor? k_cache_a, Tensor? indices_a, Tensor(o!) out, Tensor? lengths_a=None, Tensor? k_cache_b=None, Tensor? indices_b=None, Tensor? lengths_b=None, Tensor? attn_sink=None, float? sm_scale=None, Tensor? out_lse=None, str kv_format='bf16', Tensor? k_scale_a=None, Tensor? k_scale_b=None) -> Tensor(o!)");
+  m.def("sliding_window_attention_sram_out(Tensor q, Tensor k_cache, Tensor? kv_slots, int[] cu_seqlens_q, int[] cu_seqlens_kv, int window_size, Tensor(o!) out, Tensor? attn_sink=None, Tensor? out_lse=None, float? sm_scale=None, str kv_format='bf16', Tensor? k_scale=None) -> Tensor(o!)");
   m.def("merge_attention_outputs_out(Tensor out_a, Tensor lse_a, Tensor out_b, Tensor lse_b, Tensor(o!) out) -> Tensor(o!)");
   m.def("weighted_relu_reduce_out(Tensor scores, Tensor weights, Tensor(o!) out) -> Tensor(o!)");
   m.def("swiglu_out(Tensor gate_up, Tensor(o!) out, float clamp_limit=0.0) -> Tensor(o!)");
@@ -3581,8 +3758,9 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("moe_block_out(Tensor x, Tensor w_router, Tensor w13, Tensor w2, Tensor(o!) out, int top_k, Tensor? correction_bias=None, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? residual=None, Tensor? hbm_workspace=None, int local_begin=0, int local_experts=0, str quant_mode='bf16', str scoring_mode='softmax', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, bool renormalize=True, float routed_scale=1.0, float clamp_limit=0.0) -> Tensor(o!)");
   m.def("moe_router_topk_out(Tensor logits, Tensor(w!) out_weights, Tensor(i!) out_ids, int top_k, Tensor? correction_bias=None, str scoring_mode='softmax', bool renormalize=True, float routed_scale=1.0) -> (Tensor, Tensor)");
   m.def("moe_routed_experts_out(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor w13, Tensor w2, Tensor(o!) out, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? hbm_workspace=None, int num_experts=0, int local_begin=0, int local_experts=0, str quant_mode='bf16', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, float clamp_limit=0.0) -> Tensor(o!)");
-  m.def("kv_store_inplace_(Tensor key, Tensor value, Tensor slots, Tensor(k!) k_cache, Tensor(v!) v_cache, str kv_layout='nhd', bool logical_slots=False) -> ()");
-  m.def("paged_attention_dynamic_out(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_tables, Tensor seq_lens, Tensor(o!) out, int kv_bucket_len=0, str kv_layout='nhd', bool causal=True, int window_left=-1, float softcap=0.0, float? sm_scale=None, int tile_q=0, int tile_k=0, bool derive_q_start=True, int q_start_offset=0) -> Tensor(o!)");
+  m.def("kv_store_rows_(Tensor src, Tensor slots, Tensor(d!) dst_data, Tensor(s!)? dst_scale=None, str kv_format='bf16') -> ()");
+  m.def("kv_store_inplace_(Tensor key, Tensor value, Tensor slots, Tensor(k!) k_cache, Tensor(v!) v_cache, str kv_layout='nhd', bool logical_slots=False, str kv_format='bf16', Tensor(ks!)? k_scale_cache=None, Tensor(vs!)? v_scale_cache=None) -> ()");
+  m.def("paged_attention_dynamic_out(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_tables, Tensor seq_lens, Tensor(o!) out, int kv_bucket_len=0, str kv_layout='nhd', bool causal=True, int window_left=-1, float softcap=0.0, float? sm_scale=None, int tile_q=0, int tile_k=0, bool derive_q_start=True, int q_start_offset=0, str kv_format='bf16', Tensor? k_scale_cache=None, Tensor? v_scale_cache=None) -> Tensor(o!)");
   m.def("embedding_out(Tensor weight, Tensor indices, Tensor(o!) out) -> Tensor(o!)");
   m.def("quantized_embedding_gather_out(Tensor? weight, Tensor? scale, Tensor indices, Tensor(o!) out, int num_rows, int dim, int row_lo=0, str quant_mode='fp8_e4m3_ue8m0', int block_size=32, int? weight_dev_addr=None, int? scale_dev_addr=None) -> Tensor(o!)");
   m.def("argmax_out(Tensor logits, Tensor(o!) out_indices, Tensor? workspace=None) -> Tensor(o!)");
@@ -3606,7 +3784,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("reduce_axis_out(Tensor input, int dim, int op, Tensor(a!) out) -> Tensor(a!)");
   m.def("gather_strided_2d_out(Tensor table, Tensor row_ids, Tensor col_ids, Tensor(o!) out, Tensor? row_lens=None, int col_stride=1, int val_shift=0) -> Tensor(o!)");
   m.def("row_topk_dynamic_out(Tensor input, Tensor row_lens, Tensor(v!) out_values, Tensor(i!) out_indices, bool sorted=False) -> (Tensor, Tensor)");
-  m.def("paged_weighted_score_topk_out(Tensor q, Tensor weights, Tensor k_pool, Tensor slot_table, Tensor(v!)? out_topk_vals, Tensor(i!) out_topk_idx, Tensor? req_rows=None, Tensor? row_lens=None, Tensor(b!)? out_block_max=None, int max_cols=0, int slot_stride=1, int slot_shift=0, int block_size=0) -> (Tensor?, Tensor)");
+  m.def("paged_weighted_score_topk_out(Tensor q, Tensor weights, Tensor k_pool, Tensor slot_table, Tensor(v!)? out_topk_vals, Tensor(i!) out_topk_idx, Tensor? req_rows=None, Tensor? row_lens=None, Tensor(b!)? out_block_max=None, int max_cols=0, int slot_stride=1, int slot_shift=0, int block_size=0, str kv_format='bf16', Tensor? k_scale_pool=None) -> (Tensor?, Tensor)");
 }
 
 #if TORCH_GAUDIRT_WITH_DEVICE
@@ -3637,6 +3815,7 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("moe_block_out", TORCH_FN(moe_block_out_impl));
   m.impl("moe_router_topk_out", TORCH_FN(moe_router_topk_out_impl));
   m.impl("moe_routed_experts_out", TORCH_FN(moe_routed_experts_out_impl));
+  m.impl("kv_store_rows_", TORCH_FN(kv_store_rows_impl));
   m.impl("kv_store_inplace_", TORCH_FN(kv_store_inplace_impl));
   m.impl("paged_attention_dynamic_out", TORCH_FN(paged_attention_dynamic_out_impl));
   m.impl("embedding_out", TORCH_FN(embedding_out_impl));
@@ -3693,6 +3872,7 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("moe_block_out", TORCH_FN(moe_block_out_meta));
   m.impl("moe_router_topk_out", TORCH_FN(moe_router_topk_out_meta));
   m.impl("moe_routed_experts_out", TORCH_FN(moe_routed_experts_out_meta));
+  m.impl("kv_store_rows_", TORCH_FN(kv_store_rows_meta));
   m.impl("kv_store_inplace_", TORCH_FN(kv_store_inplace_meta));
   m.impl("paged_attention_dynamic_out", TORCH_FN(paged_attention_dynamic_out_meta));
   m.impl("embedding_out", TORCH_FN(embedding_out_meta));
