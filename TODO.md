@@ -47,7 +47,7 @@
 
 | 步骤编号与内容 | 预期目标与判据 | 完成情况 | Commit ID | 实际效果（实测数据与代价） |
 | :--- | :--- | :---: | :---: | :--- |
-| D0.1 砍除通信双栈、64 KiB 阈值与 `int64` 拆分残留 | 收敛 `gaudi_comm.cpp` 消除 `TorchGaudiCommHandle`/`ProcessGroupGaudi` 重复编排；定长集体通信切纯字节契约并删 `to_comm_dtype_and_mult`；删桥接层 `65536u` 阈值；打通 `CommSliceSlot` + `*_v_async` 异步重叠正交组合并补 2 卡门禁 | [ ] | — | 待执行 |
-| D0.2 零同步调试门禁与 Phase 0 基线合入 | 暴露 `torch.gaudi.forbid_sync()` 调试守卫，全量主/真机门禁全绿后合入 `main` | [ ] | — | 待执行 |
+| D0.1 砍除通信双栈、64 KiB 阈值与 `int64` 拆分残留 | 收敛 `gaudi_comm.cpp` 消除 `TorchGaudiCommHandle`/`ProcessGroupGaudi` 重复编排；定长集体通信切纯字节契约并删 `to_comm_dtype_and_mult`；删桥接层 `65536u` 阈值；打通 `CommSliceSlot` + `*_v_async` 异步重叠正交组合并补 2 卡门禁 | [x] | 37253dd | `gaudi_comm.cpp` 收敛为单一内部实现并删除 `to_comm_dtype_and_mult` 与桥接层 `65536u` 阈值；2 卡 `test_comm_dynamic_gates.py` 验证 INT64/BF16 动态 `CommSliceSlot` + `*_v_async` 物理重叠与 INT64 字节广播全通 |
+| D0.2 零同步调试门禁与 Phase 0 基线合入 | 暴露 `torch.gaudi.forbid_sync()` 调试守卫，全量主/真机门禁全绿后合入 `main` | [x] | 3e81221 | 双构建落地 `torch.gaudi.forbid_sync()` 线程局部守卫；连根修复 `c10d::ProcessGroup` 下内部重复释放 GIL 导致的 `PyEval_SaveThread` 崩溃（GIL 释放严格收口至 pybind11 `call_guard` 边界）并固化标准 `torch.distributed` 2 卡门禁；ELF 边界 1/1、主机 7/7、单卡 23/23、2 卡动态通信与 8 卡整模全过，已快进合入 `main` |
 | D1.1-D1.2 绑定精简分页索引、硬件谓词与纯写 FP32 归约 | 1:1 绑定拆除伪通用参数后的正交分页索引原语及 L1 确定性 FP32 归约/RDMA 窗口预取，补齐主机 Meta 与真机门禁 | [ ] | — | 待执行 |
 | D2.1-D2.3 绑定低比特 KV、双引擎 MoE 与设备侧融合采样 | 1:1 透传 `FP8_143`/`MXFP4` KV dtype、双引擎 MoE 与 Radix Top-K/Top-P 采样原语，补齐主机 Meta 与真机门禁 | [ ] | — | 待执行 |
