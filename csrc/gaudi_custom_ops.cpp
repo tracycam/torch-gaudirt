@@ -2922,6 +2922,121 @@ at::Tensor& quantized_embedding_gather_out_impl(
   }
   return out;
 }
+
+at::Tensor& slice_copy_dynamic_impl(at::Tensor& dst,
+                                    const at::Tensor& src,
+                                    const at::Tensor& offset,
+                                    const at::Tensor& size,
+                                    bool offset_src) {
+  const int dev = require_gaudi_device(dst, "gaudi::slice_copy_dynamic dst");
+  require_gaudi_device(src, "gaudi::slice_copy_dynamic src", dev);
+  require_gaudi_device(offset, "gaudi::slice_copy_dynamic offset", dev);
+  require_gaudi_device(size, "gaudi::slice_copy_dynamic size", dev);
+  TORCH_CHECK(src.dim() >= 1 && dst.dim() == src.dim(),
+              "gaudi::slice_copy_dynamic: src and dst must have matching rank >= 1");
+  TORCH_CHECK(src.scalar_type() == dst.scalar_type(),
+              "gaudi::slice_copy_dynamic: src and dst dtype mismatch");
+  TORCH_CHECK(src.is_contiguous() && dst.is_contiguous(),
+              "gaudi::slice_copy_dynamic: src and dst must be contiguous");
+  TORCH_CHECK(offset.numel() == 1 &&
+                  (offset.scalar_type() == at::kInt || offset.scalar_type() == at::kLong),
+              "gaudi::slice_copy_dynamic: offset must be a 1-element int32/int64 device tensor");
+  TORCH_CHECK(size.numel() == 1 &&
+                  (size.scalar_type() == at::kInt || size.scalar_type() == at::kLong),
+              "gaudi::slice_copy_dynamic: size must be a 1-element int32/int64 device tensor");
+  int64_t row_elems = 1;
+  for (int64_t d = 1; d < src.dim(); ++d) {
+    TORCH_CHECK(src.size(d) == dst.size(d),
+                "gaudi::slice_copy_dynamic: trailing shape mismatch at dim ", d);
+    row_elems *= src.size(d);
+  }
+  const int64_t src_rows = src.size(0);
+  const int64_t dst_rows = dst.size(0);
+  const int64_t row_bytes = row_elems * static_cast<int64_t>(src.element_size());
+  if (src_rows == 0 || dst_rows == 0 || row_bytes == 0) return dst;
+
+  TORCH_CHECK(src_rows <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+                  dst_rows <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+                  row_bytes <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::slice_copy_dynamic: tensor dimensions exceed INT32_MAX");
+
+  at::Tensor off_c = offset.is_contiguous() ? offset : offset.contiguous();
+  at::Tensor sz_c = size.is_contiguous() ? size : size.contiguous();
+
+  ScopedContext ctx(dev);
+  const grt_addr_t sa = resolve_tensor_addr(dev, src);
+  const grt_addr_t da = resolve_tensor_addr(dev, dst);
+  const grt_addr_t oa = resolve_tensor_addr(dev, off_c);
+  const grt_addr_t za = resolve_tensor_addr(dev, sz_c);
+  gaudirt::ops::slice_copy_dynamic(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(da),
+      gaudirt::capi::to_addr_ref(oa), gaudirt::capi::to_addr_ref(za),
+      static_cast<uint32_t>(src_rows), static_cast<uint32_t>(dst_rows),
+      static_cast<uint32_t>(row_bytes), offset_src,
+      off_c.scalar_type() == at::kLong, sz_c.scalar_type() == at::kLong);
+  track_op(ctx,
+           {{sa, tensor_nbytes(src)}, {oa, tensor_nbytes(off_c)}, {za, tensor_nbytes(sz_c)}},
+           {{da, tensor_nbytes(dst)}});
+  return dst;
+}
+
+at::Tensor& scan_last_dim_out_impl(const at::Tensor& input,
+                                   int64_t op,
+                                   bool exclusive,
+                                   at::Tensor& out) {
+  const int dev = require_gaudi_device(input, "gaudi::scan_last_dim_out input");
+  require_gaudi_device(out, "gaudi::scan_last_dim_out out", dev);
+  TORCH_CHECK(op >= 0 && op <= 2,
+              "gaudi::scan_last_dim_out: op must be 0 (Sum), 1 (Prod), or 2 (Max)");
+  TORCH_CHECK(input.dim() >= 1 && out.sizes() == input.sizes() &&
+                  out.scalar_type() == input.scalar_type(),
+              "gaudi::scan_last_dim_out: shape/dtype mismatch");
+  TORCH_CHECK(input.is_contiguous() && out.is_contiguous(),
+              "gaudi::scan_last_dim_out: contiguous tensors required");
+  if (input.numel() == 0) return out;
+
+  const at::ScalarType st = input.scalar_type();
+  const bool is_i64 = (st == at::kLong);
+  gaudirt::DType dt = gaudirt::DType::FP32;
+  if (is_i64) dt = gaudirt::DType::INT32;
+  else if (st == at::kBool || st == at::kByte) dt = gaudirt::DType::UINT8;
+  else if (st == at::kInt) dt = gaudirt::DType::INT32;
+  else if (st == at::kBFloat16) dt = gaudirt::DType::BF16;
+  else if (st == at::kFloat) dt = gaudirt::DType::FP32;
+  else TORCH_CHECK(false, "gaudi::scan_last_dim_out: unsupported dtype ", st);
+
+  const int64_t cols = input.size(-1);
+  const int64_t rows = input.numel() / cols;
+  TORCH_CHECK(rows <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+                  cols <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::scan_last_dim_out: dimensions exceed INT32_MAX");
+
+  ScopedContext ctx(dev);
+  const grt_addr_t sa = resolve_tensor_addr(dev, input);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  const size_t sram_bytes = gaudirt::ops::scan_last_dim(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      &gaudirt::capi::sram_arena(ctx),
+      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(oa),
+      static_cast<uint32_t>(rows), static_cast<uint32_t>(cols),
+      dt, is_i64, static_cast<gaudirt::ops::ScanOp>(op), exclusive);
+  track_op(ctx, {{sa, tensor_nbytes(input)}}, {{oa, tensor_nbytes(out)}}, sram_bytes);
+  return out;
+}
+
+at::Tensor& reduce_axis_out_impl(const at::Tensor& input,
+                                 int64_t dim,
+                                 int64_t op,
+                                 at::Tensor& out) {
+  const int dev = require_gaudi_device(input, "gaudi::reduce_axis_out input");
+  require_gaudi_device(out, "gaudi::reduce_axis_out out", dev);
+  TORCH_CHECK(op >= 0 && op <= 4,
+              "gaudi::reduce_axis_out: op must be 0(Sum), 1(Min), 2(Max), 3(Prod), or 4(Mean)");
+  launch_reduce_axis_tensor(
+      dev, input, out, dim, static_cast<gaudirt::ops::ReduceAxisOp>(op));
+  return out;
+}
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
 
 // -----------------------------------------------------------------------------
@@ -3150,6 +3265,16 @@ at::Tensor& state_pool_spec_commit_meta(
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, int64_t) {
   return dst_pool;
 }
+at::Tensor& slice_copy_dynamic_meta(at::Tensor& dst, const at::Tensor&, const at::Tensor&,
+                                    const at::Tensor&, bool) {
+  return dst;
+}
+at::Tensor& scan_last_dim_out_meta(const at::Tensor&, int64_t, bool, at::Tensor& out) {
+  return out;
+}
+at::Tensor& reduce_axis_out_meta(const at::Tensor&, int64_t, int64_t, at::Tensor& out) {
+  return out;
+}
 
 }  // namespace
 
@@ -3200,6 +3325,9 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("row_span_scatter_(Tensor src, Tensor rows, Tensor starts, Tensor ends, Tensor(d!) dst) -> Tensor(d!)");
   m.def("row_scatter_(Tensor? src, Tensor indices, Tensor(d!) dst, bool fill_zero=False) -> Tensor(d!)");
   m.def("repack_mxfp4_nk_to_kn_out(Tensor w_nk, Tensor s_nk, Tensor(w!) w_kn, Tensor(s!) s_kn, int block_k=32) -> (Tensor, Tensor)");
+  m.def("slice_copy_dynamic_(Tensor(d!) dst, Tensor src, Tensor offset, Tensor size, bool offset_src=True) -> Tensor(d!)");
+  m.def("scan_last_dim_out(Tensor input, int op, bool exclusive, Tensor(a!) out) -> Tensor(a!)");
+  m.def("reduce_axis_out(Tensor input, int dim, int op, Tensor(a!) out) -> Tensor(a!)");
 }
 
 #if TORCH_GAUDIRT_WITH_DEVICE
@@ -3250,6 +3378,9 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("row_span_scatter_", TORCH_FN(row_span_scatter_impl));
   m.impl("row_scatter_", TORCH_FN(row_scatter_inplace_impl));
   m.impl("repack_mxfp4_nk_to_kn_out", TORCH_FN(repack_mxfp4_nk_to_kn_out_impl));
+  m.impl("slice_copy_dynamic_", TORCH_FN(slice_copy_dynamic_impl));
+  m.impl("scan_last_dim_out", TORCH_FN(scan_last_dim_out_impl));
+  m.impl("reduce_axis_out", TORCH_FN(reduce_axis_out_impl));
 }
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
 
@@ -3300,6 +3431,9 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("row_span_scatter_", TORCH_FN(row_span_scatter_meta));
   m.impl("row_scatter_", TORCH_FN(row_scatter_inplace_meta));
   m.impl("repack_mxfp4_nk_to_kn_out", TORCH_FN(repack_mxfp4_nk_to_kn_out_meta));
+  m.impl("slice_copy_dynamic_", TORCH_FN(slice_copy_dynamic_meta));
+  m.impl("scan_last_dim_out", TORCH_FN(scan_last_dim_out_meta));
+  m.impl("reduce_axis_out", TORCH_FN(reduce_axis_out_meta));
 }
 
 }  // namespace torch_gaudirt

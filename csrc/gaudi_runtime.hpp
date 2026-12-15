@@ -118,6 +118,14 @@ void track_op(grt_context_t* ctx,
               const std::vector<TensorSpan>& writes,
               size_t op_sram_bytes = 0u);
 
+// Shared 24-core 256B-SIMD axis reduction helper backed by `gaudirt::ops::reduce_axis`
+// (used by both ATen / custom ops and ProcessGroupGaudi collectives with zero host loops).
+void launch_reduce_axis_tensor(int dev,
+                               const at::Tensor& src,
+                               at::Tensor& out,
+                               int64_t dim,
+                               gaudirt::ops::ReduceAxisOp op);
+
 // Convenience: contiguous byte span for a tensor.
 inline size_t tensor_nbytes(const at::Tensor& t) noexcept {
   return static_cast<size_t>(t.numel()) * static_cast<size_t>(t.element_size());

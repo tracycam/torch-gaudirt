@@ -335,7 +335,7 @@ def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
         def current_device(self) -> int:
             return 2
 
-        def capture_begin(self, dev: int) -> None:
+        def capture_begin(self, dev: int, pool_id: int = 0) -> None:
             calls.append(("cap_begin", dev))
 
         def capture_mark_param(self, dev: int, proto):
@@ -451,3 +451,24 @@ def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
     assert any(c[0] == "ag" for c in calls)
     assert any(c[0] == "a2a" for c in calls)
     assert any(c[0] == "bcast" and c[3] == 1 for c in calls)
+
+
+def test_b20_streaming_meta_ops():
+    """Verify Meta registrations for B2.0 streaming custom ops (zero device needed)."""
+    dst = torch.empty((16, 128), device="meta", dtype=torch.bfloat16)
+    src = torch.empty((32, 128), device="meta", dtype=torch.bfloat16)
+    off = torch.empty((1,), device="meta", dtype=torch.int64)
+    sz = torch.empty((1,), device="meta", dtype=torch.int64)
+    r_sc = torch.ops.gaudi.slice_copy_dynamic_(dst, src, off, sz, True)
+    assert r_sc.shape == dst.shape and r_sc.dtype == dst.dtype
+
+    x = torch.empty((4, 1024), device="meta", dtype=torch.int64)
+    y = torch.empty_like(x)
+    r_scan = torch.ops.gaudi.scan_last_dim_out(x, 1, False, y)
+    assert r_scan.shape == x.shape and r_scan.dtype == x.dtype
+
+    rx = torch.empty((8, 65536), device="meta", dtype=torch.int64)
+    ro = torch.empty((65536,), device="meta", dtype=torch.int64)
+    r_red = torch.ops.gaudi.reduce_axis_out(rx, 0, 0, ro)
+    assert r_red.shape == ro.shape and r_red.dtype == ro.dtype
+

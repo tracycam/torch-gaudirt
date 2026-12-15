@@ -475,6 +475,160 @@ def test_graph_pool_handle_shared_memory_reuse_gate(module):
     )
 
 
+def test_b20_slice_copy_dynamic_correctness_and_perf():
+    dev = _dev()
+
+    def _ref(dst, src, off, sz, offset_src):
+        out = dst.clone()
+        rd, rs = dst.shape[0], src.shape[0]
+        if sz <= 0:
+            return out
+        if offset_src:
+            j0 = max(0, -off)
+            j1 = min(sz, rd, rs - off)
+            if j1 > j0:
+                out[j0:j1] = src[j0 + off : j1 + off]
+        else:
+            slim = min(sz, rs)
+            j0 = max(0, off)
+            j1 = min(rd, off + slim)
+            if j1 > j0:
+                out[j0:j1] = src[j0 - off : j1 - off]
+        return out
+
+    # Cover 256B-aligned rows (5120 BF16), odd non-256B rows (96 BF16 = 192B), and edge clamping.
+    for row_cols in (5120, 96, 3):
+        src_cpu = torch.randn((64, row_cols), dtype=torch.bfloat16)
+        dst_init = torch.randn((48, row_cols), dtype=torch.bfloat16)
+        src_g = src_cpu.to(dev)
+        for offset_src in (True, False):
+            for off_v, sz_v in (
+                (0, 1), (7, 16), (0, 0), (10, -5), (-3, 12), (-100, 20),
+                (60, 20), (1000, 10), (1 << 40, 8), (0, 1 << 40),
+            ):
+                for idt in (torch.int64, torch.int32):
+                    if idt == torch.int32 and (abs(off_v) >= (1 << 31) or abs(sz_v) >= (1 << 31)):
+                        continue
+                    dst_g = dst_init.to(dev)
+                    off_g = torch.tensor([off_v], device=dev, dtype=idt)
+                    sz_g = torch.tensor([sz_v], device=dev, dtype=idt)
+                    torch.ops.gaudi.slice_copy_dynamic_(dst_g, src_g, off_g, sz_g, offset_src)
+                    exp = _ref(dst_init, src_cpu, off_v, sz_v, offset_src)
+                    assert torch.equal(dst_g.cpu(), exp), (
+                        f"mismatch row_cols={row_cols} offset_src={offset_src} off={off_v} sz={sz_v} dt={idt}"
+                    )
+
+    # Real-size capture & bandwidth check: 1024x5120 BF16 (~10 MB read + 10 MB write = 20 MB)
+    src_big = torch.randn((1024, 5120), dtype=torch.bfloat16, device=dev)
+    dst_big = torch.zeros((1024, 5120), dtype=torch.bfloat16, device=dev)
+    off_big = torch.tensor([128], device=dev, dtype=torch.int64)
+    sz_big = torch.tensor([512], device=dev, dtype=torch.int64)
+    us = _bench_us(lambda: torch.ops.gaudi.slice_copy_dynamic_(dst_big, src_big, off_big, sz_big, True))
+    bw_gbs = (2.0 * 512 * 5120 * 2) / (us * 1e3)
+    assert bw_gbs >= 100.0, f"slice_copy_dynamic bandwidth too low: {bw_gbs:.1f} GB/s ({us:.2f} us)"
+
+
+def test_b20_scan_last_dim_and_cumprod_cumsum():
+    dev = _dev()
+
+    # Exact int64 cumsum (verifying >32-bit values are NOT truncated!) and cumprod
+    x_i64 = torch.tensor([[1 << 33, 1 << 33, 7, -5, 1 << 32]], dtype=torch.int64)
+    assert torch.equal(torch.cumsum(x_i64.to(dev), dim=-1).cpu(), torch.cumsum(x_i64, dim=-1))
+
+    # Multi-dim & bool/int32/int64/bf16/fp32 cumprod (zero O(log L) host loop!)
+    for dt in (torch.bool, torch.int32, torch.int64, torch.float32, torch.bfloat16):
+        if dt == torch.bool:
+            x = torch.randint(0, 2, (4, 3, 137), dtype=torch.bool)
+        elif dt in (torch.int32, torch.int64):
+            x = torch.randint(-2, 3, (4, 3, 19), dtype=dt)
+        else:
+            x = (torch.rand((4, 3, 67), dtype=dt) * 0.2 + 0.9)
+        for dim in (0, 1, -1):
+            g_out = torch.cumprod(x.to(dev), dim=dim).cpu()
+            ref = torch.cumprod(x, dim=dim)
+            if dt in (torch.float32, torch.bfloat16):
+                torch.testing.assert_close(g_out, ref, rtol=1e-2 if dt == torch.bfloat16 else 1e-5, atol=1e-2)
+            else:
+                assert torch.equal(g_out, ref), f"cumprod mismatch dt={dt} dim={dim}"
+
+    # Direct scan_last_dim_out: inclusive + exclusive Sum/Prod/Max + IEEE NaN propagation on Max
+    x_nan = torch.tensor([[1.0, 3.0, float("nan"), 10.0, 2.0]], dtype=torch.float32)
+    out_max = torch.empty_like(x_nan, device=dev)
+    torch.ops.gaudi.scan_last_dim_out(x_nan.to(dev), 2, False, out_max)
+    got_max = out_max.cpu()[0]
+    assert got_max[0] == 1.0 and got_max[1] == 3.0 and torch.isnan(got_max[2:]).all()
+
+    # Exclusive scan + in-place + 3-phase 1x131072 SRAM multi-block correctness & latency gate
+    x_long = torch.randint(-3, 4, (1, 131072), dtype=torch.int32)
+    out_long = torch.empty_like(x_long, device=dev)
+    torch.ops.gaudi.scan_last_dim_out(x_long.to(dev), 0, False, out_long)
+    assert torch.equal(out_long.cpu(), torch.cumsum(x_long, dim=-1, dtype=torch.int32))
+    out_excl = torch.empty_like(x_long, device=dev)
+    torch.ops.gaudi.scan_last_dim_out(x_long.to(dev), 0, True, out_excl)
+    ref_excl = torch.cat([torch.zeros((1, 1), dtype=torch.int32), torch.cumsum(x_long, dim=-1, dtype=torch.int32)[:, :-1]], dim=-1)
+    assert torch.equal(out_excl.cpu(), ref_excl)
+
+    x_long_g = x_long.to(dev)
+    us_128k = _bench_us(lambda: torch.ops.gaudi.scan_last_dim_out(x_long_g, 0, False, out_long))
+    assert us_128k < 500.0, f"1x131072 scan_last_dim too slow: {us_128k:.2f} us"
+
+
+def test_b20_reduce_axis_correctness_and_perf():
+    dev = _dev()
+
+    # Non-last axis (comm reduction shape [8, 65536]) & last axis ([1, 131072], [37, 259])
+    for dt in (torch.float32, torch.bfloat16, torch.int32, torch.int64):
+        if dt in (torch.int32, torch.int64):
+            x = torch.randint(-5, 6, (8, 1027), dtype=dt)
+            ops = (0, 1, 2, 3)
+        else:
+            x = torch.randn((8, 1027), dtype=dt)
+            ops = (0, 1, 2, 4)
+        xg = x.to(dev)
+        for dim in (0, 1):
+            out_shape = (1027,) if dim == 0 else (8,)
+            for op in ops:
+                og = torch.empty(out_shape, device=dev, dtype=dt)
+                torch.ops.gaudi.reduce_axis_out(xg, dim, op, og)
+                if op == 0:
+                    ref = x.sum(dim=dim, dtype=dt)
+                elif op == 1:
+                    ref = x.amin(dim=dim)
+                elif op == 2:
+                    ref = x.amax(dim=dim)
+                elif op == 3:
+                    ref = x.prod(dim=dim, dtype=dt)
+                else:
+                    ref = x.mean(dim=dim)
+                if dt in (torch.float32, torch.bfloat16):
+                    torch.testing.assert_close(og.cpu(), ref, rtol=2e-2 if dt == torch.bfloat16 else 1e-4, atol=2e-2 if dt == torch.bfloat16 else 1e-4)
+                else:
+                    assert torch.equal(og.cpu(), ref), f"reduce_axis mismatch dt={dt} dim={dim} op={op}"
+
+    # IEEE NaN propagation on Min/Max
+    x_nan = torch.tensor([[1.0, float("nan"), 3.0], [4.0, 2.0, 5.0]], dtype=torch.float32)
+    for op in (1, 2):
+        og = torch.empty((2,), device=dev, dtype=torch.float32)
+        torch.ops.gaudi.reduce_axis_out(x_nan.to(dev), 1, op, og)
+        got = og.cpu()
+        assert torch.isnan(got[0]) and got[1] == (2.0 if op == 1 else 5.0)
+
+    # 2-stage SRAM last-axis 1x131072 BF16 + 1-stage comm [8, 65536] INT64 perf gates
+    x_comm = torch.randint(-100, 100, (8, 65536), dtype=torch.int64, device=dev)
+    o_comm = torch.empty((65536,), dtype=torch.int64, device=dev)
+    us_comm = _bench_us(lambda: torch.ops.gaudi.reduce_axis_out(x_comm, 0, 0, o_comm))
+    bw_comm = (9.0 * 65536 * 8) / (us_comm * 1e3)
+    assert bw_comm >= 100.0, f"reduce_axis comm bandwidth too low: {bw_comm:.1f} GB/s ({us_comm:.2f} us)"
+
+    x_128k = torch.randn((1, 131072), dtype=torch.bfloat16, device=dev)
+    o_128k = torch.empty((1,), dtype=torch.bfloat16, device=dev)
+    torch.ops.gaudi.reduce_axis_out(x_128k, 1, 0, o_128k)
+    torch.testing.assert_close(o_128k.cpu(), x_128k.cpu().sum(dim=1), rtol=2e-2, atol=1e-1)
+    us_128k = _bench_us(lambda: torch.ops.gaudi.reduce_axis_out(x_128k, 1, 0, o_128k))
+    assert us_128k < 300.0, f"1x131072 reduce_axis too slow: {us_128k:.2f} us"
+
+
+
 
 
 

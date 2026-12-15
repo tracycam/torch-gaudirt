@@ -5132,54 +5132,164 @@ at::Tensor gaudi_scatter_value(const at::Tensor& self, int64_t dim,
   return gaudi_scatter_value_inplace(out, dim, index, value);
 }
 
-at::Tensor& gaudi_cumsum_out(const at::Tensor& self, int64_t dim,
-                             std::optional<at::ScalarType> dtype_opt, at::Tensor& out) {
-  const int dev = require_gaudi_device(self, "gaudi::cumsum");
-  require_gaudi_device(out, "gaudi::cumsum out", dev);
+namespace {
+
+void launch_scan_last_dim_tensor(int dev,
+                                 const at::Tensor& src_contig,
+                                 at::Tensor& out_contig,
+                                 gaudirt::ops::ScanOp op,
+                                 bool exclusive) {
+  TORCH_CHECK(src_contig.is_contiguous() && out_contig.is_contiguous(),
+              "gaudi::scan_last_dim: contiguous tensors required");
+  TORCH_CHECK(src_contig.sizes() == out_contig.sizes() &&
+                  src_contig.scalar_type() == out_contig.scalar_type(),
+              "gaudi::scan_last_dim: src/out shape or dtype mismatch");
+  if (src_contig.numel() == 0) return;
+
+  const at::ScalarType st = src_contig.scalar_type();
+  const bool is_i64 = (st == at::kLong);
+  gaudirt::DType dt = gaudirt::DType::FP32;
+  if (is_i64) {
+    dt = gaudirt::DType::INT32;
+  } else if (st == at::kBool || st == at::kByte) {
+    dt = gaudirt::DType::UINT8;
+  } else if (st == at::kInt) {
+    dt = gaudirt::DType::INT32;
+  } else if (st == at::kBFloat16) {
+    dt = gaudirt::DType::BF16;
+  } else if (st == at::kFloat) {
+    dt = gaudirt::DType::FP32;
+  } else {
+    TORCH_CHECK(false, "gaudi::scan_last_dim: unsupported dtype ", st);
+  }
+
+  uint32_t rows = 0u, cols = 0u;
+  flatten_2d_shape(src_contig, rows, cols);
+  ScopedContext ctx(dev);
+  const grt_addr_t sa = resolve_tensor_addr(dev, src_contig);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out_contig);
+  const size_t sram_bytes = gaudirt::ops::scan_last_dim(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      &gaudirt::capi::sram_arena(ctx),
+      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(oa),
+      rows, cols, dt, is_i64, op, exclusive);
+  track_op(ctx, {{sa, tensor_nbytes(src_contig)}}, {{oa, tensor_nbytes(out_contig)}}, sram_bytes);
+}
+
+at::Tensor& dispatch_scan_along_dim_out(const at::Tensor& self, int64_t dim,
+                                        std::optional<at::ScalarType> dtype_opt,
+                                        at::Tensor& out,
+                                        gaudirt::ops::ScanOp op,
+                                        const char* name) {
+  const int dev = require_gaudi_device(self, name);
+  require_gaudi_device(out, name, dev);
   const int64_t ndim = self.dim();
   const int64_t d = (ndim == 0) ? 0 : ((dim < 0) ? (dim + ndim) : dim);
-  TORCH_CHECK(ndim == 0 || d == ndim - 1, "gaudi::cumsum: currently supports dim=-1");
+  TORCH_CHECK(ndim == 0 || (d >= 0 && d < ndim), name, ": dim out of range");
   if (out.sizes() != self.sizes()) out.resize_(self.sizes());
-  TORCH_CHECK(out.is_contiguous(), "gaudi::cumsum: contiguous out required");
   if (self.numel() == 0) return out;
-  if (ndim == 0) {
-    gaudi_copy_from(self, out, false);
-    return out;
-  }
 
   const at::ScalarType target_st = dtype_opt.value_or(out.scalar_type());
-  if (target_st == at::kLong) {
-    at::Tensor s_i32 = (self.scalar_type() == at::kInt)
-                           ? (self.is_contiguous() ? self : self.contiguous())
-                           : gaudi_cast_same_device(self, at::kInt);
-    at::Tensor o_i32 = at::empty(out.sizes(), out.options().dtype(at::kInt));
-    gaudi_cumsum_out(s_i32, d, at::kInt, o_i32);
-    gaudi_copy_from(cast_i32_to_i64_device(o_i32), out, false);
+  if (ndim == 0 || self.size(d) == 1) {
+    at::Tensor src =
+        (self.scalar_type() == target_st) ? self : gaudi_cast_same_device(self, target_st);
+    gaudi_copy_from(src, out, false);
     return out;
   }
 
-  at::Tensor src = (self.scalar_type() == target_st)
-                       ? (self.is_contiguous() ? self : self.contiguous())
-                       : gaudi_cast_same_device(self, target_st);
-  if (src.scalar_type() == at::kHalf) {
-    at::Tensor s_f32 = gaudi_cast_same_device(src, at::kFloat);
-    at::Tensor o_f32 = at::empty(out.sizes(), out.options().dtype(at::kFloat));
-    gaudi_cumsum_out(s_f32, d, at::kFloat, o_f32);
-    gaudi_copy_from(gaudi_cast_same_device(o_f32, out.scalar_type()), out, false);
+  at::Tensor work_in = (d == ndim - 1) ? self : self.transpose(d, ndim - 1);
+  // Upcast FP16 -> FP32 and signed Char -> INT32 for native SIMD scan, then cast back.
+  at::ScalarType compute_st = target_st;
+  if (compute_st == at::kHalf) compute_st = at::kFloat;
+  else if (compute_st == at::kChar || compute_st == at::kShort) compute_st = at::kInt;
+
+  at::Tensor src_c = (work_in.scalar_type() == compute_st)
+                         ? (work_in.is_contiguous() ? work_in : work_in.contiguous())
+                         : gaudi_cast_same_device(work_in.contiguous(), compute_st);
+  const bool can_write_direct =
+      (d == ndim - 1) && out.is_contiguous() && (out.scalar_type() == compute_st);
+  if (can_write_direct) {
+    launch_scan_last_dim_tensor(dev, src_c, out, op, /*exclusive=*/false);
     return out;
   }
-  const auto dt = to_gaudirt_dtype(src.scalar_type(), "gaudi::cumsum");
-  uint32_t rows = 0u, cols = 0u;
-  flatten_2d_shape(src, rows, cols);
-  ScopedContext ctx(dev);
-  const grt_addr_t sa = resolve_tensor_addr(dev, src);
-  const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::cumsum_last_dim(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(oa),
-      rows, cols, dt, /*exclusive=*/false);
-  track_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+  at::Tensor tmp_out = at::empty(src_c.sizes(), src_c.options());
+  launch_scan_last_dim_tensor(dev, src_c, tmp_out, op, /*exclusive=*/false);
+  at::Tensor res = (compute_st == target_st) ? tmp_out : gaudi_cast_same_device(tmp_out, target_st);
+  if (d != ndim - 1) res = res.transpose(d, ndim - 1);
+  gaudi_copy_from(res, out, false);
   return out;
+}
+
+}  // namespace
+
+void launch_reduce_axis_tensor(int dev,
+                               const at::Tensor& src,
+                               at::Tensor& out,
+                               int64_t dim,
+                               gaudirt::ops::ReduceAxisOp op) {
+  require_gaudi_device(src, "gaudi::reduce_axis src", dev);
+  require_gaudi_device(out, "gaudi::reduce_axis out", dev);
+  const int64_t ndim = src.dim();
+  TORCH_CHECK(ndim >= 1, "gaudi::reduce_axis: input must be at least 1D");
+  const int64_t d = (dim < 0) ? (dim + ndim) : dim;
+  TORCH_CHECK(d >= 0 && d < ndim, "gaudi::reduce_axis: dim out of range");
+
+  int64_t outer = 1, inner = 1;
+  for (int64_t i = 0; i < d; ++i) outer *= src.size(i);
+  const int64_t reduce_dim = src.size(d);
+  for (int64_t i = d + 1; i < ndim; ++i) inner *= src.size(i);
+
+  TORCH_CHECK(out.numel() == outer * inner,
+              "gaudi::reduce_axis: output numel mismatch (got ", out.numel(),
+              ", expected ", outer * inner, ")");
+  if (src.numel() == 0 || out.numel() == 0) return;
+
+  const at::ScalarType st = src.scalar_type();
+  TORCH_CHECK(out.scalar_type() == st, "gaudi::reduce_axis: src/out dtype mismatch");
+  const bool is_i64 = (st == at::kLong);
+  gaudirt::DType dt = gaudirt::DType::FP32;
+  if (is_i64) {
+    dt = gaudirt::DType::INT32;
+  } else if (st == at::kFloat) {
+    dt = gaudirt::DType::FP32;
+  } else if (st == at::kBFloat16) {
+    dt = gaudirt::DType::BF16;
+  } else if (st == at::kInt) {
+    dt = gaudirt::DType::INT32;
+  } else {
+    TORCH_CHECK(false, "gaudi::reduce_axis: unsupported dtype ", st,
+                " (supported: float32, bfloat16, int32, int64)");
+  }
+
+  TORCH_CHECK(outer <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+                  reduce_dim <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+                  inner <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::reduce_axis: dimension exceeds INT32_MAX");
+
+  at::Tensor src_c = src.is_contiguous() ? src : src.contiguous();
+  const bool out_direct = out.is_contiguous() && !out.storage().is_alias_of(src_c.storage());
+  at::Tensor dst = out_direct ? out : at::empty(out.sizes(), out.options());
+
+  ScopedContext ctx(dev);
+  const grt_addr_t sa = resolve_tensor_addr(dev, src_c);
+  const grt_addr_t oa = resolve_tensor_addr(dev, dst);
+  const size_t sram_bytes = gaudirt::ops::reduce_axis(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      &gaudirt::capi::sram_arena(ctx),
+      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(oa),
+      static_cast<uint32_t>(outer), static_cast<uint32_t>(reduce_dim),
+      static_cast<uint32_t>(inner), dt, is_i64, op);
+  track_op(ctx, {{sa, tensor_nbytes(src_c)}}, {{oa, tensor_nbytes(dst)}}, sram_bytes);
+
+  if (!out_direct) {
+    gaudi_copy_from(dst, out, false);
+  }
+}
+
+at::Tensor& gaudi_cumsum_out(const at::Tensor& self, int64_t dim,
+                             std::optional<at::ScalarType> dtype_opt, at::Tensor& out) {
+  return dispatch_scan_along_dim_out(
+      self, dim, dtype_opt, out, gaudirt::ops::ScanOp::Sum, "gaudi::cumsum");
 }
 
 at::Tensor gaudi_cumsum(const at::Tensor& self, int64_t dim, std::optional<at::ScalarType> dtype_opt) {
@@ -5258,55 +5368,8 @@ at::Tensor& gaudi_expm1_inplace(at::Tensor& self) {
 
 at::Tensor& gaudi_cumprod_out(const at::Tensor& self, int64_t dim,
                               std::optional<at::ScalarType> dtype_opt, at::Tensor& out) {
-  const int dev = require_gaudi_device(self, "gaudi::cumprod");
-  require_gaudi_device(out, "gaudi::cumprod out", dev);
-  const int64_t ndim = self.dim();
-  const int64_t d = (ndim == 0) ? 0 : ((dim < 0) ? (dim + ndim) : dim);
-  TORCH_CHECK(ndim == 0 || (d >= 0 && d < ndim), "gaudi::cumprod: dim out of range");
-  if (out.sizes() != self.sizes()) out.resize_(self.sizes());
-  if (self.numel() == 0) return out;
-  if (ndim == 0 || self.size(d) == 1) {
-    at::ScalarType target_st = dtype_opt.value_or(out.scalar_type());
-    at::Tensor src = (self.scalar_type() == target_st) ? self : gaudi_cast_same_device(self, target_st);
-    gaudi_copy_from(src, out, false);
-    return out;
-  }
-
-  const at::ScalarType target_st = dtype_opt.value_or(out.scalar_type());
-  at::Tensor work_in = (d == ndim - 1) ? self : self.transpose(d, ndim - 1);
-  const int64_t L = work_in.size(ndim - 1);
-  const int64_t rows = work_in.numel() / L;
-
-  // O(1)-launch exact prefix-AND fast path for boolean tensors via native cumsum_last_dim.
-  if (work_in.scalar_type() == at::kBool) {
-    at::Tensor inv_i32 = gaudi_cast_same_device(gaudi_logical_not(work_in.contiguous()), at::kInt);
-    at::Tensor cs = at::empty(inv_i32.sizes(), inv_i32.options());
-    gaudi_cumsum_out(inv_i32, ndim - 1, at::kInt, cs);
-    at::Tensor pref_bool = gaudi_eq_scalar(cs, at::Scalar(0));
-    at::Tensor res = (target_st == at::kBool) ? pref_bool : gaudi_cast_same_device(pref_bool, target_st);
-    if (d != ndim - 1) res = res.transpose(d, ndim - 1);
-    gaudi_copy_from(res, out, false);
-    return out;
-  }
-
-  at::ScalarType compute_st = (target_st == at::kHalf) ? at::kFloat : target_st;
-  at::Tensor cur = (work_in.scalar_type() == compute_st)
-                       ? work_in.contiguous().view({rows, L})
-                       : gaudi_cast_same_device(work_in.contiguous(), compute_st).view({rows, L});
-  for (int64_t stride = 1; stride < L; stride <<= 1) {
-    at::Tensor nxt = gaudi_clone(cur, at::MemoryFormat::Contiguous);
-    at::Tensor prod = gaudi_mul_tensor(
-        cur.narrow(1, stride, L - stride), cur.narrow(1, 0, L - stride));
-    gaudi_copy_from(prod, nxt.narrow(1, stride, L - stride), false);
-    cur = std::move(nxt);
-  }
-  at::Tensor res = cur.view(work_in.sizes());
-  if (compute_st != target_st) {
-    res = gaudi_cast_same_device(res, target_st);
-  }
-  if (d != ndim - 1) res = res.transpose(d, ndim - 1);
-  gaudi_copy_from(res, out, false);
-  return out;
+  return dispatch_scan_along_dim_out(
+      self, dim, dtype_opt, out, gaudirt::ops::ScanOp::Prod, "gaudi::cumprod");
 }
 
 at::Tensor gaudi_cumprod(const at::Tensor& self, int64_t dim, std::optional<at::ScalarType> dtype_opt) {

@@ -61,6 +61,62 @@ std::pair<grt_dtype_t, size_t> to_comm_dtype_and_mult(at::ScalarType st, const c
   }
 }
 
+// Single-dispatch 24-core 256B-SIMD rank reduction along dim=0 of `gathered [world_size, n] -> out [n]`
+// via `gaudirt::ops::reduce_axis` (zero host loops, zero extra clone/copy for native dtypes).
+void reduce_ranks_dim0(int dev,
+                       const at::Tensor& gathered,
+                       at::Tensor& out,
+                       c10d::ReduceOp red_op,
+                       int world_size,
+                       const char* where) {
+  const at::ScalarType st = gathered.scalar_type();
+  const bool is_float = (st == at::kFloat || st == at::kBFloat16 || st == at::kHalf);
+  const bool native_dt = (st == at::kFloat || st == at::kBFloat16 ||
+                          st == at::kInt || st == at::kLong);
+  const bool upcast_i32 = (st == at::kByte || st == at::kChar || st == at::kBool);
+  const bool upcast_f32 = (st == at::kHalf);
+  TORCH_CHECK(native_dt || upcast_i32 || upcast_f32,
+              where, ": unsupported collective reduction dtype ", st);
+
+  gaudirt::ops::ReduceAxisOp op = gaudirt::ops::ReduceAxisOp::Sum;
+  bool post_int_div = false;
+  if (red_op == c10d::ReduceOp::SUM) {
+    op = gaudirt::ops::ReduceAxisOp::Sum;
+  } else if (red_op == c10d::ReduceOp::AVG) {
+    if (is_float) {
+      op = gaudirt::ops::ReduceAxisOp::Mean;
+    } else {
+      op = gaudirt::ops::ReduceAxisOp::Sum;
+      post_int_div = true;
+    }
+  } else if (red_op == c10d::ReduceOp::MIN) {
+    op = gaudirt::ops::ReduceAxisOp::Min;
+  } else if (red_op == c10d::ReduceOp::MAX) {
+    op = gaudirt::ops::ReduceAxisOp::Max;
+  } else if (red_op == c10d::ReduceOp::PRODUCT) {
+    op = gaudirt::ops::ReduceAxisOp::Prod;
+  } else {
+    TORCH_CHECK(false, where, ": unsupported ReduceOp");
+  }
+
+  if (native_dt) {
+    launch_reduce_axis_tensor(dev, gathered, out, /*dim=*/0, op);
+    if (post_int_div) {
+      out.div_(static_cast<int64_t>(world_size), "trunc");
+    }
+    return;
+  }
+
+  const at::ScalarType compute_st = upcast_f32 ? at::kFloat : at::kInt;
+  at::Tensor g_cast = gathered.to(compute_st);
+  at::Tensor o_cast = at::empty(out.sizes(), out.options().dtype(compute_st));
+  launch_reduce_axis_tensor(dev, g_cast, o_cast, /*dim=*/0, op);
+  if (post_int_div) {
+    o_cast.div_(static_cast<int64_t>(world_size), "trunc");
+  }
+  out.copy_(o_cast.to(st));
+}
+
 // =============================================================================
 // Direct GaudiComm Handle (Eager, Graph Capture, and Fork-Join Overlap)
 // =============================================================================
@@ -501,23 +557,9 @@ class ProcessGroupGaudi final : public c10d::Backend {
     check_grt(
         grt_comm_all_gather(comm, ctx, sa, ga, static_cast<size_t>(n) * mult, dt, 0u),
         "ProcessGroupGaudi::allreduce(allgather)");
-    at::Tensor acc = gathered.select(0, 0).clone();
-    for (int r = 1; r < size_; ++r) {
-      at::Tensor peer = gathered.select(0, r);
-      if (opts.reduceOp == c10d::ReduceOp::SUM || opts.reduceOp == c10d::ReduceOp::AVG) {
-        acc.add_(peer);
-      } else if (opts.reduceOp == c10d::ReduceOp::MIN) {
-        acc = at::minimum(acc, peer);
-      } else if (opts.reduceOp == c10d::ReduceOp::MAX) {
-        acc = at::maximum(acc, peer);
-      } else if (opts.reduceOp == c10d::ReduceOp::PRODUCT) {
-        acc.mul_(peer);
-      }
-    }
-    if (opts.reduceOp == c10d::ReduceOp::AVG) {
-      acc.div_(static_cast<double>(size_));
-    }
-    t.view({n}).copy_(acc);
+    at::Tensor flat_t = t.view({n});
+    reduce_ranks_dim0(state_->device_idx, gathered, flat_t, opts.reduceOp, size_,
+                      "ProcessGroupGaudi::allreduce");
     return make_work(ctx, capturing, tensors, c10d::OpType::ALLREDUCE);
   }
 
@@ -651,23 +693,9 @@ class ProcessGroupGaudi final : public c10d::Backend {
     }
     check_grt(grt_comm_all_to_all(comm, ctx, sa, ga, recv_count * mult, dt),
               "ProcessGroupGaudi::reduce_scatter(all_to_all)");
-    at::Tensor acc = recv_all.select(0, 0).clone();
-    for (int r = 1; r < size_; ++r) {
-      at::Tensor peer = recv_all.select(0, r);
-      if (opts.reduceOp == c10d::ReduceOp::SUM || opts.reduceOp == c10d::ReduceOp::AVG) {
-        acc.add_(peer);
-      } else if (opts.reduceOp == c10d::ReduceOp::MIN) {
-        acc = at::minimum(acc, peer);
-      } else if (opts.reduceOp == c10d::ReduceOp::MAX) {
-        acc = at::maximum(acc, peer);
-      } else if (opts.reduceOp == c10d::ReduceOp::PRODUCT) {
-        acc.mul_(peer);
-      }
-    }
-    if (opts.reduceOp == c10d::ReduceOp::AVG) {
-      acc.div_(static_cast<double>(size_));
-    }
-    outputBuffer.view({recv_count_i64}).copy_(acc);
+    at::Tensor flat_out = outputBuffer.view({recv_count_i64});
+    reduce_ranks_dim0(state_->device_idx, recv_all, flat_out, opts.reduceOp, size_,
+                      "ProcessGroupGaudi::reduce_scatter");
     return make_work(ctx, capturing, {outputBuffer}, c10d::OpType::_REDUCE_SCATTER_BASE);
   }
 
