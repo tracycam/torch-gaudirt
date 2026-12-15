@@ -123,12 +123,28 @@ def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> s
             f"MmeKernelUtil={mme.get('mme_kernel_util_pct', 0.0):5.2f}%, "
             f"BF16={mme.get('bf16_flops', 0)/1e12:.3f} TF, FP8={mme.get('fp8_flops', 0)/1e12:.3f} TF)"
         )
-        lines.append(
-            f"  HBM : {hbm.get('achieved_gbps', 0.0):7.1f} GB/s "
-            f"(PeakUtil={hbm.get('peak_util_pct', 0.0):5.2f}% of 2450 GB/s, "
-            f"Necessary={hbm.get('necessary_bytes', 0)/1e9:.3f} GB) | "
-            f"TPC_EffHBM={tpc.get('effective_hbm_gbps', 0.0):6.1f} GB/s"
-        )
+        if hbm.get("accounting_complete", True):
+            lines.append(
+                f"  HBM : {hbm.get('achieved_gbps', 0.0):7.1f} GB/s "
+                f"(PeakUtil={hbm.get('peak_util_pct', 0.0):5.2f}% of 2450 GB/s, "
+                f"Necessary={hbm.get('necessary_bytes', 0)/1e9:.3f} GB) | "
+                f"TPC_EffHBM={tpc.get('effective_hbm_gbps', 0.0):6.1f} GB/s"
+            )
+        else:
+            lines.append(
+                f"  HBM : UNKNOWN (incomplete: {hbm.get('known_ops', 0)}/{hbm.get('known_ops', 0) + hbm.get('unknown_ops', 0)} ops known, "
+                f"{hbm.get('unknown_dispatches', 0)} unknown dispatches, cov={hbm.get('coverage_pct', 0.0):5.1f}%; "
+                f"KnownLowerBound={hbm.get('known_lower_bound_gbps', 0.0):6.1f} GB/s / {hbm.get('necessary_bytes', 0)/1e9:.3f} GB) | "
+                f"TPC_EffHBM(known)={tpc.get('effective_hbm_gbps', 0.0):6.1f} GB/s"
+            )
+        phys_str = ""
+        if cm.get("hw_intervals_resolved", 0) > 0:
+            phys_str = (
+                f", PhysNIC={cm.get('nic_physical_active_ms', 0.0):.3f} ms "
+                f"(PhysOverlap={cm.get('physical_overlap_ms', 0.0):.3f} ms / "
+                f"{cm.get('physical_overlap_pct', 0.0):4.1f}%, "
+                f"PhysTxBW={cm.get('nic_physical_tx_gbs', 0.0):.1f} GB/s)"
+            )
         lines.append(
             f"  NIC : ExposedComm={cm.get('exposed_comm_ms', 0.0):.3f} ms "
             f"({cm.get('exposed_comm_pct', 0.0):4.1f}% active; "
@@ -136,6 +152,7 @@ def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> s
             f"Overlapped={cm.get('overlapped_count', 0)}/{cm.get('overlapped_exposed_comm_ms', 0.0):.3f}ms), "
             f"OverlapWindow={cm.get('overlap_compute_window_ms', 0.0):.3f} ms, "
             f"EffBW={cm.get('effective_exposed_gbs', 0.0):.1f} GB/s (Span={cm.get('effective_span_gbs', 0.0):.1f} GB/s)"
+            f"{phys_str}"
         )
     cats = data.get("categories", [])
     if cats:

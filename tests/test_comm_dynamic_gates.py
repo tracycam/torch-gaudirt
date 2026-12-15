@@ -212,6 +212,80 @@ def _worker_dynamic_comm_gate(rank: int, mods: List[int], port: int) -> None:
         g_unit.close()
         assert threw_odd, "set_comm_slices must reject odd byte counts on BF16 ReduceScatterV"
 
+    # 5. P0-2 Direct physical Compute || NIC hardware timestamp overlap verification
+    import torch_gaudirt.profiler as gprof
+
+    n_ar = 2 * 1024 * 1024  # 4 MiB BF16 AllReduce (~135 us on 2 cards)
+    ar_buf = torch.ones((n_ar,), dtype=torch.bfloat16, device=dev)
+    be.register_buffer(ar_buf)
+    mm_a = torch.randn((2048, 2048), dtype=torch.bfloat16).to(dev)
+    mm_b = torch.randn((2048, 2048), dtype=torch.bfloat16).to(dev)
+    mm_c = torch.empty((2048, 2048), dtype=torch.bfloat16, device=dev)
+    seed_a = torch.randn((64, 64), dtype=torch.bfloat16).to(dev)
+    seed_b = torch.randn((64, 64), dtype=torch.bfloat16).to(dev)
+    seed_c = torch.empty((64, 64), dtype=torch.bfloat16, device=dev)
+
+    # 5a. Overlapped single-graph Fork-Join: AR || GEMM
+    from torch_gaudirt import _C as _tg_C
+
+    with torch.gaudi.graph(mod_id) as g_ov:
+        torch.mm(seed_a, seed_b, out=seed_c)
+        ev_fork = _tg_C.event_record_compute(mod_id)
+        be.wait_event(ev_fork)
+        be.all_reduce_bf16(ar_buf, ar_buf, True)
+        ev_comm = be.record_event()
+        torch.mm(mm_a, mm_b, out=mm_c)
+        _tg_C.stream_wait_event(mod_id, ev_comm)
+        _tg_C.event_destroy(ev_fork)
+        _tg_C.event_destroy(ev_comm)
+
+    # 5b. Serial single-graph: AR -> Join -> GEMM (zero overlap)
+    with torch.gaudi.graph(mod_id) as g_ser:
+        torch.mm(seed_a, seed_b, out=seed_c)
+        be.all_reduce_bf16(ar_buf, ar_buf, False)
+        torch.mm(mm_a, mm_b, out=mm_c)
+
+    # Warmup both graphs + align ranks before profiling.
+    g_ov.replay()
+    g_ser.replay()
+    be.all_reduce_bf16(torch.ones(16, dtype=torch.bfloat16, device=dev), None, False)
+    torch.gaudi.synchronize(mod_id)
+
+    gprof.enable(mod_id, reset_stats=True)
+    with gprof.scope("overlap_graph", category="graph", device=mod_id):
+        for _ in range(5):
+            g_ov.replay()
+    ov_rep = gprof.summary(mod_id)
+    gprof.disable(mod_id)
+
+    be.all_reduce_bf16(torch.ones(16, dtype=torch.bfloat16, device=dev), None, False)
+    torch.gaudi.synchronize(mod_id)
+
+    gprof.enable(mod_id, reset_stats=True)
+    with gprof.scope("serial_graph", category="graph", device=mod_id):
+        for _ in range(5):
+            g_ser.replay()
+    ser_rep = gprof.summary(mod_id)
+    gprof.disable(mod_id)
+
+    g_ov.close()
+    g_ser.close()
+    be.unregister_buffer(ar_buf)
+
+    ov_cm = ov_rep["roofline"]["comm"]
+    ser_cm = ser_rep["roofline"]["comm"]
+    assert ov_cm["hw_intervals_resolved"] == 5, f"expected 5 resolved NIC HW intervals: {ov_cm}"
+    assert ser_cm["hw_intervals_resolved"] == 5, f"expected 5 resolved serial NIC HW intervals: {ser_cm}"
+    assert ov_cm["nic_physical_active_ms"] > 0.0, f"expected positive NIC active ms: {ov_cm}"
+    assert ov_cm["nic_physical_tx_gbs"] > 0.0, f"expected positive NIC physical TX GB/s: {ov_cm}"
+    assert ov_cm["physical_overlap_ms"] > 0.05, f"expected measurable physical Compute||NIC overlap: {ov_cm}"
+    assert ov_cm["physical_overlap_ms"] > ser_cm["physical_overlap_ms"] * 3.0 + 0.02, (
+        f"overlapped graph ({ov_cm['physical_overlap_ms']:.4f} ms) did not exceed serial ({ser_cm['physical_overlap_ms']:.4f} ms)"
+    )
+    assert ov_rep["roofline"]["mme"]["mme_kernel_util_pct"] > 0.0, (
+        f"pure-MME Graph segment must report non-zero mme_kernel_util_pct: {ov_rep['roofline']['mme']}"
+    )
+
     # Clean hardware barrier before process exit (avoids TCPStore teardown race).
     be.all_reduce_bf16(torch.ones(16, dtype=torch.bfloat16, device=dev), None, False)
     torch.gaudi.synchronize(mod_id)

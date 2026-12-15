@@ -631,6 +631,72 @@ def test_b20_reduce_axis_correctness_and_perf(module):
     assert us_128k < 300.0, f"1x131072 reduce_axis too slow: {us_128k:.2f} us"
 
 
+def test_p02_profiler_dynamic_unknown_hbm_gate(module):
+    """Verify pool capacity never fabricates HBM bytes/utilization for dynamic-length ops."""
+    dev = f"gaudi:{module}"
+    import torch_gaudirt.profiler as gprof
+
+    B, H, D, K = 1, 32, 128, 512
+    q = torch.randn((B, H, D), dtype=torch.bfloat16).to(dev)
+    w = torch.ones((B, H), dtype=torch.float32, device=dev)
+    out_v = torch.empty((B, K), dtype=torch.float32, device=dev)
+    out_i = torch.empty((B, K), dtype=torch.int32, device=dev)
+
+    results = {}
+    for pool_rows in (131072, 1048576):
+        k_pool = torch.zeros((pool_rows, D), dtype=torch.bfloat16, device=dev)
+        slot_table = torch.arange(8192, dtype=torch.int32, device=dev).unsqueeze(0).contiguous()
+        row_lens = torch.zeros((B,), dtype=torch.int32, device=dev)
+        with torch.gaudi.graph(module) as g:
+            torch.ops.gaudi.paged_weighted_score_topk_out(
+                q, w, k_pool, slot_table, out_v, out_i,
+                None, row_lens, None, 8192, 1, 0, 0,
+            )
+        for eff_len in (0, 512, 8192):
+            row_lens.fill_(eff_len)
+            torch.gaudi.synchronize(module)
+            gprof.enable(module, reset_stats=True)
+            with gprof.scope("paged_score_topk", category="graph", device=module):
+                g.replay()
+            data = gprof.summary(module)
+            gprof.disable(module)
+            hbm = data["roofline"]["hbm"]
+            assert hbm["accounting_complete"] is False, f"expected incomplete HBM: {hbm}"
+            assert hbm["achieved_gbps"] is None, f"must report null achieved_gbps: {hbm}"
+            assert hbm["peak_util_pct"] is None, f"must report null peak_util_pct: {hbm}"
+            assert hbm["unknown_dispatches"] >= 1, f"expected unknown dispatch: {hbm}"
+            assert hbm["unknown_ops"] >= 1, f"expected unknown op: {hbm}"
+            # Stage 1 (paged KV pool read) is DynamicUnknown (0 fabricated bytes); Stage 2
+            # merge unconditionally writes out_topk_vals + out_topk_idx = 2 * B * K * 4 bytes.
+            expected_known_bytes = 2 * B * K * 4
+            assert hbm["necessary_bytes"] == expected_known_bytes, (
+                f"pool capacity leaked into necessary_bytes: {hbm}"
+            )
+            results[(pool_rows, eff_len)] = hbm["necessary_bytes"]
+        g.close()
+        del k_pool, slot_table, row_lens
+
+    assert results[(131072, 0)] == results[(1048576, 0)] == 2 * B * K * 4
+    assert results[(131072, 8192)] == results[(1048576, 8192)] == 2 * B * K * 4
+    # Dense GEMM inside a Graph scope must still report complete HBM and non-zero MME kernel util.
+    a = torch.randn((512, 512), dtype=torch.bfloat16).to(dev)
+    b = torch.randn((512, 512), dtype=torch.bfloat16).to(dev)
+    c = torch.empty((512, 512), dtype=torch.bfloat16, device=dev)
+    with torch.gaudi.graph(module) as g_mm:
+        torch.mm(a, b, out=c)
+    torch.gaudi.synchronize(module)
+    gprof.enable(module, reset_stats=True)
+    with gprof.scope("dense_graph", category="graph", device=module):
+        g_mm.replay()
+    d_mm = gprof.summary(module)
+    gprof.disable(module)
+    g_mm.close()
+    assert d_mm["roofline"]["hbm"]["accounting_complete"] is True
+    assert d_mm["roofline"]["hbm"]["achieved_gbps"] is not None
+    assert d_mm["roofline"]["mme"]["mme_kernel_util_pct"] > 0.0
+
+
+
 
 
 
