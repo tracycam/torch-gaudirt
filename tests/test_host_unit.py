@@ -222,6 +222,27 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     assert torch.ops.gaudi.row_scatter_(st_src_m, ridx_m, st_m, False).shape == (16, 3, 256)
     assert torch.ops.gaudi.row_scatter_(None, ridx_m, st_m, True).shape == (16, 3, 256)
 
+    # B2.3 composable block-streaming paged score+block_max+topk & 2D strided gather
+    gs_cols = torch.empty((4, 16), dtype=torch.int32, device="meta")
+    gs_out = torch.empty((4, 16), dtype=torch.int32, device="meta")
+    assert torch.ops.gaudi.gather_strided_2d_out(
+        r2t_m, ridx_m, gs_cols, gs_out, ridx_m, 2, 1
+    ).shape == (4, 16)
+    ps_q = torch.empty((4, 32, 128), dtype=torch.bfloat16, device="meta")
+    ps_w = torch.empty((4, 32), dtype=torch.float32, device="meta")
+    ps_k = torch.empty((256, 128), dtype=torch.bfloat16, device="meta")
+    ps_vals = torch.empty((4, 64), dtype=torch.float32, device="meta")
+    ps_idx = torch.empty((4, 64), dtype=torch.int32, device="meta")
+    ps_bmax = torch.empty((4, 8), dtype=torch.float32, device="meta")
+    pv_o, pi_o = torch.ops.gaudi.paged_weighted_score_topk_out(
+        ps_q, ps_w, ps_k, r2t_m, ps_vals, ps_idx, ridx_m, ridx_m, ps_bmax, 64, 1, 0, 8
+    )
+    assert pv_o.shape == (4, 64) and pi_o.shape == (4, 64)
+    pv_d, pi_d = torch.ops.gaudi.paged_weighted_score_topk_out(
+        ps_q, ps_w, ps_k, gs_cols, ps_vals, ps_idx
+    )
+    assert pv_d.shape == (4, 64) and pi_d.shape == (4, 64)
+
     # Device module PyTorch compatibility surface (including native torch.Stream on host-only builds)
     previous_device = torch.gaudi.current_device()
     s = torch.gaudi.current_stream(1)
