@@ -239,7 +239,7 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     )
     assert pv_o.shape == (4, 64) and pi_o.shape == (4, 64)
     pv_n, pi_n = torch.ops.gaudi.paged_weighted_score_topk_out(
-        ps_q, ps_w, ps_k, r2t_m, None, ps_idx, ridx_m, ridx_m, ps_bmax, 64, 1, 0, 8, 8
+        ps_q, ps_w, ps_k, r2t_m, None, ps_idx, ridx_m, ridx_m, ps_bmax, 64, 1, 0, 8
     )
     assert pv_n is None and pi_n.shape == (4, 64)
     pv_d, pi_d = torch.ops.gaudi.paged_weighted_score_topk_out(

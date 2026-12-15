@@ -3168,8 +3168,7 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
     int64_t max_cols,
     int64_t slot_stride,
     int64_t slot_shift,
-    int64_t block_size,
-    int64_t bmax_skip_threshold) {
+    int64_t block_size) {
   const int dev = require_gaudi_device(q, "gaudi::paged_weighted_score_topk_out q");
   require_gaudi_device(weights, "gaudi::paged_weighted_score_topk_out weights", dev);
   require_gaudi_device(k_pool, "gaudi::paged_weighted_score_topk_out k_pool", dev);
@@ -3202,8 +3201,6 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
                     ov.scalar_type() == at::kFloat && ov.is_contiguous(),
                 "gaudi::paged_weighted_score_topk_out: out_topk_vals must be contiguous FP32 [B, K]");
   }
-  TORCH_CHECK(bmax_skip_threshold >= 0 && bmax_skip_threshold <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
-              "gaudi::paged_weighted_score_topk_out: invalid bmax_skip_threshold");
   if (batch == 0 || k == 0) return {out_topk_vals_opt, out_topk_idx};
 
   const bool indirect = req_rows_opt.has_value() && req_rows_opt->defined();
@@ -3282,8 +3279,7 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
       w_dt, static_cast<uint32_t>(slot_table.size(0)),
       static_cast<uint32_t>(slot_table.size(1)),
       static_cast<uint32_t>(slot_stride), static_cast<uint32_t>(slot_shift),
-      static_cast<uint32_t>(block_size),
-      static_cast<uint32_t>(bmax_skip_threshold));
+      static_cast<uint32_t>(block_size));
 
   std::vector<TensorSpan> reads = {
       {qa, tensor_nbytes(q)},
@@ -3552,8 +3548,7 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const std::optional<at::Tensor>& out_topk_vals, at::Tensor& out_topk_idx,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
-    const std::optional<at::Tensor>&, int64_t, int64_t, int64_t, int64_t,
-    int64_t) {
+    const std::optional<at::Tensor>&, int64_t, int64_t, int64_t, int64_t) {
   return {out_topk_vals, out_topk_idx};
 }
 
@@ -3611,7 +3606,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("reduce_axis_out(Tensor input, int dim, int op, Tensor(a!) out) -> Tensor(a!)");
   m.def("gather_strided_2d_out(Tensor table, Tensor row_ids, Tensor col_ids, Tensor(o!) out, Tensor? row_lens=None, int col_stride=1, int val_shift=0) -> Tensor(o!)");
   m.def("row_topk_dynamic_out(Tensor input, Tensor row_lens, Tensor(v!) out_values, Tensor(i!) out_indices, bool sorted=False) -> (Tensor, Tensor)");
-  m.def("paged_weighted_score_topk_out(Tensor q, Tensor weights, Tensor k_pool, Tensor slot_table, Tensor(v!)? out_topk_vals, Tensor(i!) out_topk_idx, Tensor? req_rows=None, Tensor? row_lens=None, Tensor(b!)? out_block_max=None, int max_cols=0, int slot_stride=1, int slot_shift=0, int block_size=0, int bmax_skip_threshold=0) -> (Tensor?, Tensor)");
+  m.def("paged_weighted_score_topk_out(Tensor q, Tensor weights, Tensor k_pool, Tensor slot_table, Tensor(v!)? out_topk_vals, Tensor(i!) out_topk_idx, Tensor? req_rows=None, Tensor? row_lens=None, Tensor(b!)? out_block_max=None, int max_cols=0, int slot_stride=1, int slot_shift=0, int block_size=0) -> (Tensor?, Tensor)");
 }
 
 #if TORCH_GAUDIRT_WITH_DEVICE

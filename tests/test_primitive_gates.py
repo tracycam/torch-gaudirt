@@ -809,7 +809,7 @@ def test_p1_paged_score_short_circuit_and_mme_gate(module):
     oi = torch.empty((B, K), dtype=torch.int32, device=dev)
     bm = torch.full((B, max_cols // bs), -999.0, dtype=torch.float32, device=dev)
     torch.ops.gaudi.paged_weighted_score_topk_out(
-        q_d, w_d, k_d, st_d, ov, oi, rr_d, rl_d, bm, max_cols, stride, shift, bs, 0
+        q_d, w_d, k_d, st_d, ov, oi, rr_d, rl_d, bm, max_cols, stride, shift, bs
     )
     assert torch.equal(oi.cpu(), ri)
     torch.testing.assert_close(ov.cpu(), rv, rtol=1e-4, atol=1e-4)
@@ -823,16 +823,16 @@ def test_p1_paged_score_short_circuit_and_mme_gate(module):
     oi_sc = torch.empty((B, K), dtype=torch.int32, device=dev)
     bm_sc = torch.full((B, max_cols // bs), -999.0, dtype=torch.float32, device=dev)
     pv_none, _ = torch.ops.gaudi.paged_weighted_score_topk_out(
-        q_d, w_d, k_d, st_d, None, oi_sc, rr_d, rl_d, bm_sc, max_cols, stride, shift, bs, 2048
+        q_d, w_d, k_d, st_d, None, oi_sc, rr_d, rl_d, bm_sc, max_cols, stride, shift, bs
     )
     assert pv_none is None
     assert torch.equal(oi_sc.cpu(), ri)
     for b_i, ln in enumerate((128, 1500)):
         vb = (ln + bs - 1) // bs
-        assert torch.equal(bm_sc.cpu()[b_i, :vb] > float("-inf"), rbm[b_i, :vb] > float("-inf"))
+        torch.testing.assert_close(bm_sc.cpu()[b_i, :vb], rbm[b_i, :vb], rtol=1e-4, atol=1e-4)
         assert (bm_sc.cpu()[b_i, vb:] == -999.0).all()
 
-    # 2. Captured 128K single-graph short-context speed gate (B=1 & B=16, L=128/512).
+    # 2. Captured 128K single-graph short-context + dynamic long-context unified MME+predicate gate.
     MAX_COLS = 131072
     k_big = torch.randn((MAX_COLS, D), dtype=torch.bfloat16).to(dev)
     for B_sc in (1, 16):
@@ -843,15 +843,55 @@ def test_p1_paged_score_short_circuit_and_mme_gate(module):
         rl_g = torch.full((B_sc,), 128, dtype=torch.int32, device=dev)
         with torch.gaudi.graph(module) as g:
             torch.ops.gaudi.paged_weighted_score_topk_out(
-                q_sc, w_sc, k_big, st_sc, None, oi_g, None, rl_g, None, MAX_COLS, 1, 0, 0, 0
+                q_sc, w_sc, k_big, st_sc, None, oi_g, None, rl_g, None, MAX_COLS, 1, 0, 0
             )
         us_128 = _bench_us(module, lambda: g.replay())
         assert torch.equal(oi_g.cpu()[:, :128], torch.arange(128, dtype=torch.int32).unsqueeze(0).expand(B_sc, 128))
         assert (oi_g.cpu()[:, 128:] == -1).all()
         assert us_128 < 60.0, f"128K single-graph B={B_sc} L=128 short-circuit too slow: {us_128:.2f} us"
+        # Same single 128K captured graph scales dynamically to L=16384 using MME (predicated tiles)!
+        rl_g.fill_(16384)
+        us_16k_dyn = _bench_us(module, lambda: g.replay())
+        assert us_16k_dyn < (1500.0 if B_sc == 16 else 400.0), (
+            f"128K single-graph B={B_sc} dynamic L=16384 MME too slow: {us_16k_dyn:.2f} us"
+        )
         g.close()
 
-    # 3. MME-tiled speed gate on bounded 16K candidate pool (B=16, L=16384): must beat 1.2 ms.
+    # 3. Multi-tile diff-Q mixed-length parity regression (catches out-of-order comp_pred SOB races).
+    B_mix = 16
+    mix_lens = [0, 1, 128, 512, 1024, 4096, 7936, 8192, 16384, 24000, 32768, 65536, 128, 16384, 512, 131072]
+    st_mix = torch.arange(MAX_COLS, dtype=torch.int32).unsqueeze(0).expand(B_mix, MAX_COLS).contiguous().to(dev)
+    rl_mix = torch.tensor(mix_lens, dtype=torch.int32, device=dev)
+    k_big_cpu = k_big.cpu()
+    for trial in range(2):
+        torch.manual_seed(700 + trial)
+        q_mc = torch.randint(-2, 3, (B_mix, H, D)).to(torch.bfloat16)
+        w_mc = torch.randint(1, 4, (B_mix, H)).to(torch.float32)
+        ov_m = torch.full((B_mix, K), -777.0, dtype=torch.float32, device=dev)
+        oi_m = torch.full((B_mix, K), -777, dtype=torch.int32, device=dev)
+        torch.ops.gaudi.paged_weighted_score_topk_out(
+            q_mc.to(dev), w_mc.to(dev), k_big, st_mix, ov_m, oi_m, None, rl_mix, None, MAX_COLS, 1, 0, 0
+        )
+        torch.gaudi.synchronize(module)
+        oi_mc, ov_mc = oi_m.cpu(), ov_m.cpu()
+        for b_i in (0, 1, 2, 7, 8, 13, 15):
+            ln = mix_lens[b_i]
+            if ln == 0:
+                assert (oi_mc[b_i] == -1).all()
+                continue
+            m_k = min(K, ln)
+            idx_b = oi_mc[b_i, :m_k].long()
+            assert (idx_b >= 0).all() and (idx_b < ln).all()
+            assert torch.equal(idx_b, idx_b.sort().values)
+            ref_at = (
+                w_mc[b_i].float()[:, None]
+                * (q_mc[b_i].float() @ k_big_cpu[idx_b].float().T).clamp_min(0.0)
+            ).sum(dim=0)
+            torch.testing.assert_close(ov_mc[b_i, :m_k], ref_at, rtol=1e-3, atol=1e-2)
+            if m_k < K:
+                assert (oi_mc[b_i, m_k:] == -1).all()
+
+    # 4. MME-tiled speed gate on bounded 16K candidate pool (B=16, L=16384): must beat 1.2 ms.
     B_m, L_m = 16, 16384
     q_m = torch.randn((B_m, H, D), dtype=torch.bfloat16).to(dev)
     w_m = torch.ones((B_m, H), dtype=torch.float32, device=dev)
@@ -860,7 +900,7 @@ def test_p1_paged_score_short_circuit_and_mme_gate(module):
     rl_m = torch.full((B_m,), L_m, dtype=torch.int32, device=dev)
     with torch.gaudi.graph(module) as g_mme:
         torch.ops.gaudi.paged_weighted_score_topk_out(
-            q_m, w_m, k_big, st_m, None, oi_m, None, rl_m, None, L_m, 1, 0, 0, 0
+            q_m, w_m, k_big, st_m, None, oi_m, None, rl_m, None, L_m, 1, 0, 0
         )
     us_mme = _bench_us(module, lambda: g_mme.replay())
     g_mme.close()
