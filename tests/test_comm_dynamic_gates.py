@@ -286,6 +286,67 @@ def _worker_dynamic_comm_gate(rank: int, mods: List[int], port: int) -> None:
         f"pure-MME Graph segment must report non-zero mme_kernel_util_pct: {ov_rep['roofline']['mme']}"
     )
 
+    # 6. P1-3 c10d::Work independent hardware completion (zero deferred wait() work) +
+    #    converged Eager & Capture async Fork-Join APIs (all_gather_v_async / reduce_scatter_v_async / all_reduce_async).
+    # 6a. INT32 SUM all_reduce(async_op=True) MUST complete in hardware WITHOUT calling work.wait()!
+    i32_t = torch.full((256,), rank + 10, dtype=torch.int32, device=dev)
+    w_i32 = dist.all_reduce(i32_t, op=dist.ReduceOp.SUM, async_op=True)
+    torch.gaudi.synchronize(mod_id)
+    assert w_i32.is_completed() is True, "INT32 SUM Work.is_completed() hung False before wait()"
+    assert torch.equal(i32_t.cpu(), torch.full((256,), 21, dtype=torch.int32))
+    w_i32.wait()
+
+    # 6b. INT32 SUM reduce_scatter_tensor(async_op=True) MUST complete in hardware WITHOUT wait()!
+    i32_in = torch.full((512,), rank + 3, dtype=torch.int32, device=dev)
+    i32_out = torch.empty((256,), dtype=torch.int32, device=dev)
+    w_rs_i32 = dist.reduce_scatter_tensor(i32_out, i32_in, op=dist.ReduceOp.SUM, async_op=True)
+    torch.gaudi.synchronize(mod_id)
+    assert w_rs_i32.is_completed() is True, "INT32 SUM reduce_scatter Work.is_completed() hung False"
+    assert torch.equal(i32_out.cpu(), torch.full((256,), 7, dtype=torch.int32))
+    w_rs_i32.wait()
+
+    # 6c. Converged Eager + Capture all_gather_v_async / reduce_scatter_v_async / all_reduce_async
+    ag_counts = [128, 256]
+    ag_in_e = _make_pattern(rank, ag_counts[rank], torch.bfloat16, salt=91).to(dev)
+    ag_out_e = torch.zeros((sum(ag_counts),), dtype=torch.bfloat16, device=dev)
+    w_ag = be.all_gather_v_async(ag_out_e, ag_in_e, ag_counts, None)
+    torch.mm(seed_a, seed_b, out=seed_c)
+    w_ag.wait()
+    torch.gaudi.synchronize(mod_id)
+    assert w_ag.is_completed() is True
+    exp_ag_e = torch.cat([
+        _make_pattern(0, ag_counts[0], torch.bfloat16, salt=91),
+        _make_pattern(1, ag_counts[1], torch.bfloat16, salt=91),
+    ])
+    assert torch.equal(ag_out_e.cpu(), exp_ag_e)
+
+    # Single-graph Capture Fork-Join through converged c10d::Work APIs (zero manual event handles!)
+    rs_in_c = torch.full((sum(ag_counts),), float(rank + 1), dtype=torch.bfloat16, device=dev)
+    rs_out_c = torch.zeros((ag_counts[rank],), dtype=torch.bfloat16, device=dev)
+    ar_c = torch.full((1024,), float(rank + 2), dtype=torch.bfloat16, device=dev)
+    with torch.gaudi.graph(mod_id) as g_async:
+        w_ag_c = be.all_gather_v_async(ag_out_e, ag_in_e, ag_counts, None)
+        torch.mm(seed_a, seed_b, out=seed_c)
+        w_ag_c.wait()
+
+        w_rs_c = be.reduce_scatter_v_async(rs_out_c, rs_in_c, ag_counts, "sum", None)
+        torch.mm(seed_a, seed_b, out=seed_c)
+        w_rs_c.wait()
+
+        w_ar_c = be.all_reduce_async(ar_c, "sum")
+        torch.mm(seed_a, seed_b, out=seed_c)
+        w_ar_c.wait()
+
+    ag_out_e.zero_()
+    rs_out_c.zero_()
+    ar_c.fill_(float(rank + 2))
+    g_async.replay()
+    torch.gaudi.synchronize(mod_id)
+    assert torch.equal(ag_out_e.cpu(), exp_ag_e)
+    assert torch.equal(rs_out_c.cpu(), torch.full((ag_counts[rank],), 3.0, dtype=torch.bfloat16))
+    assert torch.equal(ar_c.cpu(), torch.full((1024,), 5.0, dtype=torch.bfloat16))
+    g_async.close()
+
     # Clean hardware barrier before process exit (avoids TCPStore teardown race).
     be.all_reduce_bf16(torch.ones(16, dtype=torch.bfloat16, device=dev), None, False)
     torch.gaudi.synchronize(mod_id)
