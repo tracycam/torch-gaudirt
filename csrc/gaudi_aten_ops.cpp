@@ -5132,8 +5132,6 @@ at::Tensor gaudi_scatter_value(const at::Tensor& self, int64_t dim,
   return gaudi_scatter_value_inplace(out, dim, index, value);
 }
 
-namespace {
-
 void launch_scan_last_dim_tensor(int dev,
                                  const at::Tensor& src_contig,
                                  at::Tensor& out_contig,
@@ -5285,6 +5283,8 @@ void launch_reduce_axis_tensor(int dev,
     gaudi_copy_from(dst, out, false);
   }
 }
+
+namespace {
 
 at::Tensor& gaudi_cumsum_out(const at::Tensor& self, int64_t dim,
                              std::optional<at::ScalarType> dtype_opt, at::Tensor& out) {
