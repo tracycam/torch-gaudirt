@@ -347,6 +347,96 @@ def _worker_dynamic_comm_gate(rank: int, mods: List[int], port: int) -> None:
     assert torch.equal(ar_c.cpu(), torch.full((1024,), 5.0, dtype=torch.bfloat16))
     g_async.close()
 
+    # 7. D0.1 Orthogonality gate: Dynamic CommSliceSlot + *_v_async HW Fork-Join overlap
+    #    (INT64 & BF16 with 0-byte alternating replays + measurable pdma_tx2 physical overlap!)
+    #    plus pure-byte fixed-length broadcast/all_gather/all_to_all across 8-byte INT64.
+    dyn_max_i64 = 512
+    dyn_ag_s = torch.empty((dyn_max_i64,), dtype=torch.int64, device=dev)
+    dyn_ag_r = torch.empty((dyn_max_i64 * 2,), dtype=torch.int64, device=dev)
+    be.register_buffer(dyn_ag_s)
+    be.register_buffer(dyn_ag_r)
+    with torch.gaudi.graph(mod_id) as g_dyn_ov_i64:
+        s_dyn_i64 = g_dyn_ov_i64.mark_comm_slices(2, [dyn_max_i64, dyn_max_i64], dtype=torch.int64)
+        w_dyn = be.all_gather_v_async(dyn_ag_r, dyn_ag_s, [dyn_max_i64, dyn_max_i64], s_dyn_i64._raw)
+        torch.mm(seed_a, seed_b, out=seed_c)
+        w_dyn.wait()
+    for it, pat in enumerate(([512, 512], [0, 256], [128, 0], [0, 0], [37, 211])):
+        if pat[rank] > 0:
+            dyn_ag_s[: pat[rank]].copy_(_make_pattern(rank, pat[rank], torch.int64, it + 40).to(dev))
+        dyn_ag_r.fill_(-123)
+        g_dyn_ov_i64.set_comm_slices(s_dyn_i64, pat)
+        g_dyn_ov_i64.replay()
+        torch.gaudi.synchronize(mod_id)
+        tot = sum(pat)
+        if tot > 0:
+            exp_d = torch.cat([_make_pattern(r, pat[r], torch.int64, it + 40) for r in range(2)])
+            assert torch.equal(dyn_ag_r[:tot].cpu(), exp_d), f"dynamic async INT64 AGv mismatch pat={pat}"
+        else:
+            assert torch.equal(dyn_ag_r.cpu(), torch.full((dyn_max_i64 * 2,), -123, dtype=torch.int64))
+    g_dyn_ov_i64.close()
+    be.unregister_buffer(dyn_ag_s)
+    be.unregister_buffer(dyn_ag_r)
+
+    # 7b. Dynamic CommSliceSlot + reduce_scatter_v_async (BF16 SUM) overlapped with GEMM
+    dyn_rs_s = torch.empty((max_n * 2,), dtype=torch.bfloat16, device=dev)
+    dyn_rs_r = torch.empty((max_n,), dtype=torch.bfloat16, device=dev)
+    be.register_buffer(dyn_rs_s)
+    be.register_buffer(dyn_rs_r)
+    with torch.gaudi.graph(mod_id) as g_dyn_rs:
+        s_dyn_rs = g_dyn_rs.mark_comm_slices(2, [max_n, max_n], dtype=torch.bfloat16)
+        w_drs = be.reduce_scatter_v_async(dyn_rs_r, dyn_rs_s, [max_n, max_n], "sum", s_dyn_rs._raw)
+        torch.mm(seed_a, seed_b, out=seed_c)
+        w_drs.wait()
+    for pat in ([256, 256], [0, 128], [128, 0], [0, 0], [512, 64]):
+        dyn_rs_s.fill_(float(rank + 1))
+        dyn_rs_r.fill_(-5.0)
+        g_dyn_rs.set_comm_slices(s_dyn_rs, pat)
+        g_dyn_rs.replay()
+        torch.gaudi.synchronize(mod_id)
+        if pat[rank] > 0:
+            assert torch.equal(dyn_rs_r[: pat[rank]].cpu(), torch.full((pat[rank],), 3.0, dtype=torch.bfloat16))
+    g_dyn_rs.close()
+    be.unregister_buffer(dyn_rs_s)
+    be.unregister_buffer(dyn_rs_r)
+
+    # 7c. Dynamic CommSliceSlot + all_gather_v_async physical Compute||NIC overlap check (4 MiB)
+    big_n = 1024 * 1024  # 2 MiB per rank -> 4 MiB gathered
+    big_ag_s = torch.ones((big_n,), dtype=torch.bfloat16, device=dev)
+    big_ag_r = torch.empty((big_n * 2,), dtype=torch.bfloat16, device=dev)
+    be.register_buffer(big_ag_s)
+    be.register_buffer(big_ag_r)
+    with torch.gaudi.graph(mod_id) as g_dyn_big:
+        s_big = g_dyn_big.mark_comm_slices(2, [big_n, big_n], dtype=torch.bfloat16)
+        w_big = be.all_gather_v_async(big_ag_r, big_ag_s, [big_n, big_n], s_big._raw)
+        torch.mm(mm_a, mm_b, out=mm_c)
+        w_big.wait()
+    g_dyn_big.set_comm_slices(s_big, [big_n, big_n])
+    g_dyn_big.replay()
+    torch.gaudi.synchronize(mod_id)
+    gprof.enable(mod_id, reset_stats=True)
+    with gprof.scope("dyn_slot_overlap", category="graph", device=mod_id):
+        for _ in range(5):
+            g_dyn_big.replay()
+    dyn_rep = gprof.summary(mod_id)
+    gprof.disable(mod_id)
+    g_dyn_big.close()
+    be.unregister_buffer(big_ag_s)
+    be.unregister_buffer(big_ag_r)
+    dyn_cm = dyn_rep["roofline"]["comm"]
+    assert dyn_cm["hw_intervals_resolved"] == 5, f"expected 5 resolved NIC HW intervals: {dyn_cm}"
+    assert dyn_cm["physical_overlap_ms"] > 0.03, (
+        f"dynamic CommSliceSlot async graph must achieve physical Compute||NIC overlap: {dyn_cm}"
+    )
+
+    # 7d. Pure-byte fixed-length broadcast (small <=64 KiB and large >64 KiB) on INT64
+    for bc_n, bc_root in ((128, 1), (16384, 0)):
+        bc_t = _make_pattern(bc_root, bc_n, torch.int64, salt=bc_n).to(dev) if rank == bc_root else torch.zeros((bc_n,), dtype=torch.int64, device=dev)
+        dist.broadcast(bc_t, src=bc_root)
+        torch.gaudi.synchronize(mod_id)
+        assert torch.equal(bc_t.cpu(), _make_pattern(bc_root, bc_n, torch.int64, salt=bc_n)), (
+            f"INT64 broadcast mismatch n={bc_n} root={bc_root}"
+        )
+
     # Clean hardware barrier before process exit (avoids TCPStore teardown race).
     be.all_reduce_bf16(torch.ones(16, dtype=torch.bfloat16, device=dev), None, False)
     torch.gaudi.synchronize(mod_id)
