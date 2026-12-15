@@ -4767,7 +4767,7 @@ at::Tensor& gaudi_index_copy_inplace(at::Tensor& self, int64_t dim,
     TORCH_CHECK(index.numel() == 1,
                 "index_copy_(): Number of indices (", index.numel(), ") should be 1 for 0D tensor");
     ScopedContext ctx(dev);
-    if (grt_context_is_capturing(ctx) == 0) {
+    if (grt_context_is_capturing(ctx) == 0 && !is_sync_forbidden()) {
       const int64_t v = index.item<int64_t>();
       TORCH_CHECK_INDEX(v == 0, "index_copy_(): index ", v, " is out of bounds for 0D tensor");
     }
@@ -4792,7 +4792,7 @@ at::Tensor& gaudi_index_copy_inplace(at::Tensor& self, int64_t dim,
   at::Tensor idx_1d = index.contiguous().view({idx_len});
   {
     ScopedContext ctx(dev);
-    if (grt_context_is_capturing(ctx) == 0) {
+    if (grt_context_is_capturing(ctx) == 0 && !is_sync_forbidden()) {
       at::Tensor oob = gaudi_logical_or(
           gaudi_lt_scalar(idx_1d, at::Scalar(0)),
           gaudi_ge_scalar(idx_1d, at::Scalar(self.size(d))));
@@ -5557,6 +5557,18 @@ std::tuple<at::Tensor, at::Tensor> gaudi_sort(const at::Tensor& self, int64_t di
   return {values, indices};
 }
 
+std::tuple<at::Tensor&, at::Tensor&> gaudi_sort_values_stable(
+    const at::Tensor& self, std::optional<bool> /*stable*/, int64_t dim, bool descending,
+    at::Tensor& values, at::Tensor& indices) {
+  // GaudiRT row_topk(sorted=true) orders ties strictly by ascending original column index.
+  return gaudi_sort_values(self, dim, descending, values, indices);
+}
+
+std::tuple<at::Tensor, at::Tensor> gaudi_sort_stable(
+    const at::Tensor& self, std::optional<bool> /*stable*/, int64_t dim, bool descending) {
+  return gaudi_sort(self, dim, descending);
+}
+
 std::tuple<at::Tensor, at::Tensor> gaudi_max_dim(const at::Tensor& self, int64_t dim, bool keepdim) {
   const int64_t d = (dim < 0) ? (dim + self.dim()) : dim;
   TORCH_CHECK(self.dim() >= 1 && d == self.dim() - 1, "gaudi::max.dim: currently supports dim=-1");
@@ -6049,10 +6061,42 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> gaudi_unique_consecutive(
 at::Tensor gaudi_repeat_interleave_tensor(const at::Tensor& repeats,
                                           std::optional<int64_t> output_size) {
   const int dev = require_gaudi_device(repeats, "gaudi::repeat_interleave");
-  ScopedContext ctx(dev);
-  TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
-              "gaudi::repeat_interleave.Tensor: dynamic output shape is not supported during torch.gaudi.graph capture");
-  return at::repeat_interleave(repeats.to(at::kCPU), output_size).to(repeats.device());
+  TORCH_CHECK(repeats.dim() == 1,
+              "gaudi::repeat_interleave.Tensor: repeats must be a 1D tensor");
+  const auto st = repeats.scalar_type();
+  TORCH_CHECK(st == at::kInt || st == at::kLong,
+              "gaudi::repeat_interleave.Tensor: repeats must be int32 or int64");
+  const int64_t n = repeats.numel();
+  if (n == 0) {
+    if (output_size.has_value()) {
+      TORCH_CHECK(*output_size == 0,
+                  "gaudi::repeat_interleave.Tensor: output_size must be 0 for empty repeats");
+    }
+    return at::empty({0}, repeats.options());
+  }
+  const at::Tensor cum_ends =
+      at::cumsum(st == at::kLong ? repeats : repeats.to(at::kLong), 0, at::kLong);
+  int64_t total = 0;
+  if (output_size.has_value()) {
+    total = *output_size;
+    TORCH_CHECK(total >= 0,
+                "gaudi::repeat_interleave.Tensor: output_size must be non-negative");
+  } else {
+    ScopedContext ctx(dev);
+    TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
+                "gaudi::repeat_interleave.Tensor: dynamic output shape (output_size=None) "
+                "is not supported during torch.gaudi.graph capture");
+    total = cum_ends.narrow(0, n - 1, 1).to(at::kCPU).item<int64_t>();
+    TORCH_CHECK(total >= 0,
+                "gaudi::repeat_interleave.Tensor: repeats sum must be non-negative");
+  }
+  if (total == 0) {
+    return at::empty({0}, repeats.options());
+  }
+  const at::Tensor pos = at::arange(total, repeats.options().dtype(at::kLong));
+  const bool out_i32 = (st == at::kInt);
+  return gaudi_searchsorted_tensor(
+      cum_ends, pos, /*out_int32=*/out_i32, /*right=*/true, std::nullopt, std::nullopt);
 }
 
 at::Tensor gaudi_nonzero(const at::Tensor& self) {
@@ -6759,6 +6803,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("topk.values", TORCH_FN(gaudi_topk_values));
   m.impl("sort", TORCH_FN(gaudi_sort));
   m.impl("sort.values", TORCH_FN(gaudi_sort_values));
+  m.impl("sort.stable", TORCH_FN(gaudi_sort_stable));
+  m.impl("sort.values_stable", TORCH_FN(gaudi_sort_values_stable));
 
   // Core Arange, Linspace, Unfold, LayerNorm, Cat, Embedding & MME GEMM / BMM / AddMM
   m.impl("record_stream", TORCH_FN(gaudi_record_stream));

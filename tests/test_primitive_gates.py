@@ -1262,6 +1262,65 @@ def test_d23_device_sampling_renorm_and_verify_tree_gate(module):
         )
 
 
+def test_d3_repeat_interleave_zero_sync_and_graph_gate(module):
+    """Verify native device repeat_interleave.Tensor (0 host sync with output_size, graph-capturable)."""
+    dev = f"gaudi:{module}"
+    for dt in (torch.int32, torch.int64):
+        rep_cpu = torch.tensor([2, 0, 3, 1, 0, 4], dtype=dt)
+        rep_d = rep_cpu.to(dev)
+        ref = torch.repeat_interleave(rep_cpu)
+        with torch.gaudi.forbid_sync():
+            got_static = torch.repeat_interleave(rep_d, output_size=int(ref.numel()))
+        torch.gaudi.synchronize(module)
+        assert got_static.dtype == dt
+        assert torch.equal(got_static.cpu(), ref)
+
+        # Also test tensor-with-repeats overload (used by SGLang metadata & Engram)
+        vals_cpu = torch.tensor([10, 20, 30, 40, 50, 60], dtype=dt)
+        vals_d = vals_cpu.to(dev)
+        ref_v = torch.repeat_interleave(vals_cpu, rep_cpu)
+        with torch.gaudi.forbid_sync():
+            got_v = torch.repeat_interleave(vals_d, rep_d, output_size=int(ref_v.numel()))
+        torch.gaudi.synchronize(module)
+        assert torch.equal(got_v.cpu(), ref_v)
+
+        # Graph capture + replay with live mutation of repeats buffer
+        rep_buf = rep_cpu.to(dev)
+        with torch.gaudi.graph(module) as g:
+            out_g = torch.repeat_interleave(rep_buf, output_size=10)
+        g.replay()
+        torch.gaudi.synchronize(module)
+        assert torch.equal(out_g.cpu(), ref)
+        rep2_cpu = torch.tensor([0, 4, 1, 0, 5, 0], dtype=dt)
+        rep_buf.copy_(rep2_cpu.to(dev))
+        with torch.gaudi.forbid_sync():
+            g.replay()
+        torch.gaudi.synchronize(module)
+        g.close()
+        assert torch.equal(out_g.cpu(), torch.repeat_interleave(rep2_cpu))
+
+        # Dynamic output_size=None works in eager and rejects capture
+        got_dyn = torch.repeat_interleave(rep_d)
+        assert torch.equal(got_dyn.cpu(), ref)
+
+    # Stable sort / argsort tie-breaking gate (0 host sync)
+    tied_cpu = torch.tensor([2.0, 1.0, 2.0, 1.0, 3.0, 1.0, 2.0, 0.0], dtype=torch.float32)
+    tied_d = tied_cpu.to(dev)
+    with torch.gaudi.forbid_sync():
+        vals_asc, idx_asc = torch.sort(tied_d, stable=True, descending=False)
+        vals_desc, idx_desc = torch.sort(tied_d, stable=True, descending=True)
+        arg_asc = torch.argsort(tied_d, stable=True, descending=False)
+        arg_desc = torch.argsort(tied_d, stable=True, descending=True)
+    torch.gaudi.synchronize(module)
+    assert idx_asc.cpu().tolist() == [7, 1, 3, 5, 0, 2, 6, 4]
+    assert idx_desc.cpu().tolist() == [4, 0, 2, 6, 1, 3, 5, 7]
+    assert arg_asc.cpu().tolist() == idx_asc.cpu().tolist()
+    assert arg_desc.cpu().tolist() == idx_desc.cpu().tolist()
+    torch.testing.assert_close(vals_asc.cpu(), tied_cpu[idx_asc.cpu()])
+    torch.testing.assert_close(vals_desc.cpu(), tied_cpu[idx_desc.cpu()])
+
+
+
 
 
 
