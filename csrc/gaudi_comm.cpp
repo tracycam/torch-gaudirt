@@ -144,6 +144,64 @@ c10d::ReduceOp parse_reduce_op_str(const std::string& s, const char* where) {
   TORCH_CHECK(false, where, ": unsupported ReduceOp '", s, "'");
 }
 
+// Single-source byte-slice resolver shared by static and dynamic-slot variable collectives.
+// Converts element counts -> exact bytes ONCE at bridge entry (static), or queries captured
+// byte bounds from GaudiRT (dynamic slot), checking element-width divisibility in both paths.
+void resolve_comm_v_bytes(grt_context_t* ctx,
+                          grt_patch_slot_t slot,
+                          uint32_t world_size,
+                          size_t esz,
+                          const std::vector<int64_t>* send_counts_in,
+                          const std::vector<int64_t>* recv_counts_in,
+                          std::array<size_t, 8>& out_send_bytes,
+                          std::array<size_t, 8>& out_recv_bytes,
+                          const char* where) {
+  TORCH_CHECK(esz > 0u, where, ": invalid element size");
+  if (slot.patch_id != 0u) {
+    uint32_t slot_ws = 0u;
+    check_grt(grt_capture_comm_slice_bounds(
+                  ctx, slot, &slot_ws, out_send_bytes.data(), out_recv_bytes.data()),
+              where);
+    TORCH_CHECK(slot_ws == world_size,
+                where, ": CommSlices PatchSlot world_size (", slot_ws,
+                ") != communicator world_size (", world_size, ")");
+    for (uint32_t r = 0u; r < world_size; ++r) {
+      TORCH_CHECK((out_send_bytes[r] % esz) == 0u && (out_recv_bytes[r] % esz) == 0u,
+                  where, ": CommSlices PatchSlot max bytes at rank ", r,
+                  " not aligned to tensor element size (", esz, " B)");
+    }
+    return;
+  }
+  TORCH_CHECK(send_counts_in != nullptr &&
+                  send_counts_in->size() == static_cast<size_t>(world_size),
+              where, ": send_counts length != world_size (", world_size, ")");
+  const auto& rc_vec = recv_counts_in ? *recv_counts_in : *send_counts_in;
+  TORCH_CHECK(rc_vec.size() == static_cast<size_t>(world_size),
+              where, ": recv_counts length != world_size (", world_size, ")");
+  for (uint32_t r = 0u; r < world_size; ++r) {
+    const int64_t sc = (*send_counts_in)[r];
+    const int64_t rc = rc_vec[r];
+    TORCH_CHECK(sc >= 0 && rc >= 0, where, ": negative count at rank ", r);
+    const size_t scu = static_cast<size_t>(sc);
+    const size_t rcu = static_cast<size_t>(rc);
+    TORCH_CHECK(scu <= std::numeric_limits<size_t>::max() / esz &&
+                    rcu <= std::numeric_limits<size_t>::max() / esz,
+                where, ": count overflows byte size at rank ", r);
+    out_send_bytes[r] = scu * esz;
+    out_recv_bytes[r] = rcu * esz;
+  }
+}
+
+size_t sum_rank_bytes(const std::array<size_t, 8>& arr, uint32_t world_size, const char* where) {
+  size_t tot = 0u;
+  for (uint32_t r = 0u; r < world_size; ++r) {
+    TORCH_CHECK(arr[r] <= std::numeric_limits<size_t>::max() - tot,
+                where, ": cumulative byte count overflows size_t");
+    tot += arr[r];
+  }
+  return tot;
+}
+
 at::Tensor comm_all_gather_v_impl(
     grt_comm_t* h,
     int device_idx,
@@ -161,24 +219,18 @@ at::Tensor comm_all_gather_v_impl(
               where, ": contiguous tensors required");
   TORCH_CHECK(send.scalar_type() == recv.scalar_type(),
               where, ": send/recv dtype mismatch");
-  TORCH_CHECK(counts_in.size() == static_cast<size_t>(world_size),
-              where, ": counts length (", counts_in.size(), ") != world_size (", world_size, ")");
-  const auto [dt, mult] = to_comm_dtype_and_mult(send.scalar_type(), where);
-  std::array<size_t, 8> counts{};
-  int64_t total_elems = 0;
-  for (uint32_t r = 0u; r < world_size; ++r) {
-    TORCH_CHECK(counts_in[r] >= 0, where, ": negative count at rank ", r);
-    counts[r] = static_cast<size_t>(counts_in[r]) * mult;
-    total_elems += counts_in[r];
-  }
-  const grt_patch_slot_t slot = parse_slice_slot(slice_slot_opt);
-  if (slot.patch_id == 0u) {
-    TORCH_CHECK(send.numel() >= counts_in[rank],
-                where, ": send numel (", send.numel(), ") < counts[rank] (", counts_in[rank], ")");
-    TORCH_CHECK(recv.numel() >= total_elems,
-                where, ": recv numel (", recv.numel(), ") < sum(counts) (", total_elems, ")");
-  }
   grt_context_t* ctx = get_context(device_idx);
+  const grt_patch_slot_t slot = parse_slice_slot(slice_slot_opt);
+  const size_t esz = static_cast<size_t>(send.element_size());
+  std::array<size_t, 8> sb{}, rb{};
+  resolve_comm_v_bytes(ctx, slot, world_size, esz, &counts_in, nullptr, sb, rb, where);
+  const size_t req_send_bytes = sb[rank];
+  const size_t req_recv_bytes = sum_rank_bytes(rb, world_size, where);
+  // Uniform capacity contract for BOTH static counts and dynamic CommSlices PatchSlots.
+  TORCH_CHECK(tensor_nbytes(send) >= req_send_bytes,
+              where, ": send buffer (", tensor_nbytes(send), " B) < required (", req_send_bytes, " B)");
+  TORCH_CHECK(tensor_nbytes(recv) >= req_recv_bytes,
+              where, ": recv buffer (", tensor_nbytes(recv), " B) < required (", req_recv_bytes, " B)");
   const grt_addr_t s_addr =
       (send.numel() > 0) ? resolve_tensor_addr(device_idx, send) : grt_addr_t{0ull, 0ull, 0u, 0ll};
   const grt_addr_t r_addr =
@@ -194,8 +246,8 @@ at::Tensor comm_all_gather_v_impl(
   {
     py::gil_scoped_release nogil;
     rc = grt_comm_all_gather_v(h, ctx, s_addr, r_addr,
-                               slot.patch_id != 0u ? nullptr : counts.data(),
-                               dt, on_comm_stream ? 1u : 0u, slot);
+                               slot.patch_id != 0u ? nullptr : sb.data(),
+                               on_comm_stream ? 1u : 0u, slot);
   }
   check_grt(rc, where);
   return recv;
@@ -219,27 +271,21 @@ at::Tensor comm_reduce_scatter_v_impl(
               where, ": contiguous tensors required");
   TORCH_CHECK(send.scalar_type() == recv.scalar_type(),
               where, ": send/recv dtype mismatch");
-  TORCH_CHECK(recv_counts_in.size() == static_cast<size_t>(world_size),
-              where, ": recv_counts length (", recv_counts_in.size(), ") != world_size (", world_size, ")");
 
+  grt_context_t* ctx = get_context(device_idx);
   const grt_patch_slot_t slot = parse_slice_slot(slice_slot_opt);
   const at::ScalarType st = send.scalar_type();
+  const size_t esz = static_cast<size_t>(send.element_size());
   // Hardware In-NIC path: strictly BF16 SUM.
   if (st == at::kBFloat16 && red_op == c10d::ReduceOp::SUM) {
-    std::array<size_t, 8> rcounts{};
-    int64_t total_elems = 0;
-    for (uint32_t r = 0u; r < world_size; ++r) {
-      TORCH_CHECK(recv_counts_in[r] >= 0, where, ": negative count at rank ", r);
-      rcounts[r] = static_cast<size_t>(recv_counts_in[r]);
-      total_elems += recv_counts_in[r];
-    }
-    if (slot.patch_id == 0u) {
-      TORCH_CHECK(send.numel() >= total_elems,
-                  where, ": send numel (", send.numel(), ") < sum(recv_counts) (", total_elems, ")");
-      TORCH_CHECK(recv.numel() >= recv_counts_in[rank],
-                  where, ": recv numel (", recv.numel(), ") < recv_counts[rank] (", recv_counts_in[rank], ")");
-    }
-    grt_context_t* ctx = get_context(device_idx);
+    std::array<size_t, 8> sb{}, rb{};
+    resolve_comm_v_bytes(ctx, slot, world_size, esz, &recv_counts_in, nullptr, sb, rb, where);
+    const size_t req_send_bytes = sum_rank_bytes(sb, world_size, where);
+    const size_t req_recv_bytes = rb[rank];
+    TORCH_CHECK(tensor_nbytes(send) >= req_send_bytes,
+                where, ": send buffer (", tensor_nbytes(send), " B) < required (", req_send_bytes, " B)");
+    TORCH_CHECK(tensor_nbytes(recv) >= req_recv_bytes,
+                where, ": recv buffer (", tensor_nbytes(recv), " B) < required (", req_recv_bytes, " B)");
     const grt_addr_t s_addr =
         (send.numel() > 0) ? resolve_tensor_addr(device_idx, send) : grt_addr_t{0ull, 0ull, 0u, 0ll};
     const grt_addr_t r_addr =
@@ -256,7 +302,7 @@ at::Tensor comm_reduce_scatter_v_impl(
       py::gil_scoped_release nogil;
       rc = grt_comm_reduce_scatter_v_bf16_sum(
           h, ctx, s_addr, r_addr,
-          slot.patch_id != 0u ? nullptr : rcounts.data(),
+          slot.patch_id != 0u ? nullptr : rb.data(),
           on_comm_stream ? 1u : 0u, slot);
     }
     check_grt(rc, where);
@@ -274,22 +320,22 @@ at::Tensor comm_reduce_scatter_v_impl(
               "or INT32/INT64/FP32 SUM/MIN/MAX via explicit all_to_all_v + reduce_axis)");
   TORCH_CHECK(!on_comm_stream && slot.patch_id == 0u,
               where, ": explicit non-BF16 reduce_scatter_v plan requires Compute stream and static counts");
+  TORCH_CHECK(recv_counts_in.size() == static_cast<size_t>(world_size),
+              where, ": recv_counts length (", recv_counts_in.size(), ") != world_size (", world_size, ")");
 
-  const auto [dt, mult] = to_comm_dtype_and_mult(st, where);
-  std::array<size_t, 8> send_counts{};
-  std::array<size_t, 8> recv_counts{};
+  std::array<size_t, 8> send_bytes_arr{};
+  std::array<size_t, 8> recv_bytes_arr{};
   int64_t total_send = 0;
   const int64_t my_n = recv_counts_in[rank];
   for (uint32_t r = 0u; r < world_size; ++r) {
     TORCH_CHECK(recv_counts_in[r] >= 0, where, ": negative count at rank ", r);
-    send_counts[r] = static_cast<size_t>(recv_counts_in[r]) * mult;
-    recv_counts[r] = static_cast<size_t>(my_n) * mult;
+    send_bytes_arr[r] = static_cast<size_t>(recv_counts_in[r]) * esz;
+    recv_bytes_arr[r] = static_cast<size_t>(my_n) * esz;
     total_send += recv_counts_in[r];
   }
   TORCH_CHECK(send.numel() >= total_send, where, ": send buffer smaller than sum(recv_counts)");
   TORCH_CHECK(recv.numel() >= my_n, where, ": recv buffer smaller than recv_counts[rank]");
 
-  grt_context_t* ctx = get_context(device_idx);
   at::Tensor recv_all = at::empty({static_cast<int64_t>(world_size), my_n}, send.options());
   const grt_addr_t s_addr =
       (total_send > 0) ? resolve_tensor_addr(device_idx, send) : grt_addr_t{0ull, 0ull, 0u, 0ll};
@@ -302,8 +348,8 @@ at::Tensor comm_reduce_scatter_v_impl(
   int32_t rc = GRT_OK;
   {
     py::gil_scoped_release nogil;
-    rc = grt_comm_all_to_all_v(h, ctx, s_addr, ga, send_counts.data(), recv_counts.data(),
-                               dt, /*on_comm_stream=*/0u, grt_patch_slot_t{0ull, 0u, 0u});
+    rc = grt_comm_all_to_all_v(h, ctx, s_addr, ga, send_bytes_arr.data(), recv_bytes_arr.data(),
+                               /*on_comm_stream=*/0u, grt_patch_slot_t{0ull, 0u, 0u});
   }
   check_grt(rc, where);
   if (my_n > 0) {
@@ -317,7 +363,7 @@ at::Tensor comm_reduce_scatter_v_impl(
 at::Tensor comm_all_to_all_v_impl(
     grt_comm_t* h,
     int device_idx,
-    uint32_t /*rank*/,
+    uint32_t rank,
     uint32_t world_size,
     const at::Tensor& send,
     const at::Tensor& recv,
@@ -332,28 +378,19 @@ at::Tensor comm_all_to_all_v_impl(
               where, ": contiguous tensors required");
   TORCH_CHECK(send.scalar_type() == recv.scalar_type(),
               where, ": send/recv dtype mismatch");
-  TORCH_CHECK(send_counts_in.size() == static_cast<size_t>(world_size) &&
-                  recv_counts_in.size() == static_cast<size_t>(world_size),
-              where, ": send_counts/recv_counts length must equal world_size");
-  const auto [dt, mult] = to_comm_dtype_and_mult(send.scalar_type(), where);
-  std::array<size_t, 8> sc{}, rc_arr{};
-  int64_t tot_s = 0, tot_r = 0;
-  for (uint32_t r = 0u; r < world_size; ++r) {
-    TORCH_CHECK(send_counts_in[r] >= 0 && recv_counts_in[r] >= 0,
-                where, ": negative count at rank ", r);
-    sc[r] = static_cast<size_t>(send_counts_in[r]) * mult;
-    rc_arr[r] = static_cast<size_t>(recv_counts_in[r]) * mult;
-    tot_s += send_counts_in[r];
-    tot_r += recv_counts_in[r];
-  }
-  const grt_patch_slot_t slot = parse_slice_slot(slice_slot_opt);
-  if (slot.patch_id == 0u) {
-    TORCH_CHECK(send.numel() >= tot_s,
-                where, ": send numel (", send.numel(), ") < sum(send_counts) (", tot_s, ")");
-    TORCH_CHECK(recv.numel() >= tot_r,
-                where, ": recv numel (", recv.numel(), ") < sum(recv_counts) (", tot_r, ")");
-  }
   grt_context_t* ctx = get_context(device_idx);
+  const grt_patch_slot_t slot = parse_slice_slot(slice_slot_opt);
+  const size_t esz = static_cast<size_t>(send.element_size());
+  std::array<size_t, 8> sb{}, rb{};
+  resolve_comm_v_bytes(ctx, slot, world_size, esz, &send_counts_in, &recv_counts_in, sb, rb, where);
+  TORCH_CHECK(sb[rank] == rb[rank],
+              where, ": send_bytes[rank] (", sb[rank], ") != recv_bytes[rank] (", rb[rank], ")");
+  const size_t req_send_bytes = sum_rank_bytes(sb, world_size, where);
+  const size_t req_recv_bytes = sum_rank_bytes(rb, world_size, where);
+  TORCH_CHECK(tensor_nbytes(send) >= req_send_bytes,
+              where, ": send buffer (", tensor_nbytes(send), " B) < required (", req_send_bytes, " B)");
+  TORCH_CHECK(tensor_nbytes(recv) >= req_recv_bytes,
+              where, ": recv buffer (", tensor_nbytes(recv), " B) < required (", req_recv_bytes, " B)");
   const grt_addr_t s_addr =
       (send.numel() > 0) ? resolve_tensor_addr(device_idx, send) : grt_addr_t{0ull, 0ull, 0u, 0ll};
   const grt_addr_t r_addr =
@@ -369,9 +406,9 @@ at::Tensor comm_all_to_all_v_impl(
   {
     py::gil_scoped_release nogil;
     rc = grt_comm_all_to_all_v(h, ctx, s_addr, r_addr,
-                               slot.patch_id != 0u ? nullptr : sc.data(),
-                               slot.patch_id != 0u ? nullptr : rc_arr.data(),
-                               dt, on_comm_stream ? 1u : 0u, slot);
+                               slot.patch_id != 0u ? nullptr : sb.data(),
+                               slot.patch_id != 0u ? nullptr : rb.data(),
+                               on_comm_stream ? 1u : 0u, slot);
   }
   check_grt(rc, where);
   return recv;
@@ -863,10 +900,11 @@ class ProcessGroupGaudi final : public c10d::Backend {
     fork_comm_from_compute(ctx, comm, "ProcessGroupGaudi::allreduce(fork)");
     mark_block_deferred_free(state_->device_idx, sa.addr);
     mark_block_deferred_free(state_->device_idx, ga.addr);
-    std::array<size_t, 8> counts{};
-    for (int r = 0; r < size_; ++r) counts[static_cast<size_t>(r)] = static_cast<size_t>(n) * mult;
+    std::array<size_t, 8> byte_counts{};
+    const size_t t_bytes = tensor_nbytes(t);
+    for (int r = 0; r < size_; ++r) byte_counts[static_cast<size_t>(r)] = t_bytes;
     check_grt(
-        grt_comm_all_gather_v(comm, ctx, sa, ga, counts.data(), dt, /*on_comm_stream=*/1u,
+        grt_comm_all_gather_v(comm, ctx, sa, ga, byte_counts.data(), /*on_comm_stream=*/1u,
                               grt_patch_slot_t{0ull, 0u, 0u}),
         "ProcessGroupGaudi::allreduce(allgather_v)");
     const int dev = state_->device_idx;
@@ -1031,10 +1069,10 @@ class ProcessGroupGaudi final : public c10d::Backend {
       fork_comm_from_compute(ctx, comm, "ProcessGroupGaudi::reduce_scatter(fork)");
       mark_block_deferred_free(state_->device_idx, sa.addr);
       mark_block_deferred_free(state_->device_idx, ra.addr);
-      std::array<size_t, 8> rcounts{};
-      for (int r = 0; r < size_; ++r) rcounts[static_cast<size_t>(r)] = recv_count;
+      std::array<size_t, 8> rbytes{};
+      for (int r = 0; r < size_; ++r) rbytes[static_cast<size_t>(r)] = recv_count * 2u;
       check_grt(
-          grt_comm_reduce_scatter_v_bf16_sum(comm, ctx, sa, ra, rcounts.data(),
+          grt_comm_reduce_scatter_v_bf16_sum(comm, ctx, sa, ra, rbytes.data(),
                                              /*on_comm_stream=*/1u, grt_patch_slot_t{0ull, 0u, 0u}),
           "ProcessGroupGaudi::reduce_scatter(comm_stream)");
       return make_async_comm_work(comm, {outputBuffer}, {inputBuffer, outputBuffer},
@@ -1061,10 +1099,11 @@ class ProcessGroupGaudi final : public c10d::Backend {
     fork_comm_from_compute(ctx, comm, "ProcessGroupGaudi::reduce_scatter(fork)");
     mark_block_deferred_free(state_->device_idx, sa.addr);
     mark_block_deferred_free(state_->device_idx, ga.addr);
-    std::array<size_t, 8> counts{};
-    for (int r = 0; r < size_; ++r) counts[static_cast<size_t>(r)] = recv_count * mult;
+    std::array<size_t, 8> chunk_bytes{};
+    const size_t recv_shard_bytes = tensor_nbytes(outputBuffer);
+    for (int r = 0; r < size_; ++r) chunk_bytes[static_cast<size_t>(r)] = recv_shard_bytes;
     check_grt(
-        grt_comm_all_to_all_v(comm, ctx, sa, ga, counts.data(), counts.data(), dt,
+        grt_comm_all_to_all_v(comm, ctx, sa, ga, chunk_bytes.data(), chunk_bytes.data(),
                               /*on_comm_stream=*/1u, grt_patch_slot_t{0ull, 0u, 0u}),
         "ProcessGroupGaudi::reduce_scatter(all_to_all_v)");
     const int dev = state_->device_idx;
@@ -1127,10 +1166,10 @@ class ProcessGroupGaudi final : public c10d::Backend {
     fork_comm_from_compute(ctx, comm, "ProcessGroupGaudi::allgather(fork)");
     mark_block_deferred_free(state_->device_idx, sa.addr);
     mark_block_deferred_free(state_->device_idx, ra.addr);
-    std::array<size_t, 8> counts{};
-    for (int r = 0; r < size_; ++r) counts[static_cast<size_t>(r)] = send_count;
+    std::array<size_t, 8> byte_counts{};
+    for (int r = 0; r < size_; ++r) byte_counts[static_cast<size_t>(r)] = self_bytes;
     check_grt(
-        grt_comm_all_gather_v(comm, ctx, sa, ra, counts.data(), dt, /*on_comm_stream=*/1u,
+        grt_comm_all_gather_v(comm, ctx, sa, ra, byte_counts.data(), /*on_comm_stream=*/1u,
                               grt_patch_slot_t{0ull, 0u, 0u}),
         "ProcessGroupGaudi::allgather(comm_stream)");
     return make_async_comm_work(comm, {outputBuffer}, {inputBuffer, outputBuffer},
@@ -1212,18 +1251,18 @@ class ProcessGroupGaudi final : public c10d::Backend {
     // with 0 local bytes MUST still participate in lockstep SHM exchange + Phase 0 RTR!
     grt_comm_t* comm = require_comm();
     ScopedProfScope prof_guard(ctx, "comm::alltoall_v", GRT_PROF_COMM, 0u, 0u, tensor_nbytes(inputBuffer));
-    const auto [dt, mult] = to_comm_dtype_and_mult(inputBuffer.scalar_type(), "ProcessGroupGaudi::alltoall");
-    std::array<size_t, 8> sc{}, rc_arr{};
+    const size_t esz = static_cast<size_t>(inputBuffer.element_size());
+    std::array<size_t, 8> sb{}, rb{};
     int64_t self_s_row_off = 0, self_r_row_off = 0;
     for (int r = 0; r < size_; ++r) {
       if (r < rank_) {
         self_s_row_off += in_rows[static_cast<size_t>(r)];
         self_r_row_off += out_rows[static_cast<size_t>(r)];
       }
-      sc[static_cast<size_t>(r)] =
-          static_cast<size_t>(in_rows[static_cast<size_t>(r)] * in_row_elems) * mult;
-      rc_arr[static_cast<size_t>(r)] =
-          static_cast<size_t>(out_rows[static_cast<size_t>(r)] * out_row_elems) * mult;
+      sb[static_cast<size_t>(r)] =
+          static_cast<size_t>(in_rows[static_cast<size_t>(r)] * in_row_elems) * esz;
+      rb[static_cast<size_t>(r)] =
+          static_cast<size_t>(out_rows[static_cast<size_t>(r)] * out_row_elems) * esz;
     }
     const grt_addr_t sa = (inputBuffer.numel() > 0)
                               ? resolve_tensor_addr(state_->device_idx, inputBuffer)
@@ -1235,7 +1274,7 @@ class ProcessGroupGaudi final : public c10d::Backend {
       if (sa.addr != 0ull && sa.patch_id == 0u) pin_addr_for_capture(state_->device_idx, sa.addr);
       if (ra.addr != 0ull && ra.patch_id == 0u) pin_addr_for_capture(state_->device_idx, ra.addr);
       check_grt(
-          grt_comm_all_to_all_v(comm, ctx, sa, ra, sc.data(), rc_arr.data(), dt,
+          grt_comm_all_to_all_v(comm, ctx, sa, ra, sb.data(), rb.data(),
                                 /*on_comm_stream=*/0u, grt_patch_slot_t{0ull, 0u, 0u}),
           "ProcessGroupGaudi::alltoall_v");
       return make_work(ctx, capturing, {outputBuffer}, c10d::OpType::ALLTOALL_BASE);
@@ -1252,7 +1291,7 @@ class ProcessGroupGaudi final : public c10d::Backend {
     if (sa.addr != 0ull) mark_block_deferred_free(state_->device_idx, sa.addr);
     if (ra.addr != 0ull) mark_block_deferred_free(state_->device_idx, ra.addr);
     check_grt(
-        grt_comm_all_to_all_v(comm, ctx, sa, ra, sc.data(), rc_arr.data(), dt,
+        grt_comm_all_to_all_v(comm, ctx, sa, ra, sb.data(), rb.data(),
                               /*on_comm_stream=*/1u, grt_patch_slot_t{0ull, 0u, 0u}),
         "ProcessGroupGaudi::alltoall_v(comm_stream)");
     return make_async_comm_work(comm, {outputBuffer}, {inputBuffer, outputBuffer},

@@ -559,27 +559,27 @@ PYBIND11_MODULE(_C, m) {
 
   m.def("capture_param_comm_slices", [](int dev,
                                         uint32_t world_size,
-                                        const std::vector<int64_t>& max_send_counts,
-                                        const std::optional<std::vector<int64_t>>& max_recv_counts_opt)
+                                        const std::vector<int64_t>& max_send_bytes,
+                                        const std::optional<std::vector<int64_t>>& max_recv_bytes_opt)
         -> std::tuple<uint64_t, uint32_t> {
     const int d = resolve_dev(dev);
     TORCH_CHECK(world_size >= 2u && world_size <= 8u,
                 "capture_param_comm_slices: world_size must be in [2, 8]");
-    TORCH_CHECK(max_send_counts.size() == static_cast<size_t>(world_size),
-                "capture_param_comm_slices: max_send_counts length != world_size");
+    TORCH_CHECK(max_send_bytes.size() == static_cast<size_t>(world_size),
+                "capture_param_comm_slices: max_send_bytes length != world_size");
     std::array<size_t, 8> ms{}, mr{};
     for (uint32_t r = 0u; r < world_size; ++r) {
-      TORCH_CHECK(max_send_counts[r] >= 0, "capture_param_comm_slices: negative max_send_count");
-      ms[r] = static_cast<size_t>(max_send_counts[r]);
+      TORCH_CHECK(max_send_bytes[r] >= 0, "capture_param_comm_slices: negative max_send_bytes");
+      ms[r] = static_cast<size_t>(max_send_bytes[r]);
     }
     const size_t* mr_ptr = nullptr;
-    if (max_recv_counts_opt.has_value()) {
-      TORCH_CHECK(max_recv_counts_opt->size() == static_cast<size_t>(world_size),
-                  "capture_param_comm_slices: max_recv_counts length != world_size");
+    if (max_recv_bytes_opt.has_value()) {
+      TORCH_CHECK(max_recv_bytes_opt->size() == static_cast<size_t>(world_size),
+                  "capture_param_comm_slices: max_recv_bytes length != world_size");
       for (uint32_t r = 0u; r < world_size; ++r) {
-        TORCH_CHECK((*max_recv_counts_opt)[r] >= 0,
-                    "capture_param_comm_slices: negative max_recv_count");
-        mr[r] = static_cast<size_t>((*max_recv_counts_opt)[r]);
+        TORCH_CHECK((*max_recv_bytes_opt)[r] >= 0,
+                    "capture_param_comm_slices: negative max_recv_bytes");
+        mr[r] = static_cast<size_t>((*max_recv_bytes_opt)[r]);
       }
       mr_ptr = mr.data();
     }
@@ -587,8 +587,8 @@ PYBIND11_MODULE(_C, m) {
     check_grt(grt_capture_param_comm_slices(get_context(d), world_size, ms.data(), mr_ptr, &slot),
               "grt_capture_param_comm_slices");
     return {slot.graph_id, slot.patch_id};
-  }, py::arg("device"), py::arg("world_size"), py::arg("max_send_counts"),
-     py::arg("max_recv_counts") = py::none());
+  }, py::arg("device"), py::arg("world_size"), py::arg("max_send_bytes"),
+     py::arg("max_recv_bytes") = py::none());
 
   m.def("capture_end", [](int dev) -> uint64_t {
     const int d = resolve_dev(dev);
@@ -647,32 +647,32 @@ PYBIND11_MODULE(_C, m) {
 
   m.def("graph_set_comm_slices", [](uint64_t g_ptr,
                                     std::tuple<uint64_t, uint32_t> slot_tup,
-                                    const std::vector<int64_t>& send_counts,
-                                    const std::optional<std::vector<int64_t>>& recv_counts_opt) {
+                                    const std::vector<int64_t>& send_bytes,
+                                    const std::optional<std::vector<int64_t>>& recv_bytes_opt) {
     TORCH_CHECK(g_ptr != 0ull, "graph_set_comm_slices: null graph");
-    TORCH_CHECK(send_counts.size() >= 2u && send_counts.size() <= 8u,
-                "graph_set_comm_slices: send_counts length must be in [2, 8]");
-    std::array<size_t, 8> sc{}, rc_arr{};
-    for (size_t r = 0u; r < send_counts.size(); ++r) {
-      TORCH_CHECK(send_counts[r] >= 0, "graph_set_comm_slices: negative send_count");
-      sc[r] = static_cast<size_t>(send_counts[r]);
+    TORCH_CHECK(send_bytes.size() >= 2u && send_bytes.size() <= 8u,
+                "graph_set_comm_slices: send_bytes length must be in [2, 8]");
+    std::array<size_t, 8> sb{}, rb{};
+    for (size_t r = 0u; r < send_bytes.size(); ++r) {
+      TORCH_CHECK(send_bytes[r] >= 0, "graph_set_comm_slices: negative send_bytes");
+      sb[r] = static_cast<size_t>(send_bytes[r]);
     }
-    const size_t* rc_ptr = nullptr;
-    if (recv_counts_opt.has_value()) {
-      TORCH_CHECK(recv_counts_opt->size() == send_counts.size(),
-                  "graph_set_comm_slices: recv_counts length mismatch");
-      for (size_t r = 0u; r < recv_counts_opt->size(); ++r) {
-        TORCH_CHECK((*recv_counts_opt)[r] >= 0, "graph_set_comm_slices: negative recv_count");
-        rc_arr[r] = static_cast<size_t>((*recv_counts_opt)[r]);
+    const size_t* rb_ptr = nullptr;
+    if (recv_bytes_opt.has_value()) {
+      TORCH_CHECK(recv_bytes_opt->size() == send_bytes.size(),
+                  "graph_set_comm_slices: recv_bytes length mismatch");
+      for (size_t r = 0u; r < recv_bytes_opt->size(); ++r) {
+        TORCH_CHECK((*recv_bytes_opt)[r] >= 0, "graph_set_comm_slices: negative recv_bytes");
+        rb[r] = static_cast<size_t>((*recv_bytes_opt)[r]);
       }
-      rc_ptr = rc_arr.data();
+      rb_ptr = rb.data();
     }
     const grt_patch_slot_t slot{std::get<0>(slot_tup), std::get<1>(slot_tup), 0u};
     check_grt(grt_graph_set_comm_slices(
-                  reinterpret_cast<grt_graph_t*>(g_ptr), slot, sc.data(), rc_ptr),
+                  reinterpret_cast<grt_graph_t*>(g_ptr), slot, sb.data(), rb_ptr),
               "grt_graph_set_comm_slices");
-  }, py::arg("graph_handle"), py::arg("slot"), py::arg("send_counts"),
-     py::arg("recv_counts") = py::none());
+  }, py::arg("graph_handle"), py::arg("slot"), py::arg("send_bytes"),
+     py::arg("recv_bytes") = py::none());
 
   m.def("graph_launch", [](int dev, uint64_t g_ptr) {
     TORCH_CHECK(g_ptr != 0ull, "graph_launch: null graph");

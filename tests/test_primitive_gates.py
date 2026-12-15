@@ -475,8 +475,8 @@ def test_graph_pool_handle_shared_memory_reuse_gate(module):
     )
 
 
-def test_b20_slice_copy_dynamic_correctness_and_perf():
-    dev = _dev()
+def test_b20_slice_copy_dynamic_correctness_and_perf(module):
+    dev = f"gaudi:{module}"
 
     def _ref(dst, src, off, sz, offset_src):
         out = dst.clone()
@@ -519,17 +519,17 @@ def test_b20_slice_copy_dynamic_correctness_and_perf():
                     )
 
     # Real-size capture & bandwidth check: 1024x5120 BF16 (~10 MB read + 10 MB write = 20 MB)
-    src_big = torch.randn((1024, 5120), dtype=torch.bfloat16, device=dev)
+    src_big = torch.randn((1024, 5120), dtype=torch.bfloat16).to(dev)
     dst_big = torch.zeros((1024, 5120), dtype=torch.bfloat16, device=dev)
-    off_big = torch.tensor([128], device=dev, dtype=torch.int64)
-    sz_big = torch.tensor([512], device=dev, dtype=torch.int64)
-    us = _bench_us(lambda: torch.ops.gaudi.slice_copy_dynamic_(dst_big, src_big, off_big, sz_big, True))
+    off_big = torch.tensor([128], dtype=torch.int64).to(dev)
+    sz_big = torch.tensor([512], dtype=torch.int64).to(dev)
+    us = _bench_us(module, lambda: torch.ops.gaudi.slice_copy_dynamic_(dst_big, src_big, off_big, sz_big, True))
     bw_gbs = (2.0 * 512 * 5120 * 2) / (us * 1e3)
     assert bw_gbs >= 100.0, f"slice_copy_dynamic bandwidth too low: {bw_gbs:.1f} GB/s ({us:.2f} us)"
 
 
-def test_b20_scan_last_dim_and_cumprod_cumsum():
-    dev = _dev()
+def test_b20_scan_last_dim_and_cumprod_cumsum(module):
+    dev = f"gaudi:{module}"
 
     # Exact int64 cumsum (verifying >32-bit values are NOT truncated!) and cumprod
     x_i64 = torch.tensor([[1 << 33, 1 << 33, 7, -5, 1 << 32]], dtype=torch.int64)
@@ -569,12 +569,12 @@ def test_b20_scan_last_dim_and_cumprod_cumsum():
     assert torch.equal(out_excl.cpu(), ref_excl)
 
     x_long_g = x_long.to(dev)
-    us_128k = _bench_us(lambda: torch.ops.gaudi.scan_last_dim_out(x_long_g, 0, False, out_long))
+    us_128k = _bench_us(module, lambda: torch.ops.gaudi.scan_last_dim_out(x_long_g, 0, False, out_long))
     assert us_128k < 500.0, f"1x131072 scan_last_dim too slow: {us_128k:.2f} us"
 
 
-def test_b20_reduce_axis_correctness_and_perf():
-    dev = _dev()
+def test_b20_reduce_axis_correctness_and_perf(module):
+    dev = f"gaudi:{module}"
 
     # Non-last axis (comm reduction shape [8, 65536]) & last axis ([1, 131072], [37, 259])
     for dt in (torch.float32, torch.bfloat16, torch.int32, torch.int64):
@@ -614,17 +614,20 @@ def test_b20_reduce_axis_correctness_and_perf():
         assert torch.isnan(got[0]) and got[1] == (2.0 if op == 1 else 5.0)
 
     # 2-stage SRAM last-axis 1x131072 BF16 + 1-stage comm [8, 65536] INT64 perf gates
-    x_comm = torch.randint(-100, 100, (8, 65536), dtype=torch.int64, device=dev)
+    x_comm = torch.randint(-100, 100, (8, 65536), dtype=torch.int64).to(dev)
     o_comm = torch.empty((65536,), dtype=torch.int64, device=dev)
-    us_comm = _bench_us(lambda: torch.ops.gaudi.reduce_axis_out(x_comm, 0, 0, o_comm))
+    us_comm = _bench_us(module, lambda: torch.ops.gaudi.reduce_axis_out(x_comm, 0, 0, o_comm))
     bw_comm = (9.0 * 65536 * 8) / (us_comm * 1e3)
     assert bw_comm >= 100.0, f"reduce_axis comm bandwidth too low: {bw_comm:.1f} GB/s ({us_comm:.2f} us)"
 
-    x_128k = torch.randn((1, 131072), dtype=torch.bfloat16, device=dev)
+    x_128k_cpu = torch.randn((1, 131072), dtype=torch.bfloat16)
+    x_128k = x_128k_cpu.to(dev)
     o_128k = torch.empty((1,), dtype=torch.bfloat16, device=dev)
     torch.ops.gaudi.reduce_axis_out(x_128k, 1, 0, o_128k)
-    torch.testing.assert_close(o_128k.cpu(), x_128k.cpu().sum(dim=1), rtol=2e-2, atol=1e-1)
-    us_128k = _bench_us(lambda: torch.ops.gaudi.reduce_axis_out(x_128k, 1, 0, o_128k))
+    torch.testing.assert_close(
+        o_128k.cpu(), x_128k_cpu.float().sum(dim=1).to(torch.bfloat16), rtol=1e-2, atol=1e-2
+    )
+    us_128k = _bench_us(module, lambda: torch.ops.gaudi.reduce_axis_out(x_128k, 1, 0, o_128k))
     assert us_128k < 300.0, f"1x131072 reduce_axis too slow: {us_128k:.2f} us"
 
 

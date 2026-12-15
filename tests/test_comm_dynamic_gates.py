@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Multi-card silicon gate for variable-length collectives and byte-unit CommSlices PatchSlots.
+
+Covers:
+  - Static and dynamic-slot AllGatherV across 1B/2B/4B/8B dtypes (uint8, bfloat16, int32,
+    float32, int64) including [512, 512], [0, 256], [128, 0], [0, 0] and 20x alternating replays;
+  - Dynamic-slot AllToAllV across int64 and bfloat16 with zero-byte edges;
+  - Dynamic-slot ReduceScatterV (hardware BF16 SUM) with 0/non-0 splits;
+  - Fail-fast contract rejections: undersized send/recv tensor on dynamic slot, dtype mismatch
+    between slot and tensor, out-of-bounds hot update, and odd-byte update on BF16 ReduceScatterV.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from typing import List
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+
+def _select_modules() -> List[int]:
+    raw = os.environ.get("GAUDI_TEST_MODULES")
+    if not raw:
+        pytest.skip("set GAUDI_TEST_MODULES (e.g. '4,5') for multi-card comm silicon gate")
+    mods = [int(x.strip()) for x in raw.split(",") if x.strip()]
+    if len(mods) < 2:
+        pytest.skip("GAUDI_TEST_MODULES requires at least 2 free Gaudi module IDs")
+    return mods[:2]
+
+
+def _make_pattern(rank: int, n: int, dt: torch.dtype, salt: int) -> torch.Tensor:
+    if n == 0:
+        return torch.empty((0,), dtype=dt)
+    if dt == torch.int64:
+        # Include non-zero high 32-bit words so any 32-bit truncation or half-copy fails loudly.
+        base = (int(rank + 1) << 40) + (int(salt + 1) << 33)
+        return torch.arange(n, dtype=torch.int64) + base
+    if dt == torch.int32:
+        base = (rank + 1) * 100000 + salt * 1000
+        return torch.arange(n, dtype=torch.int32) + base
+    if dt == torch.uint8:
+        return ((torch.arange(n, dtype=torch.int64) + rank * 37 + salt * 13) % 251).to(torch.uint8)
+    vals = torch.arange(n, dtype=torch.float32) * 0.25 + float((rank + 1) * 10 + salt)
+    return vals.to(dt)
+
+
+def _worker_dynamic_comm_gate(rank: int, mods: List[int], port: int) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = "2"
+
+    import torch_gaudirt  # noqa: F401
+
+    mod_id = mods[rank]
+    torch.gaudi.set_device(mod_id)
+    dev = torch.device(f"gaudi:{mod_id}")
+    dist.init_process_group(backend="gaudi", rank=rank, world_size=2)
+    be = dist.group.WORLD._get_backend(dev)
+
+    max_n = 512
+    patterns = [
+        [512, 512],
+        [0, 256],
+        [128, 0],
+        [0, 0],
+        [37, 211],
+        [512, 0],
+        [0, 512],
+        [1, 1],
+    ]
+
+    # 1. Static + Dynamic AllGatherV across 1B/2B/4B/8B widths
+    for dt in (torch.uint8, torch.bfloat16, torch.int32, torch.float32, torch.int64):
+        send_buf = torch.empty((max_n,), dtype=dt, device=dev)
+        recv_buf = torch.empty((max_n * 2,), dtype=dt, device=dev)
+
+        # Static path check ([512, 512] and [0, 256])
+        for pat_idx, pat in enumerate(([512, 512], [0, 256], [128, 0])):
+            if pat[rank] > 0:
+                send_buf[: pat[rank]].copy_(_make_pattern(rank, pat[rank], dt, pat_idx).to(dev))
+            recv_buf.fill_(0)
+            be.all_gather_v(send_buf, recv_buf, pat, False, None)
+            torch.gaudi.synchronize(mod_id)
+            got = recv_buf[: sum(pat)].cpu()
+            exp = torch.cat([_make_pattern(r, pat[r], dt, pat_idx) for r in range(2)])
+            assert torch.equal(got, exp), f"static AGv mismatch dt={dt} pat={pat} rank={rank}"
+
+        # Dynamic CommSlices PatchSlot path: 20x alternating replays including 0-byte rounds
+        with torch.gaudi.graph(mod_id) as g_ag:
+            slot = g_ag.mark_comm_slices(2, [max_n, max_n], dtype=dt)
+            be.all_gather_v(send_buf, recv_buf, [max_n, max_n], False, slot._raw)
+
+        for it in range(20):
+            pat = patterns[it % len(patterns)]
+            if pat[rank] > 0:
+                send_buf[: pat[rank]].copy_(_make_pattern(rank, pat[rank], dt, it).to(dev))
+            sentinel = 77 if dt in (torch.uint8, torch.int32, torch.int64) else 7.0
+            recv_buf.fill_(sentinel)
+            g_ag.set_comm_slices(slot, pat)
+            g_ag.replay()
+            torch.gaudi.synchronize(mod_id)
+            tot = sum(pat)
+            got_all = recv_buf.cpu()
+            if tot > 0:
+                exp = torch.cat([_make_pattern(r, pat[r], dt, it) for r in range(2)])
+                assert torch.equal(got_all[:tot], exp), (
+                    f"dynamic AGv mismatch dt={dt} it={it} pat={pat} rank={rank}"
+                )
+            else:
+                assert torch.equal(got_all, torch.full_like(got_all, sentinel)), (
+                    f"dynamic AGv 0-byte corrupted output dt={dt} it={it} rank={rank}"
+                )
+        g_ag.close()
+
+    # 2. Dynamic INT64 AllToAllV with asymmetric & zero-byte splits
+    a2a_send = torch.empty((max_n * 2,), dtype=torch.int64, device=dev)
+    a2a_recv = torch.empty((max_n * 2,), dtype=torch.int64, device=dev)
+    with torch.gaudi.graph(mod_id) as g_a2a:
+        slot_a2a = g_a2a.mark_comm_slices(2, [max_n, max_n], [max_n, max_n], dtype=torch.int64)
+        be.all_to_all_v(a2a_send, a2a_recv, [max_n, max_n], [max_n, max_n], False, slot_a2a._raw)
+
+    # Matrix M[src][dst] = elements sent from src to dst
+    a2a_mats = [
+        [[128, 256], [64, 192]],
+        [[0, 300], [0, 0]],
+        [[0, 0], [0, 0]],
+        [[512, 0], [512, 256]],
+    ]
+    for it, mat in enumerate(a2a_mats):
+        s_cnt = mat[rank]
+        r_cnt = [mat[0][rank], mat[1][rank]]
+        s_chunks = [
+            torch.arange(s_cnt[dst], dtype=torch.int64) + ((rank + 1) << 40) + ((dst + 1) << 36) + (it << 20)
+            for dst in range(2)
+        ]
+        if sum(s_cnt) > 0:
+            a2a_send[: sum(s_cnt)].copy_(torch.cat(s_chunks).to(dev))
+        a2a_recv.fill_(-9)
+        g_a2a.set_comm_slices(slot_a2a, s_cnt, r_cnt)
+        g_a2a.replay()
+        torch.gaudi.synchronize(mod_id)
+        if sum(r_cnt) > 0:
+            exp_chunks = [
+                torch.arange(r_cnt[src], dtype=torch.int64) + ((src + 1) << 40) + ((rank + 1) << 36) + (it << 20)
+                for src in range(2)
+            ]
+            assert torch.equal(a2a_recv[: sum(r_cnt)].cpu(), torch.cat(exp_chunks)), (
+                f"dynamic INT64 A2Av mismatch it={it} rank={rank}"
+            )
+    g_a2a.close()
+
+    # 3. Dynamic BF16 SUM ReduceScatterV (including 0-length splits and odd-byte rejection)
+    rs_send = torch.empty((max_n * 2,), dtype=torch.bfloat16, device=dev)
+    rs_recv = torch.empty((max_n,), dtype=torch.bfloat16, device=dev)
+    with torch.gaudi.graph(mod_id) as g_rs:
+        slot_rs = g_rs.mark_comm_slices(2, [max_n, max_n], dtype=torch.bfloat16)
+        be.reduce_scatter_v(rs_send, rs_recv, [max_n, max_n], "sum", False, slot_rs._raw)
+
+    for pat in ([256, 256], [0, 128], [128, 0], [0, 0], [512, 64]):
+        rs_send.fill_(float(rank + 1))
+        rs_recv.fill_(-5.0)
+        g_rs.set_comm_slices(slot_rs, pat)
+        g_rs.replay()
+        torch.gaudi.synchronize(mod_id)
+        if pat[rank] > 0:
+            exp_rs = torch.full((pat[rank],), 3.0, dtype=torch.bfloat16)
+            assert torch.equal(rs_recv[: pat[rank]].cpu(), exp_rs), (
+                f"dynamic BF16 RSv mismatch pat={pat} rank={rank}"
+            )
+    g_rs.close()
+
+    # 4. Fail-fast negative contracts (undersized buffer, dtype mismatch, odd-byte RSv, OOB update)
+    if rank == 0:
+        # 4a. Undersized recv buffer rejected during dynamic-slot capture!
+        small_send = torch.empty((512,), dtype=torch.int64, device=dev)
+        small_recv = torch.empty((512,), dtype=torch.int64, device=dev)  # needs 1024 int64s!
+        threw_cap = False
+        try:
+            with torch.gaudi.graph(mod_id) as g_bad:
+                s_bad = g_bad.mark_comm_slices(2, [512, 512], dtype=torch.int64)
+                be.all_gather_v(small_send, small_recv, [512, 512], False, s_bad._raw)
+        except RuntimeError:
+            threw_cap = True
+        assert threw_cap, "dynamic CommSlices capture must reject undersized recv buffer"
+
+        # 4b. Unaligned max_bytes for INT64 (e.g. uint8 slot with 4 bytes bound to int64) rejected!
+        threw_align = False
+        try:
+            with torch.gaudi.graph(mod_id) as g_align:
+                s_u8 = g_align.mark_comm_slices(2, [4, 4], dtype=torch.uint8)
+                be.all_gather_v(small_send, small_recv, [4, 4], False, s_u8._raw)
+        except RuntimeError:
+            threw_align = True
+        assert threw_align, "dynamic CommSlices capture must reject unaligned byte bounds for INT64"
+
+        # 4c. Odd byte update on BF16 ReduceScatterV rejected by GaudiRT unit_bytes=2 contract!
+        bf_s = torch.empty((16,), dtype=torch.bfloat16, device=dev)
+        bf_r = torch.empty((8,), dtype=torch.bfloat16, device=dev)
+        with torch.gaudi.graph(mod_id) as g_unit:
+            s_raw = g_unit.mark_comm_slices(2, [16, 16], dtype=torch.uint8)
+            be.reduce_scatter_v(bf_s, bf_r, [8, 8], "sum", False, s_raw._raw)
+        threw_odd = False
+        try:
+            g_unit.set_comm_slices(s_raw, [3, 4])
+        except ValueError:
+            threw_odd = True
+        g_unit.close()
+        assert threw_odd, "set_comm_slices must reject odd byte counts on BF16 ReduceScatterV"
+
+    # Clean hardware barrier before process exit (avoids TCPStore teardown race).
+    be.all_reduce_bf16(torch.ones(16, dtype=torch.bfloat16, device=dev), None, False)
+    torch.gaudi.synchronize(mod_id)
+    time.sleep(0.2)
+
+
+def test_dynamic_comm_slice_byte_contract_silicon():
+    mods = _select_modules()
+    port = int(os.environ.get("GAUDI_TEST_COMM_PORT", "29671"))
+    mp.spawn(_worker_dynamic_comm_gate, args=(mods, port), nprocs=2, join=True)

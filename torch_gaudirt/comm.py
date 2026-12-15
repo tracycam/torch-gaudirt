@@ -218,6 +218,23 @@ class GaudiComm:
         """Dtype-agnostic Broadcast from `root` rank into `tensor` on all ranks."""
         return self._require_handle().broadcast(tensor, int(root), bool(on_comm_stream))
 
+    @staticmethod
+    def _unwrap_slice_slot(slice_slot: Any, tensor: torch.Tensor, where: str) -> Any:
+        if slice_slot is None:
+            return None
+        if hasattr(slice_slot, "_raw"):
+            if getattr(slice_slot, "kind", None) != "comm_slices":
+                raise TypeError(
+                    f"{where}: expected 'comm_slices' PatchSlotHandle, got {getattr(slice_slot, 'kind', None)!r}"
+                )
+            slot_dtype = getattr(slice_slot, "dtype", None)
+            if slot_dtype is not None and slot_dtype != tensor.dtype:
+                raise TypeError(
+                    f"{where}: CommSlices slot dtype ({slot_dtype}) != tensor dtype ({tensor.dtype})"
+                )
+            return slice_slot._raw
+        return slice_slot
+
     def all_gather_v(
         self,
         send: torch.Tensor,
@@ -228,7 +245,7 @@ class GaudiComm:
         slice_slot: Any = None,
     ) -> torch.Tensor:
         """Descriptor-driven variable-length AllGatherV (zero max-size padding)."""
-        raw_slot = slice_slot._raw if slice_slot is not None and hasattr(slice_slot, "_raw") else slice_slot
+        raw_slot = self._unwrap_slice_slot(slice_slot, send, "GaudiComm.all_gather_v")
         return self._require_handle().all_gather_v(
             send, recv, [int(v) for v in counts], bool(on_comm_stream), raw_slot
         )
@@ -244,7 +261,7 @@ class GaudiComm:
         slice_slot: Any = None,
     ) -> torch.Tensor:
         """Descriptor-driven variable-length ReduceScatterV (BF16 SUM in-NIC; INT32/INT64/FP32 via explicit plan)."""
-        raw_slot = slice_slot._raw if slice_slot is not None and hasattr(slice_slot, "_raw") else slice_slot
+        raw_slot = self._unwrap_slice_slot(slice_slot, send, "GaudiComm.reduce_scatter_v")
         return self._require_handle().reduce_scatter_v(
             send, recv, [int(v) for v in recv_counts], str(reduce_op), bool(on_comm_stream), raw_slot
         )
@@ -260,7 +277,7 @@ class GaudiComm:
         slice_slot: Any = None,
     ) -> torch.Tensor:
         """Descriptor-driven variable-length AllToAllV (zero max-size padding, supports 0-byte edges)."""
-        raw_slot = slice_slot._raw if slice_slot is not None and hasattr(slice_slot, "_raw") else slice_slot
+        raw_slot = self._unwrap_slice_slot(slice_slot, send, "GaudiComm.all_to_all_v")
         return self._require_handle().all_to_all_v(
             send,
             recv,

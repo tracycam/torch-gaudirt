@@ -572,20 +572,28 @@ def test_b21_dynamic_graph_slots_and_var_comm(monkeypatch):
 
     a = torch.empty((16,), dtype=torch.bfloat16)
     b = torch.empty((16,), dtype=torch.bfloat16)
+    a_i64 = torch.empty((16,), dtype=torch.int64)
+    b_i64 = torch.empty((16,), dtype=torch.int64)
     with torch.gaudi.Comm(0, 4, lambda x: x * 4, device=0) as comm:
         with torch.gaudi.graph(device=0) as g:
             s_srf = g.mark_srf(42)
             s_edma = g.mark_edma_bytes(32)
             g.edma_copy_dynamic(b, a, s_edma)
-            s_comm = g.mark_comm_slices(4, [4, 4, 4, 4])
+            s_comm = g.mark_comm_slices(4, [4, 4, 4, 4], dtype=torch.bfloat16)
+            s_comm_i64 = g.mark_comm_slices(4, [4, 4, 4, 4], dtype=torch.int64)
             comm.all_gather_v(a, b, [4, 4, 4, 4], slice_slot=s_comm)
+            comm.all_gather_v(a_i64, b_i64, [4, 4, 4, 4], slice_slot=s_comm_i64)
             comm.reduce_scatter_v(b, a, [4, 4, 4, 4], reduce_op="sum", slice_slot=s_comm)
             comm.all_to_all_v(a, b, [4, 0, 0, 0], [4, 0, 0, 0], on_comm_stream=True, slice_slot=s_comm)
+            # Dtype mismatch between CommSlices slot and tensor rejected fail-fast
+            with pytest.raises(TypeError):
+                comm.all_gather_v(a_i64, b_i64, [4, 4, 4, 4], slice_slot=s_comm)
 
-        # Hot-patch including zero-byte / empty-edge updates!
+        # Hot-patch including zero-byte / empty-edge updates in exact bytes!
         g.set_srf(s_srf, 7)
         g.set_edma_bytes(s_edma, 0)
         g.set_comm_slices(s_comm, [4, 0, 0, 0])
+        g.set_comm_slices(s_comm_i64, [4, 0, 2, 0])
         g.replay()
 
         # Type mismatches rejected fail-fast
@@ -595,9 +603,12 @@ def test_b21_dynamic_graph_slots_and_var_comm(monkeypatch):
             g.set_comm_slices(s_edma, [0, 0, 0, 0])
         g.close()
 
+    assert ("param_slices", 0, 4, [8, 8, 8, 8], None) in calls
+    assert ("param_slices", 0, 4, [32, 32, 32, 32], None) in calls
     assert ("set_srf", 77, (11, 1), 7) in calls
     assert ("set_edma", 77, (11, 2), 0) in calls
-    assert ("set_slices", 77, (11, 3), [4, 0, 0, 0], None) in calls
+    assert ("set_slices", 77, (11, 3), [8, 0, 0, 0], None) in calls
+    assert ("set_slices", 77, (11, 3), [32, 0, 16, 0], None) in calls
     assert ("ag_v", [4, 4, 4, 4], False, (11, 3)) in calls
     assert ("rs_v", [4, 4, 4, 4], "sum", False, (11, 3)) in calls
     assert ("a2a_v", [4, 0, 0, 0], [4, 0, 0, 0], True, (11, 3)) in calls

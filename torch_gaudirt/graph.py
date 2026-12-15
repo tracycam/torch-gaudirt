@@ -40,6 +40,8 @@ class PatchSlotHandle:
     kind: str
     max_bytes: int = 0
     world_size: int = 0
+    dtype: Optional[torch.dtype] = None
+    elem_bytes: int = 1
 
 
 class GaudiGraph:
@@ -130,15 +132,33 @@ class GaudiGraph:
         world_size: int,
         max_send_counts: Sequence[int],
         max_recv_counts: Optional[Sequence[int]] = None,
+        *,
+        dtype: torch.dtype,
     ) -> PatchSlotHandle:
-        """Declare a hot-patchable variable-length collective slice slot during capture."""
+        """Declare a hot-patchable variable-length collective slice slot during capture.
+
+        `dtype` is mandatory and binds the element width once so `max_*_counts` and all
+        subsequent `set_comm_slices()` updates convert deterministically to byte lengths.
+        Use `dtype=torch.uint8` for raw byte-addressed slices.
+        """
         if not self._capturing:
             raise RuntimeError("mark_comm_slices() must be called inside `with torch.gaudi.graph() as g:`")
+        if not isinstance(dtype, torch.dtype):
+            raise TypeError(f"mark_comm_slices: dtype must be a torch.dtype, got {dtype!r}")
+        esz = int(dtype.itemsize)
+        if esz <= 0:
+            raise ValueError(f"mark_comm_slices: unsupported dtype {dtype!r}")
         ws = int(world_size)
-        ms = [int(v) for v in max_send_counts]
-        mr = [int(v) for v in max_recv_counts] if max_recv_counts is not None else None
-        raw = _C.capture_param_comm_slices(self._device_idx, ws, ms, mr)
-        return PatchSlotHandle(_raw=(int(raw[0]), int(raw[1])), kind="comm_slices", world_size=ws)
+        ms_bytes = [int(v) * esz for v in max_send_counts]
+        mr_bytes = [int(v) * esz for v in max_recv_counts] if max_recv_counts is not None else None
+        raw = _C.capture_param_comm_slices(self._device_idx, ws, ms_bytes, mr_bytes)
+        return PatchSlotHandle(
+            _raw=(int(raw[0]), int(raw[1])),
+            kind="comm_slices",
+            world_size=ws,
+            dtype=dtype,
+            elem_bytes=esz,
+        )
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if not self._capturing:
@@ -182,9 +202,10 @@ class GaudiGraph:
             raise RuntimeError("GaudiGraph is not compiled or has been closed")
         if slot.kind != "comm_slices":
             raise TypeError(f"set_comm_slices: expected 'comm_slices' slot, got {slot.kind!r}")
-        sc = [int(v) for v in send_counts]
-        rc = [int(v) for v in recv_counts] if recv_counts is not None else None
-        _C.graph_set_comm_slices(self._handle, slot._raw, sc, rc)
+        esz = int(slot.elem_bytes)
+        sb = [int(v) * esz for v in send_counts]
+        rb = [int(v) * esz for v in recv_counts] if recv_counts is not None else None
+        _C.graph_set_comm_slices(self._handle, slot._raw, sb, rb)
 
     def replay(self) -> None:
         if self._handle == 0:
