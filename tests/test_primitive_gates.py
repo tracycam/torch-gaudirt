@@ -867,6 +867,59 @@ def test_p1_paged_score_short_circuit_and_mme_gate(module):
     assert us_mme < 1200.0, f"MME-tiled 16x16384 too slow: {us_mme:.2f} us"
 
 
+def test_p02_profiler_indirect_table_and_moe_hbm_unknown(module):
+    """Verify quantized_embedding_gather and Phase-2 FP8 MoE dequant mark full tables DynamicUnknown."""
+    import json
+    import torch_gaudirt.profiler as gprof
+
+    dev = f"gaudi:{module}"
+
+    # 1. quantized_embedding_gather with large 64K-row table (16 MiB) gathering 4 rows
+    w = torch.zeros((65536, 128), dtype=torch.bfloat16, device=dev)
+    idx = torch.tensor([0, 10, 100, 1000], dtype=torch.int64, device=dev)
+    out = torch.empty((4, 128), dtype=torch.bfloat16, device=dev)
+    gprof.enable(reset_stats=True)
+    torch.ops.gaudi.quantized_embedding_gather_out(w, None, idx, out, 65536, 128, 0, "bf16")
+    torch.gaudi.synchronize(module)
+    raw_emb = json.loads(gprof.export_json())
+    gprof.disable()
+    hbm_emb = raw_emb["roofline"]["hbm"]
+    assert hbm_emb["accounting_complete"] is False
+    assert hbm_emb["unknown_dispatches"] >= 1
+    assert hbm_emb["achieved_gbps"] is None
+    assert hbm_emb["necessary_bytes"] < 100_000, f"Full table leaked into known HBM: {hbm_emb}"
+
+    # 2. BlockFP8 MoE routed experts (Phase 2 weight dequant) with 16 experts, 4 tokens
+    T, H, I, E, K = 4, 256, 256, 16, 2
+    x = torch.randn((T, H), dtype=torch.bfloat16).to(dev)
+    ids = torch.zeros((T, K), dtype=torch.int32, device=dev)
+    ids[:, 1] = 1
+    wts = torch.full((T, K), 0.5, dtype=torch.float32, device=dev)
+    w13 = torch.zeros((E, 2 * I, H), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+    w13_sc = torch.ones((E, (2 * I) // 128, H // 128), dtype=torch.float32, device=dev)
+    w2 = torch.zeros((E, H, I), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+    w2_sc = torch.ones((E, H // 128, I // 128), dtype=torch.float32, device=dev)
+    out_moe = torch.empty((T, H), dtype=torch.bfloat16, device=dev)
+    gprof.enable(reset_stats=True)
+    torch.ops.gaudi.moe_routed_experts_out(
+        x, ids, wts, w13, w2, out_moe, w13_sc, w2_sc, None,
+        E, 0, E, "block_fp8_128", "silu", "auto", 0, 0.0,
+    )
+    torch.gaudi.synchronize(module)
+    raw_moe = json.loads(gprof.export_json())
+    gprof.disable()
+    hbm_moe = raw_moe["roofline"]["hbm"]
+    assert hbm_moe["accounting_complete"] is False
+    assert hbm_moe["unknown_dispatches"] >= 1
+    assert hbm_moe["achieved_gbps"] is None
+    assert hbm_moe["peak_util_pct"] is None
+    # Full bank across 16 experts is 16*(512*256 + 256*256) = 3 MiB per launch;
+    # known HBM bytes must NOT count the 16-expert weight bank repeatedly.
+    full_bank_bytes = E * (2 * I * H + H * I)
+    assert hbm_moe["necessary_bytes"] < full_bank_bytes * 2, f"MoE bank leaked into known HBM: {hbm_moe}"
+
+
+
 
 
 
