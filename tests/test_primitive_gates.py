@@ -1320,6 +1320,49 @@ def test_d3_repeat_interleave_zero_sync_and_graph_gate(module):
     torch.testing.assert_close(vals_desc.cpu(), tied_cpu[idx_desc.cpu()])
 
 
+def test_d3_kv_gather_rows_roundtrip_gate(module):
+    """Verify storage-orthogonal kv_gather_rows_out across BF16 / FP8_143 / MXFP4, zero-len, and OOB sentinels."""
+    dev = f"gaudi:{module}"
+    torch.manual_seed(42)
+    max_slots = 64
+    for head_dim in (128, 512):
+        src_cpu = (torch.randn((12, head_dim), dtype=torch.float32) * 1.5).to(torch.bfloat16)
+        write_slots_cpu = torch.tensor([5, 0, 17, 63, 12, 33, 2, 41, 8, 55, 19, 27], dtype=torch.int32)
+        read_slots_cpu = torch.tensor([17, -1, 5, 64, 63, 27, 0, 12], dtype=torch.int32)
+        src_d = src_cpu.to(dev)
+        wslots_d = write_slots_cpu.to(dev)
+        rslots_d = read_slots_cpu.to(dev)
+
+        for fmt, data_dtype, data_dim, rtol in (
+            ("bf16", torch.bfloat16, head_dim, 0.0),
+            ("fp8_143", torch.float8_e4m3fn, head_dim, 0.12),
+            ("mxfp4", torch.uint8, head_dim // 2, 0.35),
+        ):
+            pool = torch.zeros((max_slots, data_dim), dtype=data_dtype, device=dev)
+            sc = None if fmt == "bf16" else torch.zeros((max_slots, head_dim // 32), dtype=torch.uint8, device=dev)
+            out = torch.empty((read_slots_cpu.numel(), head_dim), dtype=torch.bfloat16, device=dev)
+            empty_slots = torch.empty((0,), dtype=torch.int32, device=dev)
+            empty_out = torch.empty((0, head_dim), dtype=torch.bfloat16, device=dev)
+            with torch.gaudi.forbid_sync():
+                torch.ops.gaudi.kv_store_rows_(src_d, wslots_d, pool, sc, fmt)
+                torch.ops.gaudi.kv_gather_rows_out(pool, sc, rslots_d, out, fmt)
+                torch.ops.gaudi.kv_gather_rows_out(pool, sc, empty_slots, empty_out, fmt)
+            torch.gaudi.synchronize(module)
+
+            got = out.cpu().float()
+            assert torch.all(got[1] == 0.0) and torch.all(got[3] == 0.0)
+            slot_to_src = {int(s): i for i, s in enumerate(write_slots_cpu.tolist())}
+            for out_i, s in enumerate(read_slots_cpu.tolist()):
+                if s in slot_to_src:
+                    ref_row = src_cpu[slot_to_src[s]].float()
+                    if fmt == "bf16":
+                        assert torch.equal(out.cpu()[out_i], src_cpu[slot_to_src[s]])
+                    else:
+                        rel_l2 = torch.linalg.norm(got[out_i] - ref_row) / (torch.linalg.norm(ref_row) + 1e-6)
+                        assert float(rel_l2) < rtol, f"{fmt} D={head_dim} rel_l2={float(rel_l2):.4f}"
+
+
+
 
 
 

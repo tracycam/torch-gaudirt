@@ -1313,6 +1313,53 @@ void kv_store_rows_impl(const at::Tensor& src, const at::Tensor& slots,
   track_op(ctx, {{sa, tensor_nbytes(src)}, {la, tensor_nbytes(slots)}}, writes);
 }
 
+at::Tensor& kv_gather_rows_out_impl(const at::Tensor& src_data,
+                                    const std::optional<at::Tensor>& src_scale_opt,
+                                    const at::Tensor& slots,
+                                    at::Tensor& dst,
+                                    const std::string& kv_format) {
+  const int dev = require_gaudi_device(src_data, "kv_gather_rows_out src_data");
+  require_gaudi_device(slots, "kv_gather_rows_out slots", dev);
+  require_gaudi_device(dst, "kv_gather_rows_out dst", dev);
+  const auto fmt = parse_kv_format(kv_format, "gaudi::kv_gather_rows_out");
+  TORCH_CHECK(src_data.dim() == 2,
+              "gaudi::kv_gather_rows_out: src_data must be 2D [max_slots, D_stored]");
+  TORCH_CHECK(slots.dim() == 1 && slots.is_contiguous() && slots.scalar_type() == at::kInt,
+              "gaudi::kv_gather_rows_out: slots must be contiguous 1D [T] INT32");
+  TORCH_CHECK(dst.dim() == 2 && dst.is_contiguous() && dst.scalar_type() == at::kBFloat16,
+              "gaudi::kv_gather_rows_out: dst must be contiguous 2D [T, D] BF16");
+  const uint32_t nnz = static_cast<uint32_t>(dst.size(0));
+  TORCH_CHECK(static_cast<uint32_t>(slots.size(0)) == nnz,
+              "gaudi::kv_gather_rows_out: slots length mismatch");
+  const uint32_t head_dim = static_cast<uint32_t>(dst.size(1));
+  validate_kv_storage(src_data, src_scale_opt, fmt, head_dim, dev,
+                      "gaudi::kv_gather_rows_out", "src_data");
+  const uint64_t max_slots64 = static_cast<uint64_t>(src_data.size(0));
+  TORCH_CHECK(max_slots64 <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::kv_gather_rows_out: max_slots exceeds INT32_MAX");
+  if (nnz == 0u) return dst;
+
+  ScopedContext ctx(dev);
+  const grt_addr_t sa = resolve_tensor_addr(dev, src_data);
+  const grt_addr_t la = resolve_tensor_addr(dev, slots);
+  const grt_addr_t da = resolve_tensor_addr(dev, dst);
+  grt_addr_t ssa{};
+  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
+  if (has_sc) ssa = resolve_tensor_addr(dev, *src_scale_opt);
+
+  gaudirt::ops::kv_gather_rows(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(sa),
+      has_sc ? gaudirt::capi::to_addr_ref(ssa) : gaudirt::AddrRef{},
+      gaudirt::capi::to_addr_ref(la), gaudirt::capi::to_addr_ref(da),
+      nnz, head_dim, static_cast<uint32_t>(max_slots64), fmt);
+
+  std::vector<TensorSpan> reads = {{sa, tensor_nbytes(src_data)}, {la, tensor_nbytes(slots)}};
+  if (has_sc) reads.push_back({ssa, tensor_nbytes(*src_scale_opt)});
+  track_op(ctx, reads, {{da, tensor_nbytes(dst)}});
+  return dst;
+}
+
 void kv_store_inplace_impl(const at::Tensor& key, const at::Tensor& value,
                            const at::Tensor& slots,
                            at::Tensor& k_cache, at::Tensor& v_cache,
@@ -3901,6 +3948,11 @@ at::Tensor& moe_routed_experts_out_meta(
 }
 void kv_store_rows_meta(const at::Tensor&, const at::Tensor&, at::Tensor&,
                         const std::optional<at::Tensor>&, const std::string&) {}
+at::Tensor& kv_gather_rows_out_meta(const at::Tensor&, const std::optional<at::Tensor>&,
+                                    const at::Tensor&, at::Tensor& dst,
+                                    const std::string&) {
+  return dst;
+}
 void kv_store_inplace_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                            at::Tensor&, at::Tensor&, const std::string&, bool,
                            const std::string&, const std::optional<at::Tensor>&,
@@ -4133,6 +4185,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("moe_router_topk_out(Tensor logits, Tensor(w!) out_weights, Tensor(i!) out_ids, int top_k, Tensor? correction_bias=None, str scoring_mode='softmax', bool renormalize=True, float routed_scale=1.0) -> (Tensor, Tensor)");
   m.def("moe_routed_experts_out(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor w13, Tensor w2, Tensor(o!) out, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? hbm_workspace=None, int num_experts=0, int local_begin=0, int local_experts=0, str quant_mode='bf16', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, float clamp_limit=0.0) -> Tensor(o!)");
   m.def("kv_store_rows_(Tensor src, Tensor slots, Tensor(d!) dst_data, Tensor(s!)? dst_scale=None, str kv_format='bf16') -> ()");
+  m.def("kv_gather_rows_out(Tensor src_data, Tensor? src_scale, Tensor slots, Tensor(o!) dst, str kv_format='bf16') -> Tensor(o!)");
   m.def("kv_store_inplace_(Tensor key, Tensor value, Tensor slots, Tensor(k!) k_cache, Tensor(v!) v_cache, str kv_layout='nhd', bool logical_slots=False, str kv_format='bf16', Tensor(ks!)? k_scale_cache=None, Tensor(vs!)? v_scale_cache=None) -> ()");
   m.def("paged_attention_dynamic_out(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_tables, Tensor seq_lens, Tensor(o!) out, int kv_bucket_len=0, str kv_layout='nhd', bool causal=True, int window_left=-1, float softcap=0.0, float? sm_scale=None, int tile_q=0, int tile_k=0, bool derive_q_start=True, int q_start_offset=0, str kv_format='bf16', Tensor? k_scale_cache=None, Tensor? v_scale_cache=None) -> Tensor(o!)");
   m.def("embedding_out(Tensor weight, Tensor indices, Tensor(o!) out) -> Tensor(o!)");
@@ -4195,6 +4248,7 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("moe_router_topk_out", TORCH_FN(moe_router_topk_out_impl));
   m.impl("moe_routed_experts_out", TORCH_FN(moe_routed_experts_out_impl));
   m.impl("kv_store_rows_", TORCH_FN(kv_store_rows_impl));
+  m.impl("kv_gather_rows_out", TORCH_FN(kv_gather_rows_out_impl));
   m.impl("kv_store_inplace_", TORCH_FN(kv_store_inplace_impl));
   m.impl("paged_attention_dynamic_out", TORCH_FN(paged_attention_dynamic_out_impl));
   m.impl("embedding_out", TORCH_FN(embedding_out_impl));
@@ -4257,6 +4311,7 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("moe_router_topk_out", TORCH_FN(moe_router_topk_out_meta));
   m.impl("moe_routed_experts_out", TORCH_FN(moe_routed_experts_out_meta));
   m.impl("kv_store_rows_", TORCH_FN(kv_store_rows_meta));
+  m.impl("kv_gather_rows_out", TORCH_FN(kv_gather_rows_out_meta));
   m.impl("kv_store_inplace_", TORCH_FN(kv_store_inplace_meta));
   m.impl("paged_attention_dynamic_out", TORCH_FN(paged_attention_dynamic_out_meta));
   m.impl("embedding_out", TORCH_FN(embedding_out_meta));
