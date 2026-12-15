@@ -41,5 +41,13 @@
 | B2.0 桥接层清债与流式原语 1:1 绑定 | 暴露 `torch.ops.gaudi.slice_copy_dynamic_out`、`scan_last_dim` 与 `reduce_axis`；**删除** `gaudi_aten_ops.cpp` 中 `gaudi_cumprod_out` 的 `O(log L)` 循环与 `gaudi_comm.cpp` 中 `_reduce_scatter_base` 的 `P-1` 次逐切片归约循环；Mod 4 `test_primitive_gates.py` 固化零主机同步、真实尺寸延迟与有效带宽门禁（允许必要多阶段硬件 SOB） | [x] | c45e08a、1bf702e、ee95bbc | 3 个流式原语 1:1 绑定与桥接层循环删除完成；修复 `tests/test_primitive_gates.py` 3 项脚手架错误及 128K BF16 累加参考，Mod 1 硅片门禁全绿 |
 | B2.1 参数化图热修补、`ProcessGroupGaudi` 真 SOB `async_op` 与 `torch.gaudi.Comm` 变长原语 | `torch.gaudi.Graph` 暴露参数槽位热修补（统一字节单位与双阶段容量校验，覆盖 `BF16/FP32/INT32/INT64` 与 `0`/非`0` 交替回放门禁）；`ProcessGroupGaudi` 严格守标准 `c10d` 契约，即时执行与图捕获统一承担本地分片复制、跨流硬件 Fork-Join 与缓冲生命周期，`Work` 提交即独立推进并保证 `isCompleted()` 完备 | [x] | e99a12e、ee95bbc、18d7ee0 | `Graph.mark_comm_slices(dtype=...)` 入口一次转字节并统一静态/动态 `resolve_comm_v_bytes()` 容量校验，根治 8 字节宽度少传一半；废除 `GaudiWork::post_join_fn_` 延迟提交修复 `INT32 SUM` `isCompleted()`；即时执行与图捕获统一在 `ProcessGroupGaudi` 完成 Self-Copy 与硬件 SOB Fork-Join；主机 6/6、ELF 边界 1/1、Mod 4–5 2 卡 `test_comm_dynamic_gates.py` 全过 |
 | B2.3 可组合分页流式打分、动态块选择与 MME 对照绑定 | 1:1 绑定 `gather_strided_2d_out`、`paged_weighted_score_topk_out`（可选 `out_topk_vals` 与设备侧短路参数）与 `row_topk_dynamic_out` | [x] | 8bce644、7fbfdf8 | 完成 1:1 自定义算子绑定与 Meta 推导；主机 6/6 与 Mod 1 `test_primitive_gates.py` 22/22（含短路、动态长度 Top-K 与有界 MME 路径对拍）全过 |
-| B2.4 FP8 KV 加载 dtype 绑定 | 透传 `FP8_143` KV 在线解包 dtype 参数（**待用户审批后启动**） | [ ] | — | P0/P1 收口闭环完成，待审批后启动 |
 | C2 轻量 FX → VLIW 融合前端与 `complex64` | 将纯 elementwise / row-reduce 子图自动下沉到 `PointwiseBuilder` / `RowReduceBuilder`，补齐 `complex64` 实虚视图 | [ ] | — | 规划中 |
+
+## Phase D：通信薄桥收敛、谓词与低比特/采样绑定
+
+| 步骤编号与内容 | 预期目标与判据 | 完成情况 | Commit ID | 实际效果（实测数据与代价） |
+| :--- | :--- | :---: | :---: | :--- |
+| D0.1 砍除通信双栈、64 KiB 阈值与 `int64` 拆分残留 | 收敛 `gaudi_comm.cpp` 消除 `TorchGaudiCommHandle`/`ProcessGroupGaudi` 重复编排；定长集体通信切纯字节契约并删 `to_comm_dtype_and_mult`；删桥接层 `65536u` 阈值；打通 `CommSliceSlot` + `*_v_async` 异步重叠正交组合并补 2 卡门禁 | [ ] | — | 待执行 |
+| D0.2 零同步调试门禁与 Phase 0 基线合入 | 暴露 `torch.gaudi.forbid_sync()` 调试守卫，全量主/真机门禁全绿后合入 `main` | [ ] | — | 待执行 |
+| D1.1-D1.2 绑定精简分页索引、硬件谓词与纯写 FP32 归约 | 1:1 绑定拆除伪通用参数后的正交分页索引原语及 L1 确定性 FP32 归约/RDMA 窗口预取，补齐主机 Meta 与真机门禁 | [ ] | — | 待执行 |
+| D2.1-D2.3 绑定低比特 KV、双引擎 MoE 与设备侧融合采样 | 1:1 透传 `FP8_143`/`MXFP4` KV dtype、双引擎 MoE 与 Radix Top-K/Top-P 采样原语，补齐主机 Meta 与真机门禁 | [ ] | — | 待执行 |
