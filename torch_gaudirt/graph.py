@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import torch
 
@@ -30,6 +30,16 @@ class GraphSlot:
     shape: Tuple[int, ...]
     dtype: torch.dtype
     nbytes: int
+
+
+@dataclass(frozen=True)
+class PatchSlotHandle:
+    """Opaque handle for a hot-patchable scalar/length/slice slot (`srf`, `edma_bytes`, `comm_slices`)."""
+
+    _raw: Tuple[int, int]
+    kind: str
+    max_bytes: int = 0
+    world_size: int = 0
 
 
 class GaudiGraph:
@@ -90,6 +100,46 @@ class GaudiGraph:
             nbytes=int(proto.numel() * proto.element_size()),
         )
 
+    def mark_srf(self, initial_val: int = 0) -> PatchSlotHandle:
+        """Declare a hot-patchable 32-bit TPC scalar register parameter during capture."""
+        if not self._capturing:
+            raise RuntimeError("mark_srf() must be called inside `with torch.gaudi.graph() as g:`")
+        raw = _C.capture_param_srf(self._device_idx, int(initial_val))
+        return PatchSlotHandle(_raw=(int(raw[0]), int(raw[1])), kind="srf")
+
+    def mark_edma_bytes(self, max_bytes: int) -> PatchSlotHandle:
+        """Declare a hot-patchable EDMA linear transfer byte length slot in [0, max_bytes]."""
+        if not self._capturing:
+            raise RuntimeError("mark_edma_bytes() must be called inside `with torch.gaudi.graph() as g:`")
+        mb = int(max_bytes)
+        raw = _C.capture_param_edma_bytes(self._device_idx, mb)
+        return PatchSlotHandle(_raw=(int(raw[0]), int(raw[1])), kind="edma_bytes", max_bytes=mb)
+
+    def edma_copy_dynamic(
+        self, dst: torch.Tensor, src: torch.Tensor, bytes_slot: PatchSlotHandle
+    ) -> None:
+        """Record a dynamic-length EDMA linear copy bound to `bytes_slot` (supports 0 bytes)."""
+        if not self._capturing:
+            raise RuntimeError("edma_copy_dynamic() must be called inside `with torch.gaudi.graph() as g:`")
+        if bytes_slot.kind != "edma_bytes":
+            raise TypeError(f"edma_copy_dynamic: expected 'edma_bytes' slot, got {bytes_slot.kind!r}")
+        _C.capture_edma_copy_dynamic(self._device_idx, dst, src, bytes_slot._raw, bytes_slot.max_bytes)
+
+    def mark_comm_slices(
+        self,
+        world_size: int,
+        max_send_counts: Sequence[int],
+        max_recv_counts: Optional[Sequence[int]] = None,
+    ) -> PatchSlotHandle:
+        """Declare a hot-patchable variable-length collective slice slot during capture."""
+        if not self._capturing:
+            raise RuntimeError("mark_comm_slices() must be called inside `with torch.gaudi.graph() as g:`")
+        ws = int(world_size)
+        ms = [int(v) for v in max_send_counts]
+        mr = [int(v) for v in max_recv_counts] if max_recv_counts is not None else None
+        raw = _C.capture_param_comm_slices(self._device_idx, ws, ms, mr)
+        return PatchSlotHandle(_raw=(int(raw[0]), int(raw[1])), kind="comm_slices", world_size=ws)
+
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if not self._capturing:
             return
@@ -107,6 +157,34 @@ class GaudiGraph:
         if self._handle == 0:
             raise RuntimeError("GaudiGraph is not compiled or has been closed")
         _C.graph_set_tensor(self._handle, slot._raw, tensor)
+
+    def set_srf(self, slot: PatchSlotHandle, value: int) -> None:
+        if self._handle == 0:
+            raise RuntimeError("GaudiGraph is not compiled or has been closed")
+        if slot.kind != "srf":
+            raise TypeError(f"set_srf: expected 'srf' slot, got {slot.kind!r}")
+        _C.graph_set_srf(self._handle, slot._raw, int(value))
+
+    def set_edma_bytes(self, slot: PatchSlotHandle, actual_bytes: int) -> None:
+        if self._handle == 0:
+            raise RuntimeError("GaudiGraph is not compiled or has been closed")
+        if slot.kind != "edma_bytes":
+            raise TypeError(f"set_edma_bytes: expected 'edma_bytes' slot, got {slot.kind!r}")
+        _C.graph_set_edma_bytes(self._handle, slot._raw, int(actual_bytes))
+
+    def set_comm_slices(
+        self,
+        slot: PatchSlotHandle,
+        send_counts: Sequence[int],
+        recv_counts: Optional[Sequence[int]] = None,
+    ) -> None:
+        if self._handle == 0:
+            raise RuntimeError("GaudiGraph is not compiled or has been closed")
+        if slot.kind != "comm_slices":
+            raise TypeError(f"set_comm_slices: expected 'comm_slices' slot, got {slot.kind!r}")
+        sc = [int(v) for v in send_counts]
+        rc = [int(v) for v in recv_counts] if recv_counts is not None else None
+        _C.graph_set_comm_slices(self._handle, slot._raw, sc, rc)
 
     def replay(self) -> None:
         if self._handle == 0:

@@ -472,3 +472,113 @@ def test_b20_streaming_meta_ops():
     r_red = torch.ops.gaudi.reduce_axis_out(rx, 0, 0, ro)
     assert r_red.shape == ro.shape and r_red.dtype == ro.dtype
 
+
+def test_b21_dynamic_graph_slots_and_var_comm(monkeypatch):
+    """Pure-host verification of B2.1 EdmaBytes/CommSlices/SRF PatchSlots and *_v collectives."""
+    calls = []
+
+    class StubCommV:
+        def __init__(self, dev: int, rank: int, ws: int, _oob_fn):
+            self.device = dev
+            self.rank = rank
+            self.world_size = ws
+
+        def all_gather_v(self, send, recv, counts, on_comm_stream, slice_slot):
+            calls.append(("ag_v", list(counts), bool(on_comm_stream), slice_slot))
+            return recv
+
+        def reduce_scatter_v(self, send, recv, recv_counts, reduce_op, on_comm_stream, slice_slot):
+            calls.append(("rs_v", list(recv_counts), reduce_op, bool(on_comm_stream), slice_slot))
+            return recv
+
+        def all_to_all_v(self, send, recv, send_counts, recv_counts, on_comm_stream, slice_slot):
+            calls.append(("a2a_v", list(send_counts), list(recv_counts), bool(on_comm_stream), slice_slot))
+            return recv
+
+        def close(self):
+            pass
+
+    class StubCV:
+        def current_device(self) -> int:
+            return 0
+
+        def capture_begin(self, dev: int, pool_id: int = 0) -> None:
+            calls.append(("cap_begin", dev, pool_id))
+
+        def capture_param_srf(self, dev: int, val: int):
+            calls.append(("param_srf", dev, val))
+            return (11, 1)
+
+        def capture_param_edma_bytes(self, dev: int, max_bytes: int):
+            calls.append(("param_edma", dev, max_bytes))
+            return (11, 2)
+
+        def capture_edma_copy_dynamic(self, dev: int, dst, src, raw, max_bytes: int):
+            calls.append(("edma_dyn", dev, raw, max_bytes))
+
+        def capture_param_comm_slices(self, dev: int, ws: int, ms, mr):
+            calls.append(("param_slices", dev, ws, list(ms), list(mr) if mr is not None else None))
+            return (11, 3)
+
+        def capture_end(self, dev: int) -> int:
+            return 77
+
+        def capture_abort(self, dev: int) -> None:
+            pass
+
+        def graph_set_srf(self, gh: int, raw, val: int) -> None:
+            calls.append(("set_srf", gh, raw, val))
+
+        def graph_set_edma_bytes(self, gh: int, raw, actual: int) -> None:
+            calls.append(("set_edma", gh, raw, actual))
+
+        def graph_set_comm_slices(self, gh: int, raw, sc, rc) -> None:
+            calls.append(("set_slices", gh, raw, list(sc), list(rc) if rc is not None else None))
+
+        def graph_launch(self, dev: int, gh: int) -> None:
+            calls.append(("launch", dev, gh))
+
+        def graph_destroy(self, gh: int) -> None:
+            pass
+
+        def comm_create(self, dev: int, rank: int, ws: int, oob_fn):
+            return StubCommV(dev, rank, ws, oob_fn)
+
+    stub = StubCV()
+    monkeypatch.setattr(graph_mod, "_C", stub)
+    monkeypatch.setattr(comm_mod, "_C", stub)
+    monkeypatch.setattr(dev_mod, "_C", stub)
+
+    a = torch.empty((16,), dtype=torch.bfloat16)
+    b = torch.empty((16,), dtype=torch.bfloat16)
+    with torch.gaudi.Comm(0, 4, lambda x: x * 4, device=0) as comm:
+        with torch.gaudi.graph(device=0) as g:
+            s_srf = g.mark_srf(42)
+            s_edma = g.mark_edma_bytes(32)
+            g.edma_copy_dynamic(b, a, s_edma)
+            s_comm = g.mark_comm_slices(4, [4, 4, 4, 4])
+            comm.all_gather_v(a, b, [4, 4, 4, 4], slice_slot=s_comm)
+            comm.reduce_scatter_v(b, a, [4, 4, 4, 4], reduce_op="sum", slice_slot=s_comm)
+            comm.all_to_all_v(a, b, [4, 0, 0, 0], [4, 0, 0, 0], on_comm_stream=True, slice_slot=s_comm)
+
+        # Hot-patch including zero-byte / empty-edge updates!
+        g.set_srf(s_srf, 7)
+        g.set_edma_bytes(s_edma, 0)
+        g.set_comm_slices(s_comm, [4, 0, 0, 0])
+        g.replay()
+
+        # Type mismatches rejected fail-fast
+        with pytest.raises(TypeError):
+            g.set_edma_bytes(s_srf, 0)
+        with pytest.raises(TypeError):
+            g.set_comm_slices(s_edma, [0, 0, 0, 0])
+        g.close()
+
+    assert ("set_srf", 77, (11, 1), 7) in calls
+    assert ("set_edma", 77, (11, 2), 0) in calls
+    assert ("set_slices", 77, (11, 3), [4, 0, 0, 0], None) in calls
+    assert ("ag_v", [4, 4, 4, 4], False, (11, 3)) in calls
+    assert ("rs_v", [4, 4, 4, 4], "sum", False, (11, 3)) in calls
+    assert ("a2a_v", [4, 0, 0, 0], [4, 0, 0, 0], True, (11, 3)) in calls
+
+

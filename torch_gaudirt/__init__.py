@@ -49,7 +49,7 @@ from .comm import (  # noqa: E402
     register_comm_buffer,
     unregister_comm_buffer,
 )
-from .graph import GaudiGraph, GraphSlot, GraphStats  # noqa: E402
+from .graph import GaudiGraph, GraphSlot, GraphStats, PatchSlotHandle  # noqa: E402
 from . import ops  # noqa: E402
 from . import profiler  # noqa: E402
 
@@ -126,6 +126,7 @@ __all__ = [
     "GaudiGraph",
     "GraphSlot",
     "GraphStats",
+    "PatchSlotHandle",
     "Stream",
     "borrow_grt_context",
     "context_id",

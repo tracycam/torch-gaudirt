@@ -518,6 +518,78 @@ PYBIND11_MODULE(_C, m) {
     return {p.addr, p.graph_id, p.patch_id, p.patch_offset};
   }, py::arg("device"), py::arg("proto"));
 
+  m.def("capture_param_srf", [](int dev, uint32_t initial_val) -> std::tuple<uint64_t, uint32_t> {
+    const int d = resolve_dev(dev);
+    grt_patch_slot_t slot{};
+    check_grt(grt_capture_param_srf(get_context(d), initial_val, &slot), "grt_capture_param_srf");
+    return {slot.graph_id, slot.patch_id};
+  }, py::arg("device"), py::arg("initial_val") = 0u);
+
+  m.def("capture_param_edma_bytes", [](int dev, size_t max_bytes) -> std::tuple<uint64_t, uint32_t> {
+    const int d = resolve_dev(dev);
+    grt_patch_slot_t slot{};
+    check_grt(grt_capture_param_edma_bytes(get_context(d), max_bytes, &slot),
+              "grt_capture_param_edma_bytes");
+    return {slot.graph_id, slot.patch_id};
+  }, py::arg("device"), py::arg("max_bytes"));
+
+  m.def("capture_edma_copy_dynamic", [](int dev,
+                                        const at::Tensor& dst,
+                                        const at::Tensor& src,
+                                        std::tuple<uint64_t, uint32_t> slot_tup,
+                                        size_t max_bytes) {
+    const int d = resolve_dev(dev);
+    require_gaudi_device(dst, "capture_edma_copy_dynamic dst", d);
+    require_gaudi_device(src, "capture_edma_copy_dynamic src", d);
+    TORCH_CHECK(dst.is_contiguous() && src.is_contiguous(),
+                "capture_edma_copy_dynamic: dst and src must be contiguous");
+    TORCH_CHECK(tensor_nbytes(dst) >= max_bytes && tensor_nbytes(src) >= max_bytes,
+                "capture_edma_copy_dynamic: tensor byte capacity < max_bytes");
+    grt_context_t* ctx = get_context(d);
+    const grt_addr_t da = resolve_tensor_addr(d, dst);
+    const grt_addr_t sa = resolve_tensor_addr(d, src);
+    if (grt_context_is_capturing(ctx) == 1) {
+      if (da.patch_id == 0u) pin_addr_for_capture(d, da.addr);
+      if (sa.patch_id == 0u) pin_addr_for_capture(d, sa.addr);
+    }
+    const grt_patch_slot_t slot{std::get<0>(slot_tup), std::get<1>(slot_tup), 0u};
+    check_grt(grt_capture_edma_copy_dynamic(ctx, da, sa, slot, max_bytes),
+              "grt_capture_edma_copy_dynamic");
+  }, py::arg("device"), py::arg("dst"), py::arg("src"), py::arg("slot"), py::arg("max_bytes"));
+
+  m.def("capture_param_comm_slices", [](int dev,
+                                        uint32_t world_size,
+                                        const std::vector<int64_t>& max_send_counts,
+                                        const std::optional<std::vector<int64_t>>& max_recv_counts_opt)
+        -> std::tuple<uint64_t, uint32_t> {
+    const int d = resolve_dev(dev);
+    TORCH_CHECK(world_size >= 2u && world_size <= 8u,
+                "capture_param_comm_slices: world_size must be in [2, 8]");
+    TORCH_CHECK(max_send_counts.size() == static_cast<size_t>(world_size),
+                "capture_param_comm_slices: max_send_counts length != world_size");
+    std::array<size_t, 8> ms{}, mr{};
+    for (uint32_t r = 0u; r < world_size; ++r) {
+      TORCH_CHECK(max_send_counts[r] >= 0, "capture_param_comm_slices: negative max_send_count");
+      ms[r] = static_cast<size_t>(max_send_counts[r]);
+    }
+    const size_t* mr_ptr = nullptr;
+    if (max_recv_counts_opt.has_value()) {
+      TORCH_CHECK(max_recv_counts_opt->size() == static_cast<size_t>(world_size),
+                  "capture_param_comm_slices: max_recv_counts length != world_size");
+      for (uint32_t r = 0u; r < world_size; ++r) {
+        TORCH_CHECK((*max_recv_counts_opt)[r] >= 0,
+                    "capture_param_comm_slices: negative max_recv_count");
+        mr[r] = static_cast<size_t>((*max_recv_counts_opt)[r]);
+      }
+      mr_ptr = mr.data();
+    }
+    grt_patch_slot_t slot{};
+    check_grt(grt_capture_param_comm_slices(get_context(d), world_size, ms.data(), mr_ptr, &slot),
+              "grt_capture_param_comm_slices");
+    return {slot.graph_id, slot.patch_id};
+  }, py::arg("device"), py::arg("world_size"), py::arg("max_send_counts"),
+     py::arg("max_recv_counts") = py::none());
+
   m.def("capture_end", [](int dev) -> uint64_t {
     const int d = resolve_dev(dev);
     end_capture_mem_pool(d);
@@ -558,6 +630,49 @@ PYBIND11_MODULE(_C, m) {
     }
     check_grt(rc, "grt_graph_set_addr_checked");
   });
+
+  m.def("graph_set_srf", [](uint64_t g_ptr, std::tuple<uint64_t, uint32_t> slot_tup, uint32_t val) {
+    TORCH_CHECK(g_ptr != 0ull, "graph_set_srf: null graph");
+    const grt_patch_slot_t slot{std::get<0>(slot_tup), std::get<1>(slot_tup), 0u};
+    check_grt(grt_graph_set_srf(reinterpret_cast<grt_graph_t*>(g_ptr), slot, val),
+              "grt_graph_set_srf");
+  }, py::arg("graph_handle"), py::arg("slot"), py::arg("value"));
+
+  m.def("graph_set_edma_bytes", [](uint64_t g_ptr, std::tuple<uint64_t, uint32_t> slot_tup, size_t actual_bytes) {
+    TORCH_CHECK(g_ptr != 0ull, "graph_set_edma_bytes: null graph");
+    const grt_patch_slot_t slot{std::get<0>(slot_tup), std::get<1>(slot_tup), 0u};
+    check_grt(grt_graph_set_edma_bytes(reinterpret_cast<grt_graph_t*>(g_ptr), slot, actual_bytes),
+              "grt_graph_set_edma_bytes");
+  }, py::arg("graph_handle"), py::arg("slot"), py::arg("actual_bytes"));
+
+  m.def("graph_set_comm_slices", [](uint64_t g_ptr,
+                                    std::tuple<uint64_t, uint32_t> slot_tup,
+                                    const std::vector<int64_t>& send_counts,
+                                    const std::optional<std::vector<int64_t>>& recv_counts_opt) {
+    TORCH_CHECK(g_ptr != 0ull, "graph_set_comm_slices: null graph");
+    TORCH_CHECK(send_counts.size() >= 2u && send_counts.size() <= 8u,
+                "graph_set_comm_slices: send_counts length must be in [2, 8]");
+    std::array<size_t, 8> sc{}, rc_arr{};
+    for (size_t r = 0u; r < send_counts.size(); ++r) {
+      TORCH_CHECK(send_counts[r] >= 0, "graph_set_comm_slices: negative send_count");
+      sc[r] = static_cast<size_t>(send_counts[r]);
+    }
+    const size_t* rc_ptr = nullptr;
+    if (recv_counts_opt.has_value()) {
+      TORCH_CHECK(recv_counts_opt->size() == send_counts.size(),
+                  "graph_set_comm_slices: recv_counts length mismatch");
+      for (size_t r = 0u; r < recv_counts_opt->size(); ++r) {
+        TORCH_CHECK((*recv_counts_opt)[r] >= 0, "graph_set_comm_slices: negative recv_count");
+        rc_arr[r] = static_cast<size_t>((*recv_counts_opt)[r]);
+      }
+      rc_ptr = rc_arr.data();
+    }
+    const grt_patch_slot_t slot{std::get<0>(slot_tup), std::get<1>(slot_tup), 0u};
+    check_grt(grt_graph_set_comm_slices(
+                  reinterpret_cast<grt_graph_t*>(g_ptr), slot, sc.data(), rc_ptr),
+              "grt_graph_set_comm_slices");
+  }, py::arg("graph_handle"), py::arg("slot"), py::arg("send_counts"),
+     py::arg("recv_counts") = py::none());
 
   m.def("graph_launch", [](int dev, uint64_t g_ptr) {
     TORCH_CHECK(g_ptr != 0ull, "graph_launch: null graph");
@@ -663,11 +778,38 @@ PYBIND11_MODULE(_C, m) {
   m.def("capture_mark_param", [](int, const at::Tensor&) -> std::tuple<uint64_t, uint64_t, uint32_t, int64_t> {
     throw_no_device("capture_mark_param");
   });
+  m.def("capture_param_srf", [](int, uint32_t) -> std::tuple<uint64_t, uint32_t> {
+    throw_no_device("capture_param_srf");
+  }, py::arg("device"), py::arg("initial_val") = 0u);
+  m.def("capture_param_edma_bytes", [](int, size_t) -> std::tuple<uint64_t, uint32_t> {
+    throw_no_device("capture_param_edma_bytes");
+  }, py::arg("device"), py::arg("max_bytes"));
+  m.def("capture_edma_copy_dynamic", [](int, const at::Tensor&, const at::Tensor&,
+                                        std::tuple<uint64_t, uint32_t>, size_t) {
+    throw_no_device("capture_edma_copy_dynamic");
+  });
+  m.def("capture_param_comm_slices", [](int, uint32_t, const std::vector<int64_t>&,
+                                        const std::optional<std::vector<int64_t>>&) -> std::tuple<uint64_t, uint32_t> {
+    throw_no_device("capture_param_comm_slices");
+  }, py::arg("device"), py::arg("world_size"), py::arg("max_send_counts"),
+     py::arg("max_recv_counts") = py::none());
   m.def("capture_end", [](int) -> uint64_t { throw_no_device("capture_end"); }, py::arg("device") = -1);
   m.def("capture_abort", [](int) {}, py::arg("device") = -1);
   m.def("graph_set_tensor", [](uint64_t, std::tuple<uint64_t, uint64_t, uint32_t, int64_t>, const at::Tensor&) {
     throw_no_device("graph_set_tensor");
   });
+  m.def("graph_set_srf", [](uint64_t, std::tuple<uint64_t, uint32_t>, uint32_t) {
+    throw_no_device("graph_set_srf");
+  });
+  m.def("graph_set_edma_bytes", [](uint64_t, std::tuple<uint64_t, uint32_t>, size_t) {
+    throw_no_device("graph_set_edma_bytes");
+  });
+  m.def("graph_set_comm_slices", [](uint64_t, std::tuple<uint64_t, uint32_t>,
+                                    const std::vector<int64_t>&,
+                                    const std::optional<std::vector<int64_t>>&) {
+    throw_no_device("graph_set_comm_slices");
+  }, py::arg("graph_handle"), py::arg("slot"), py::arg("send_counts"),
+     py::arg("recv_counts") = py::none());
   m.def("graph_launch", [](int, uint64_t) { throw_no_device("graph_launch"); });
   m.def("graph_stats", [](uint64_t) -> py::dict { throw_no_device("graph_stats"); });
   m.def("graph_destroy", [](uint64_t) {});

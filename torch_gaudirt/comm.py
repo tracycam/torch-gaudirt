@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional, Sequence, Union
 
 import torch
 
@@ -217,6 +217,58 @@ class GaudiComm:
     ) -> torch.Tensor:
         """Dtype-agnostic Broadcast from `root` rank into `tensor` on all ranks."""
         return self._require_handle().broadcast(tensor, int(root), bool(on_comm_stream))
+
+    def all_gather_v(
+        self,
+        send: torch.Tensor,
+        recv: torch.Tensor,
+        counts: Sequence[int],
+        *,
+        on_comm_stream: bool = False,
+        slice_slot: Any = None,
+    ) -> torch.Tensor:
+        """Descriptor-driven variable-length AllGatherV (zero max-size padding)."""
+        raw_slot = slice_slot._raw if slice_slot is not None and hasattr(slice_slot, "_raw") else slice_slot
+        return self._require_handle().all_gather_v(
+            send, recv, [int(v) for v in counts], bool(on_comm_stream), raw_slot
+        )
+
+    def reduce_scatter_v(
+        self,
+        send: torch.Tensor,
+        recv: torch.Tensor,
+        recv_counts: Sequence[int],
+        *,
+        reduce_op: str = "sum",
+        on_comm_stream: bool = False,
+        slice_slot: Any = None,
+    ) -> torch.Tensor:
+        """Descriptor-driven variable-length ReduceScatterV (BF16 SUM in-NIC; INT32/INT64/FP32 via explicit plan)."""
+        raw_slot = slice_slot._raw if slice_slot is not None and hasattr(slice_slot, "_raw") else slice_slot
+        return self._require_handle().reduce_scatter_v(
+            send, recv, [int(v) for v in recv_counts], str(reduce_op), bool(on_comm_stream), raw_slot
+        )
+
+    def all_to_all_v(
+        self,
+        send: torch.Tensor,
+        recv: torch.Tensor,
+        send_counts: Sequence[int],
+        recv_counts: Sequence[int],
+        *,
+        on_comm_stream: bool = False,
+        slice_slot: Any = None,
+    ) -> torch.Tensor:
+        """Descriptor-driven variable-length AllToAllV (zero max-size padding, supports 0-byte edges)."""
+        raw_slot = slice_slot._raw if slice_slot is not None and hasattr(slice_slot, "_raw") else slice_slot
+        return self._require_handle().all_to_all_v(
+            send,
+            recv,
+            [int(v) for v in send_counts],
+            [int(v) for v in recv_counts],
+            bool(on_comm_stream),
+            raw_slot,
+        )
 
     def close(self) -> None:
         if self._handle is not None:
