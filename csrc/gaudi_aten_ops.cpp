@@ -445,6 +445,7 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
         }
         if (!non_blocking) {
           // Synchronous copy_(..., non_blocking=False) promises immediate CPU mutation safety.
+          check_sync_allowed("copy_from(H2D pinned blocking)");
           check_grt(grt_context_sync(ctx), "grt_context_sync");
         }
         return;
@@ -482,6 +483,7 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
           check_grt(rc, "grt_copy_d2h_pinned_async");
         }
         if (!non_blocking) {
+          check_sync_allowed("copy_from(D2H pinned blocking)");
           check_grt(grt_context_sync(ctx), "grt_context_sync");
         }
       } else if (non_blocking) {
@@ -494,12 +496,14 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
           check_grt(rc, "grt_copy_d2h_async");
         }
       } else {
+        check_sync_allowed("copy_from(D2H)");
         check_grt(
             grt_copy_d2h(ctx, dst.data_ptr(),
                          reinterpret_cast<uint64_t>(src_c.data_ptr()), nbytes),
             "grt_copy_d2h");
       }
     } else {
+      check_sync_allowed("copy_from(D2H)");
       at::Tensor tmp = at::empty(src_c.sizes(), src_c.options().device(at::kCPU));
       check_grt(
           grt_copy_d2h(ctx, tmp.data_ptr(),
@@ -1081,6 +1085,7 @@ at::Scalar gaudi_local_scalar_dense(const at::Tensor& self) {
   ScopedContext ctx(dev);
   TORCH_CHECK(grt_context_is_capturing(ctx) == 0,
               "gaudi::_local_scalar_dense: host readback is not supported during torch.gaudi.graph capture");
+  check_sync_allowed("_local_scalar_dense");
   at::Tensor cpu_t = at::empty({1}, self.options().device(at::kCPU));
   check_grt(
       grt_copy_d2h(ctx, cpu_t.data_ptr(),

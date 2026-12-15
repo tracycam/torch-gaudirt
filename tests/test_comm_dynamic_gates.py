@@ -437,6 +437,40 @@ def _worker_dynamic_comm_gate(rank: int, mods: List[int], port: int) -> None:
             f"INT64 broadcast mismatch n={bc_n} root={bc_root}"
         )
 
+    # 7e. Standard torch.distributed c10d collectives (GIL already released by PyTorch c10d):
+    #     all_gather_into_tensor, all_gather, reduce_scatter_tensor (BF16 SUM), all_to_all_single.
+    for dt in (torch.bfloat16, torch.int64):
+        ag_s = _make_pattern(rank, 256, dt, salt=7).to(dev)
+        ag_r = torch.zeros((512,), dtype=dt, device=dev)
+        dist.all_gather_into_tensor(ag_r, ag_s)
+        torch.gaudi.synchronize(mod_id)
+        exp_ag = torch.cat([_make_pattern(0, 256, dt, salt=7), _make_pattern(1, 256, dt, salt=7)])
+        assert torch.equal(ag_r.cpu(), exp_ag), f"dist.all_gather_into_tensor mismatch dt={dt}"
+
+        ag_list = [torch.zeros((256,), dtype=dt, device=dev) for _ in range(2)]
+        dist.all_gather(ag_list, ag_s)
+        torch.gaudi.synchronize(mod_id)
+        assert torch.equal(ag_list[0].cpu(), _make_pattern(0, 256, dt, salt=7))
+        assert torch.equal(ag_list[1].cpu(), _make_pattern(1, 256, dt, salt=7))
+
+        a2a_s = torch.cat([_make_pattern(rank, 128, dt, salt=11), _make_pattern(rank, 128, dt, salt=13)]).to(dev)
+        a2a_r = torch.zeros((256,), dtype=dt, device=dev)
+        dist.all_to_all_single(a2a_r, a2a_s)
+        torch.gaudi.synchronize(mod_id)
+        exp_a2a = torch.cat([
+            _make_pattern(0, 128, dt, salt=11 if rank == 0 else 13),
+            _make_pattern(1, 128, dt, salt=11 if rank == 0 else 13),
+        ])
+        assert torch.equal(a2a_r.cpu(), exp_a2a), f"dist.all_to_all_single mismatch dt={dt}"
+
+    rs_bf_s = torch.full((512,), float(rank + 1), dtype=torch.bfloat16, device=dev)
+    rs_bf_r = torch.zeros((256,), dtype=torch.bfloat16, device=dev)
+    dist.reduce_scatter_tensor(rs_bf_r, rs_bf_s, op=dist.ReduceOp.SUM)
+    torch.gaudi.synchronize(mod_id)
+    assert torch.equal(rs_bf_r.cpu(), torch.full((256,), 3.0, dtype=torch.bfloat16)), (
+        "dist.reduce_scatter_tensor BF16 SUM mismatch"
+    )
+
     # Clean hardware barrier before process exit (avoids TCPStore teardown race).
     be.all_reduce_bf16(torch.ones(16, dtype=torch.bfloat16, device=dev), None, False)
     torch.gaudi.synchronize(mod_id)

@@ -98,6 +98,15 @@ void update_record_function_callback_locked() {
 constexpr c10::DeviceType kHostGaudiDeviceType = c10::DeviceType::PrivateUse1;
 constexpr int kHostMaxGaudiDevices = 8;
 thread_local int g_host_current_dev = 0;
+thread_local int g_host_forbid_sync_depth = 0;
+
+void host_check_sync_allowed(const char* op_name) {
+  if (g_host_forbid_sync_depth > 0) {
+    throw std::runtime_error(
+        std::string("torch.gaudi.forbid_sync: forbidden host-device synchronization in ") +
+        (op_name ? op_name : "unknown"));
+  }
+}
 
 [[noreturn]] void throw_no_device(const char* op) {
   throw std::runtime_error(std::string(op) +
@@ -175,9 +184,13 @@ struct HostGaudiDeviceGuardImpl final : public c10::impl::DeviceGuardImplInterfa
     return 0;
   }
 
-  void synchronizeDevice(const c10::DeviceIndex /*device_index*/) const override {}
+  void synchronizeDevice(const c10::DeviceIndex /*device_index*/) const override {
+    host_check_sync_allowed("synchronizeDevice");
+  }
 
-  void synchronizeStream(const c10::Stream& /*stream*/) const override {}
+  void synchronizeStream(const c10::Stream& /*stream*/) const override {
+    host_check_sync_allowed("synchronizeStream");
+  }
 };
 
 C10_REGISTER_GUARD_IMPL(PrivateUse1, HostGaudiDeviceGuardImpl);
@@ -291,9 +304,13 @@ PYBIND11_MODULE(_C, m) {
   m.def("init_device", [](int dev) { (void)get_context(resolve_dev(dev)); }, py::arg("device") = -1);
   m.def("synchronize", [](int dev) {
     const int d = resolve_dev(dev);
+    check_sync_allowed("synchronize");
     py::gil_scoped_release nogil;
     synchronize_device(d);
   }, py::arg("device") = -1);
+  m.def("_push_forbid_sync", &push_forbid_sync);
+  m.def("_pop_forbid_sync", &pop_forbid_sync);
+  m.def("is_sync_forbidden", &is_sync_forbidden);
   m.def("shutdown", &shutdown_all_contexts);
 
   // Zero-copy peer frontend interop (share exact same grt_context_t* with FlashInferGaudi!)
@@ -398,7 +415,10 @@ PYBIND11_MODULE(_C, m) {
     g_host_current_dev = d;
   }, py::arg("device"));
   m.def("init_device", [](int) { throw_no_device("init_device"); }, py::arg("device") = -1);
-  m.def("synchronize", [](int) {}, py::arg("device") = -1);
+  m.def("synchronize", [](int) { host_check_sync_allowed("synchronize"); }, py::arg("device") = -1);
+  m.def("_push_forbid_sync", []() { ++g_host_forbid_sync_depth; });
+  m.def("_pop_forbid_sync", []() { if (g_host_forbid_sync_depth > 0) --g_host_forbid_sync_depth; });
+  m.def("is_sync_forbidden", []() -> bool { return g_host_forbid_sync_depth > 0; });
   m.def("shutdown", []() {});
   m.def("grt_context_handle", [](int) -> uint64_t { throw_no_device("grt_context_handle"); }, py::arg("device") = -1);
   m.def("borrow_grt_context", [](int, uint64_t) { throw_no_device("borrow_grt_context"); }, py::arg("device"), py::arg("grt_handle"));

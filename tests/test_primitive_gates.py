@@ -919,6 +919,35 @@ def test_p02_profiler_indirect_table_and_moe_hbm_unknown(module):
     assert hbm_moe["necessary_bytes"] < full_bank_bytes * 2, f"MoE bank leaked into known HBM: {hbm_moe}"
 
 
+def test_forbid_sync_silicon_gate(module):
+    """Verify torch.gaudi.forbid_sync() blocks synchronize/.item()/.cpu()/event.synchronize while allowing async device ops."""
+    dev = f"gaudi:{module}"
+    a = torch.ones((4, 64), dtype=torch.bfloat16, device=dev)
+    b = torch.ones((4, 64), dtype=torch.bfloat16, device=dev)
+    ev = torch.gaudi.Event()
+
+    with torch.gaudi.forbid_sync():
+        assert torch.gaudi.is_sync_forbidden() is True
+        # Pure async device ops & device-side event record/wait must succeed with zero host sync.
+        c = a + b
+        ev.record()
+        ev.wait()
+        # Any host-blocking sync / D2H readback must fail fast.
+        with pytest.raises(RuntimeError, match="forbid_sync"):
+            torch.gaudi.synchronize(module)
+        with pytest.raises(RuntimeError, match="forbid_sync"):
+            _ = c.cpu()
+        with pytest.raises(RuntimeError, match="forbid_sync"):
+            _ = c[0, 0].item()
+        with pytest.raises(RuntimeError, match="forbid_sync"):
+            ev.synchronize()
+
+    assert torch.gaudi.is_sync_forbidden() is False
+    torch.gaudi.synchronize(module)
+    assert torch.allclose(c.cpu().float(), torch.full((4, 64), 2.0))
+
+
+
 
 
 

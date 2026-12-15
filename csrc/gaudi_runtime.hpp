@@ -60,6 +60,12 @@ void shutdown_all_contexts();
 // Synchronizes `device_idx` if initialized.
 void synchronize_device(int device_idx);
 
+// Thread-local host-device synchronization guard (`torch.gaudi.forbid_sync()`).
+void push_forbid_sync() noexcept;
+void pop_forbid_sync() noexcept;
+bool is_sync_forbidden() noexcept;
+void check_sync_allowed(const char* op_name);
+
 // Device HBM & Caching Allocator telemetry / control.
 bool is_device_initialized(int device_idx);
 void empty_cache(int device_idx);

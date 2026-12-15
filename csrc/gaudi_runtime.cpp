@@ -154,6 +154,7 @@ std::atomic<int> g_default_device{[]() {
   return 0;
 }()};
 thread_local int g_current_device = -1;
+thread_local int g_forbid_sync_depth = 0;
 
 const char* env_or_empty(const char* name) noexcept {
   const char* v = std::getenv(name);
@@ -1070,7 +1071,28 @@ void shutdown_all_contexts() {
   }
 }
 
+void push_forbid_sync() noexcept {
+  ++g_forbid_sync_depth;
+}
+
+void pop_forbid_sync() noexcept {
+  if (g_forbid_sync_depth > 0) --g_forbid_sync_depth;
+}
+
+bool is_sync_forbidden() noexcept {
+  return g_forbid_sync_depth > 0;
+}
+
+void check_sync_allowed(const char* op_name) {
+  if (g_forbid_sync_depth > 0) {
+    throw std::runtime_error(
+        std::string("torch.gaudi.forbid_sync: forbidden host-device synchronization in ") +
+        (op_name ? op_name : "unknown"));
+  }
+}
+
 void synchronize_device(int device_idx) {
+  check_sync_allowed("synchronize_device");
   if (grt_context_t* ctx = find_context(device_idx)) {
     check_grt(grt_context_sync(ctx), "grt_context_sync");
   }
@@ -1110,6 +1132,7 @@ void empty_cache(int device_idx) {
       }
     }
     if (needs_sync) {
+      check_sync_allowed("empty_cache");
       check_grt(grt_context_sync(ctx), "empty_cache grt_context_sync");
       done_seq = grt_context_last_submit_seq(ctx);
     }

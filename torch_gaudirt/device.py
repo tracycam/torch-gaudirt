@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import glob
 import os
 import threading
-from typing import Any, Optional, Tuple, Union
+from typing import Any, Iterator, Optional, Tuple, Union
 
 import torch
 
@@ -252,6 +253,21 @@ def set_device(device: Union[int, str, torch.device]) -> None:
 
 def synchronize(device: Optional[Union[int, str, torch.device]] = None) -> None:
     _C.synchronize(_normalize_device_index(device))
+
+
+def is_sync_forbidden() -> bool:
+    """Return True if the calling thread is inside a `torch.gaudi.forbid_sync()` scope."""
+    return bool(_C.is_sync_forbidden())
+
+
+@contextlib.contextmanager
+def forbid_sync() -> Iterator[None]:
+    """Forbid host-device synchronization (sync, D2H readback, .item(), event.synchronize) on this thread."""
+    _C._push_forbid_sync()
+    try:
+        yield
+    finally:
+        _C._pop_forbid_sync()
 
 
 def empty_cache(device: Optional[Union[int, str, torch.device]] = None) -> None:

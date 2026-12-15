@@ -209,13 +209,9 @@ at::Tensor comm_all_reduce_bf16_impl(grt_comm_t* h,
   pin_or_defer_addr(device_idx, capturing, on_comm_stream, sa);
   pin_or_defer_addr(device_idx, capturing, on_comm_stream, ra);
   const size_t count = static_cast<size_t>(send.numel());
-  int32_t rc = GRT_OK;
-  {
-    py::gil_scoped_release nogil;
-    rc = on_comm_stream
-             ? grt_comm_all_reduce_bf16_sum_on_comm_stream(h, ctx, sa, ra, count)
-             : grt_comm_all_reduce_bf16_sum(h, ctx, sa, ra, count);
-  }
+  const int32_t rc = on_comm_stream
+                         ? grt_comm_all_reduce_bf16_sum_on_comm_stream(h, ctx, sa, ra, count)
+                         : grt_comm_all_reduce_bf16_sum(h, ctx, sa, ra, count);
   check_grt(rc, where);
   return recv;
 }
@@ -240,12 +236,8 @@ at::Tensor comm_reduce_scatter_bf16_impl(grt_comm_t* h,
   const grt_addr_t ra = resolve_tensor_addr(device_idx, recv);
   pin_or_defer_addr(device_idx, capturing, on_comm_stream, sa);
   pin_or_defer_addr(device_idx, capturing, on_comm_stream, ra);
-  int32_t rc = GRT_OK;
-  {
-    py::gil_scoped_release nogil;
-    rc = grt_comm_reduce_scatter_bf16_sum(
-        h, ctx, sa, ra, static_cast<size_t>(recv.numel()), on_comm_stream ? 1u : 0u);
-  }
+  const int32_t rc = grt_comm_reduce_scatter_bf16_sum(
+      h, ctx, sa, ra, static_cast<size_t>(recv.numel()), on_comm_stream ? 1u : 0u);
   check_grt(rc, where);
   return recv;
 }
@@ -272,11 +264,7 @@ at::Tensor comm_all_gather_bytes_impl(grt_comm_t* h,
   pin_or_defer_addr(device_idx, capturing, on_comm_stream, sa);
   pin_or_defer_addr(device_idx, capturing, on_comm_stream, ra);
   const size_t send_bytes = tensor_nbytes(send);
-  int32_t rc = GRT_OK;
-  {
-    py::gil_scoped_release nogil;
-    rc = grt_comm_all_gather(h, ctx, sa, ra, send_bytes, on_comm_stream ? 1u : 0u);
-  }
+  const int32_t rc = grt_comm_all_gather(h, ctx, sa, ra, send_bytes, on_comm_stream ? 1u : 0u);
   check_grt(rc, where);
   return recv;
 }
@@ -302,11 +290,7 @@ at::Tensor comm_all_to_all_bytes_impl(grt_comm_t* h,
   pin_or_defer_addr(device_idx, capturing, /*on_comm_stream=*/false, sa);
   pin_or_defer_addr(device_idx, capturing, /*on_comm_stream=*/false, ra);
   const size_t chunk_bytes = tensor_nbytes(send) / static_cast<size_t>(world_size);
-  int32_t rc = GRT_OK;
-  {
-    py::gil_scoped_release nogil;
-    rc = grt_comm_all_to_all(h, ctx, sa, ra, chunk_bytes);
-  }
+  const int32_t rc = grt_comm_all_to_all(h, ctx, sa, ra, chunk_bytes);
   check_grt(rc, where);
   return recv;
 }
@@ -328,12 +312,8 @@ at::Tensor comm_broadcast_bytes_impl(grt_comm_t* h,
   const grt_addr_t addr = resolve_tensor_addr(device_idx, tensor);
   pin_or_defer_addr(device_idx, capturing, on_comm_stream, addr);
   const size_t total_bytes = tensor_nbytes(tensor);
-  int32_t rc = GRT_OK;
-  {
-    py::gil_scoped_release nogil;
-    rc = grt_comm_broadcast(
-        h, ctx, addr, total_bytes, static_cast<uint32_t>(root), on_comm_stream ? 1u : 0u);
-  }
+  const int32_t rc = grt_comm_broadcast(
+      h, ctx, addr, total_bytes, static_cast<uint32_t>(root), on_comm_stream ? 1u : 0u);
   check_grt(rc, where);
   return tensor;
 }
@@ -373,17 +353,13 @@ at::Tensor comm_all_gather_v_impl(
   const bool async_mode = (out_async_join != nullptr);
   pin_or_defer_addr(device_idx, capturing, on_comm_stream || async_mode, sa);
   pin_or_defer_addr(device_idx, capturing, on_comm_stream || async_mode, ra);
-  int32_t rc = GRT_OK;
-  {
-    py::gil_scoped_release nogil;
-    if (async_mode) {
-      rc = grt_comm_all_gather_v_async(
-          h, ctx, sa, ra, slot.patch_id != 0u ? nullptr : sb.data(), slot, out_async_join);
-    } else {
-      rc = grt_comm_all_gather_v(h, ctx, sa, ra, slot.patch_id != 0u ? nullptr : sb.data(),
-                                 on_comm_stream ? 1u : 0u, slot);
-    }
-  }
+  const int32_t rc = async_mode
+                         ? grt_comm_all_gather_v_async(
+                               h, ctx, sa, ra, slot.patch_id != 0u ? nullptr : sb.data(), slot,
+                               out_async_join)
+                         : grt_comm_all_gather_v(h, ctx, sa, ra,
+                                                 slot.patch_id != 0u ? nullptr : sb.data(),
+                                                 on_comm_stream ? 1u : 0u, slot);
   check_grt(rc, where);
   return recv;
 }
@@ -430,18 +406,13 @@ at::Tensor comm_reduce_scatter_v_impl(
     const grt_addr_t ra = resolve_optional_addr(device_idx, recv);
     pin_or_defer_addr(device_idx, capturing, on_comm_stream || async_mode, sa);
     pin_or_defer_addr(device_idx, capturing, on_comm_stream || async_mode, ra);
-    int32_t rc = GRT_OK;
-    {
-      py::gil_scoped_release nogil;
-      if (async_mode) {
-        rc = grt_comm_reduce_scatter_v_bf16_sum_async(
-            h, ctx, sa, ra, slot.patch_id != 0u ? nullptr : rb.data(), slot, out_async_join);
-      } else {
-        rc = grt_comm_reduce_scatter_v_bf16_sum(
-            h, ctx, sa, ra, slot.patch_id != 0u ? nullptr : rb.data(),
-            on_comm_stream ? 1u : 0u, slot);
-      }
-    }
+    const int32_t rc = async_mode
+                           ? grt_comm_reduce_scatter_v_bf16_sum_async(
+                                 h, ctx, sa, ra, slot.patch_id != 0u ? nullptr : rb.data(), slot,
+                                 out_async_join)
+                           : grt_comm_reduce_scatter_v_bf16_sum(
+                                 h, ctx, sa, ra, slot.patch_id != 0u ? nullptr : rb.data(),
+                                 on_comm_stream ? 1u : 0u, slot);
     check_grt(rc, where);
     return recv;
   }
@@ -478,12 +449,9 @@ at::Tensor comm_reduce_scatter_v_impl(
   const grt_addr_t ga = (my_n > 0) ? resolve_tensor_addr(device_idx, recv_all) : grt_addr_t{0ull, 0ull, 0u, 0ll};
   pin_or_defer_addr(device_idx, capturing, /*on_comm_stream=*/false, sa);
   pin_or_defer_addr(device_idx, capturing, /*on_comm_stream=*/false, ga);
-  int32_t rc = GRT_OK;
-  {
-    py::gil_scoped_release nogil;
-    rc = grt_comm_all_to_all_v(h, ctx, sa, ga, send_bytes_arr.data(), recv_bytes_arr.data(),
-                               /*on_comm_stream=*/0u, grt_patch_slot_t{0ull, 0u, 0u});
-  }
+  const int32_t rc = grt_comm_all_to_all_v(h, ctx, sa, ga, send_bytes_arr.data(),
+                                           recv_bytes_arr.data(), /*on_comm_stream=*/0u,
+                                           grt_patch_slot_t{0ull, 0u, 0u});
   check_grt(rc, where);
   if (my_n > 0) {
     at::Tensor flat_out = recv.view({-1}).narrow(0, 0, my_n);
@@ -531,23 +499,17 @@ at::Tensor comm_all_to_all_v_impl(
   const bool async_mode = (out_async_join != nullptr);
   pin_or_defer_addr(device_idx, capturing, on_comm_stream || async_mode, sa);
   pin_or_defer_addr(device_idx, capturing, on_comm_stream || async_mode, ra);
-  int32_t rc = GRT_OK;
-  {
-    py::gil_scoped_release nogil;
-    if (async_mode) {
-      rc = grt_comm_all_to_all_v_async(
-          h, ctx, sa, ra,
-          slot.patch_id != 0u ? nullptr : sb.data(),
-          slot.patch_id != 0u ? nullptr : rb.data(),
-          slot, out_async_join);
-    } else {
-      rc = grt_comm_all_to_all_v(
-          h, ctx, sa, ra,
-          slot.patch_id != 0u ? nullptr : sb.data(),
-          slot.patch_id != 0u ? nullptr : rb.data(),
-          on_comm_stream ? 1u : 0u, slot);
-    }
-  }
+  const int32_t rc = async_mode
+                         ? grt_comm_all_to_all_v_async(
+                               h, ctx, sa, ra,
+                               slot.patch_id != 0u ? nullptr : sb.data(),
+                               slot.patch_id != 0u ? nullptr : rb.data(),
+                               slot, out_async_join)
+                         : grt_comm_all_to_all_v(
+                               h, ctx, sa, ra,
+                               slot.patch_id != 0u ? nullptr : sb.data(),
+                               slot.patch_id != 0u ? nullptr : rb.data(),
+                               on_comm_stream ? 1u : 0u, slot);
   check_grt(rc, where);
   return recv;
 }
@@ -696,6 +658,7 @@ class GaudiWork final : public c10d::Work {
   bool wait(std::chrono::milliseconds /*timeout*/ = kNoTimeout) override {
     synchronize();
     if (!is_capture_token_ && blocking_wait_enabled() && ev_ != nullptr && !completed_) {
+      check_sync_allowed("GaudiWork::wait");
       check_grt(grt_event_sync(ev_), "GaudiWork::wait");
       grt_event_destroy(std::exchange(ev_, nullptr));
       completed_ = true;
@@ -1476,13 +1439,9 @@ class ProcessGroupGaudi final : public c10d::Backend {
       const grt_addr_t addr = resolve_tensor_addr(state_->device_idx, tensor);
       pin_or_defer_addr(state_->device_idx, capturing, /*on_comm_stream=*/true, addr);
       grt_event_t* ev_join = nullptr;
-      int32_t rc = GRT_OK;
-      {
-        py::gil_scoped_release nogil;
-        rc = grt_comm_all_reduce_bf16_sum_async(
-            comm, ctx, addr, addr, static_cast<size_t>(tensor.numel()),
-            /*force_comm_stream=*/1u, &ev_join);
-      }
+      const int32_t rc = grt_comm_all_reduce_bf16_sum_async(
+          comm, ctx, addr, addr, static_cast<size_t>(tensor.numel()),
+          /*force_comm_stream=*/1u, &ev_join);
       check_grt(rc, where);
       if (ev_join != nullptr) {
         return make_work_from_join(ev_join, capturing, {tensor}, {tensor}, c10d::OpType::ALLREDUCE);
@@ -1569,6 +1528,7 @@ void register_comm_bindings(py::module_& m) {
 
   m.def("event_sync", [](uint64_t ev_ptr) {
     TORCH_CHECK(ev_ptr != 0ull, "event_sync: null event");
+    check_sync_allowed("event_sync");
     int32_t rc = GRT_OK;
     {
       py::gil_scoped_release nogil;
@@ -1651,7 +1611,8 @@ void register_comm_bindings(py::module_& m) {
         return comm_all_reduce_bf16_impl(
             require_live_comm(c, "Comm.all_reduce"), c.device_idx, send, recv_opt,
             on_comm_stream, "Comm.all_reduce");
-      }, py::arg("send"), py::arg("recv") = py::none(), py::arg("on_comm_stream") = false)
+      }, py::arg("send"), py::arg("recv") = py::none(), py::arg("on_comm_stream") = false,
+         py::call_guard<py::gil_scoped_release>())
       .def("reduce_scatter", [](TorchGaudiCommHandle& c,
                                 const at::Tensor& send,
                                 const at::Tensor& recv,
@@ -1659,7 +1620,8 @@ void register_comm_bindings(py::module_& m) {
         return comm_reduce_scatter_bf16_impl(
             require_live_comm(c, "Comm.reduce_scatter"), c.device_idx, c.world_size,
             send, recv, on_comm_stream, "Comm.reduce_scatter");
-      }, py::arg("send"), py::arg("recv"), py::arg("on_comm_stream") = false)
+      }, py::arg("send"), py::arg("recv"), py::arg("on_comm_stream") = false,
+         py::call_guard<py::gil_scoped_release>())
       .def("all_gather", [](TorchGaudiCommHandle& c,
                             const at::Tensor& send,
                             const at::Tensor& recv,
@@ -1667,14 +1629,16 @@ void register_comm_bindings(py::module_& m) {
         return comm_all_gather_bytes_impl(
             require_live_comm(c, "Comm.all_gather"), c.device_idx, c.world_size,
             send, recv, on_comm_stream, "Comm.all_gather");
-      }, py::arg("send"), py::arg("recv"), py::arg("on_comm_stream") = false)
+      }, py::arg("send"), py::arg("recv"), py::arg("on_comm_stream") = false,
+         py::call_guard<py::gil_scoped_release>())
       .def("all_to_all", [](TorchGaudiCommHandle& c,
                             const at::Tensor& send,
                             const at::Tensor& recv) -> at::Tensor {
         return comm_all_to_all_bytes_impl(
             require_live_comm(c, "Comm.all_to_all"), c.device_idx, c.world_size,
             send, recv, "Comm.all_to_all");
-      }, py::arg("send"), py::arg("recv"))
+      }, py::arg("send"), py::arg("recv"),
+         py::call_guard<py::gil_scoped_release>())
       .def("broadcast", [](TorchGaudiCommHandle& c,
                            const at::Tensor& tensor,
                            int root,
@@ -1682,7 +1646,8 @@ void register_comm_bindings(py::module_& m) {
         return comm_broadcast_bytes_impl(
             require_live_comm(c, "Comm.broadcast"), c.device_idx, c.world_size,
             tensor, root, on_comm_stream, "Comm.broadcast");
-      }, py::arg("tensor"), py::arg("root") = 0, py::arg("on_comm_stream") = false)
+      }, py::arg("tensor"), py::arg("root") = 0, py::arg("on_comm_stream") = false,
+         py::call_guard<py::gil_scoped_release>())
       .def("all_gather_v", [](TorchGaudiCommHandle& c,
                               const at::Tensor& send,
                               const at::Tensor& recv,
@@ -1693,7 +1658,8 @@ void register_comm_bindings(py::module_& m) {
             require_live_comm(c, "Comm.all_gather_v"), c.device_idx, c.rank, c.world_size,
             send, recv, counts, on_comm_stream, slice_slot, "Comm.all_gather_v");
       }, py::arg("send"), py::arg("recv"), py::arg("counts"),
-         py::arg("on_comm_stream") = false, py::arg("slice_slot") = py::none())
+         py::arg("on_comm_stream") = false, py::arg("slice_slot") = py::none(),
+         py::call_guard<py::gil_scoped_release>())
       .def("reduce_scatter_v", [](TorchGaudiCommHandle& c,
                                   const at::Tensor& send,
                                   const at::Tensor& recv,
@@ -1707,7 +1673,8 @@ void register_comm_bindings(py::module_& m) {
             on_comm_stream, slice_slot, "Comm.reduce_scatter_v");
       }, py::arg("send"), py::arg("recv"), py::arg("recv_counts"),
          py::arg("reduce_op") = "sum", py::arg("on_comm_stream") = false,
-         py::arg("slice_slot") = py::none())
+         py::arg("slice_slot") = py::none(),
+         py::call_guard<py::gil_scoped_release>())
       .def("all_to_all_v", [](TorchGaudiCommHandle& c,
                               const at::Tensor& send,
                               const at::Tensor& recv,
@@ -1719,7 +1686,8 @@ void register_comm_bindings(py::module_& m) {
             require_live_comm(c, "Comm.all_to_all_v"), c.device_idx, c.rank, c.world_size,
             send, recv, send_counts, recv_counts, on_comm_stream, slice_slot, "Comm.all_to_all_v");
       }, py::arg("send"), py::arg("recv"), py::arg("send_counts"), py::arg("recv_counts"),
-         py::arg("on_comm_stream") = false, py::arg("slice_slot") = py::none());
+         py::arg("on_comm_stream") = false, py::arg("slice_slot") = py::none(),
+         py::call_guard<py::gil_scoped_release>());
 
   m.def("comm_create", [](int dev, int rank, int world_size, py::object oob_fn) {
     if (world_size < 2 || world_size > 8) {
@@ -1770,30 +1738,39 @@ void register_comm_bindings(py::module_& m) {
       .def("record_event", &ProcessGroupGaudi::record_comm_event)
       .def("wait_event", &ProcessGroupGaudi::wait_comm_event, py::arg("event_handle"))
       .def("all_reduce_bf16", &ProcessGroupGaudi::all_reduce_bf16_on_stream,
-           py::arg("send"), py::arg("recv") = py::none(), py::arg("on_comm_stream") = false)
+           py::arg("send"), py::arg("recv") = py::none(), py::arg("on_comm_stream") = false,
+           py::call_guard<py::gil_scoped_release>())
       .def("outplace_all_reduce", &ProcessGroupGaudi::outplace_all_reduce,
-           py::arg("send"), py::arg("recv"), py::arg("reduce_op") = "sum")
+           py::arg("send"), py::arg("recv"), py::arg("reduce_op") = "sum",
+           py::call_guard<py::gil_scoped_release>())
       .def("all_gather_v", &ProcessGroupGaudi::all_gather_v,
            py::arg("send"), py::arg("recv"), py::arg("counts"),
-           py::arg("on_comm_stream") = false, py::arg("slice_slot") = py::none())
+           py::arg("on_comm_stream") = false, py::arg("slice_slot") = py::none(),
+           py::call_guard<py::gil_scoped_release>())
       .def("reduce_scatter_v", &ProcessGroupGaudi::reduce_scatter_v,
            py::arg("send"), py::arg("recv"), py::arg("recv_counts"),
            py::arg("reduce_op") = "sum", py::arg("on_comm_stream") = false,
-           py::arg("slice_slot") = py::none())
+           py::arg("slice_slot") = py::none(),
+           py::call_guard<py::gil_scoped_release>())
       .def("all_to_all_v", &ProcessGroupGaudi::all_to_all_v,
            py::arg("send"), py::arg("recv"), py::arg("send_counts"), py::arg("recv_counts"),
-           py::arg("on_comm_stream") = false, py::arg("slice_slot") = py::none())
+           py::arg("on_comm_stream") = false, py::arg("slice_slot") = py::none(),
+           py::call_guard<py::gil_scoped_release>())
       .def("all_gather_v_async", &ProcessGroupGaudi::all_gather_v_async,
            py::arg("recv"), py::arg("send"), py::arg("counts"),
-           py::arg("slice_slot") = py::none())
+           py::arg("slice_slot") = py::none(),
+           py::call_guard<py::gil_scoped_release>())
       .def("reduce_scatter_v_async", &ProcessGroupGaudi::reduce_scatter_v_async,
            py::arg("recv"), py::arg("send"), py::arg("recv_counts"),
-           py::arg("reduce_op") = "sum", py::arg("slice_slot") = py::none())
+           py::arg("reduce_op") = "sum", py::arg("slice_slot") = py::none(),
+           py::call_guard<py::gil_scoped_release>())
       .def("all_to_all_v_async", &ProcessGroupGaudi::all_to_all_v_async,
            py::arg("recv"), py::arg("send"), py::arg("send_counts"), py::arg("recv_counts"),
-           py::arg("slice_slot") = py::none())
+           py::arg("slice_slot") = py::none(),
+           py::call_guard<py::gil_scoped_release>())
       .def("all_reduce_async", &ProcessGroupGaudi::all_reduce_async,
-           py::arg("tensor"), py::arg("reduce_op") = "sum");
+           py::arg("tensor"), py::arg("reduce_op") = "sum",
+           py::call_guard<py::gil_scoped_release>());
 
   m.def("create_process_group_gaudi",
         [](c10::intrusive_ptr<c10d::Store> store, int rank, int size, int dev)

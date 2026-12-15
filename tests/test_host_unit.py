@@ -621,3 +621,26 @@ def test_b21_dynamic_graph_slots_and_var_comm(monkeypatch):
     assert ("a2a_v", [4, 0, 0, 0], [4, 0, 0, 0], True, (11, 3)) in calls
 
 
+def test_forbid_sync_context_manager_host_guard():
+    """Verify nested torch.gaudi.forbid_sync() guards host sync and unwinds cleanly on error."""
+    assert torch.gaudi.is_sync_forbidden() is False
+    torch.gaudi.synchronize(0)
+
+    with torch.gaudi.forbid_sync():
+        assert torch.gaudi.is_sync_forbidden() is True
+        with pytest.raises(RuntimeError, match="forbid_sync"):
+            torch.gaudi.synchronize(0)
+        with torch.gaudi.forbid_sync():
+            assert torch.gaudi.is_sync_forbidden() is True
+            with pytest.raises(RuntimeError, match="forbid_sync"):
+                torch.gaudi.synchronize(0)
+        # Inner scope popped, outer scope still active
+        assert torch.gaudi.is_sync_forbidden() is True
+        with pytest.raises(RuntimeError, match="forbid_sync"):
+            torch.gaudi.synchronize(0)
+
+    assert torch.gaudi.is_sync_forbidden() is False
+    torch.gaudi.synchronize(0)
+
+
+
