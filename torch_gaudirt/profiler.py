@@ -102,36 +102,70 @@ def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> s
     lines = [
         (
             f"Wall={s.get('total_wall_ms', 0.0):.3f} ms | "
-            f"DeviceActive={s.get('device_active_ms', 0.0):.3f} ms | "
+            f"DeviceActive={s.get('device_active_ms', 0.0):.3f} ms "
+            f"(Compute={s.get('compute_active_ms', 0.0):.3f} ms, "
+            f"ExposedComm={s.get('exposed_comm_ms', 0.0):.3f} ms, "
+            f"OverlapWindow={s.get('overlap_compute_window_ms', 0.0):.3f} ms) | "
             f"HostBubble={s.get('host_bubble_ms', 0.0):.3f} ms ({s.get('bubble_pct', 0.0):.1f}%) | "
-            f"Dispatches={s.get('total_dispatches', 0)} (HW_TS={s.get('hw_timestamps_resolved', 0)}) | "
-            f"MME={s.get('total_mme_ops', 0)} TPC={s.get('total_tpc_ops', 0)} EDMA={s.get('total_edma_ops', 0)}"
+            f"Dispatches={s.get('total_dispatches', 0)} (HW_TS={s.get('hw_timestamps_resolved', 0)})"
         ),
     ]
+    rf = data.get("roofline")
+    if rf:
+        mme = rf.get("mme", {})
+        tpc = rf.get("tpc", {})
+        hbm = rf.get("hbm", {})
+        cm = rf.get("comm", {})
+        lines.append("Roofline Hardware Utilization:")
+        lines.append(
+            f"  MME : {mme.get('achieved_tflops', 0.0):6.2f} TFLOPS "
+            f"(WeightedPeakUtil={mme.get('peak_util_pct', 0.0):5.2f}%, "
+            f"MmeKernelUtil={mme.get('mme_kernel_util_pct', 0.0):5.2f}%, "
+            f"BF16={mme.get('bf16_flops', 0)/1e12:.3f} TF, FP8={mme.get('fp8_flops', 0)/1e12:.3f} TF)"
+        )
+        lines.append(
+            f"  HBM : {hbm.get('achieved_gbps', 0.0):7.1f} GB/s "
+            f"(PeakUtil={hbm.get('peak_util_pct', 0.0):5.2f}% of 2450 GB/s, "
+            f"Necessary={hbm.get('necessary_bytes', 0)/1e9:.3f} GB) | "
+            f"TPC_EffHBM={tpc.get('effective_hbm_gbps', 0.0):6.1f} GB/s"
+        )
+        lines.append(
+            f"  NIC : ExposedComm={cm.get('exposed_comm_ms', 0.0):.3f} ms "
+            f"({cm.get('exposed_comm_pct', 0.0):4.1f}% active; "
+            f"Serial={cm.get('serial_count', 0)}/{cm.get('serial_comm_ms', 0.0):.3f}ms, "
+            f"Overlapped={cm.get('overlapped_count', 0)}/{cm.get('overlapped_exposed_comm_ms', 0.0):.3f}ms), "
+            f"OverlapWindow={cm.get('overlap_compute_window_ms', 0.0):.3f} ms, "
+            f"EffBW={cm.get('effective_exposed_gbs', 0.0):.1f} GB/s (Span={cm.get('effective_span_gbs', 0.0):.1f} GB/s)"
+        )
     cats = data.get("categories", [])
     if cats:
-        lines.append("Categories:")
+        lines.append("Category Time Shares (NOT compute utilization):")
         for c in cats:
+            share = c.get("time_share_pct", c.get("active_pct", 0.0))
             lines.append(
-                f"  {c['category']:<8s} hw={c['hw_ms']:8.3f} ms ({c['active_pct']:5.1f}%) "
-                f"disp={c['dispatches']:5d} mme={c['mme_ops']:5d} tpc={c['tpc_ops']:5d} edma={c['edma_ops']:4d}"
+                f"  {c['category']:<8s} hw={c['hw_ms']:8.3f} ms ({share:5.1f}% time) "
+                f"disp={c['dispatches']:5d} mme={c['mme_ops']:5d} tpc={c['tpc_ops']:5d} "
+                f"eff_tf={c.get('effective_tflops', 0.0):6.2f} hbm={c.get('hbm_gbps', 0.0):6.1f} GB/s"
             )
     gr = data.get("graph_replays", {})
     if gr.get("replays", 0) > 0:
         lines.append(
             f"GraphReplays={gr['replays']}: total={gr['total_hw_ms']:.3f} ms | "
             f"Compute={gr['compute_hw_ms']:.3f} ms ({gr['compute_pct']:.1f}%, {gr['compute_segments']} segs) | "
-            f"Comm={gr['comm_hw_ms']:.3f} ms ({gr['comm_pct']:.1f}%, {gr['comm_steps']} steps, "
-            f"{gr['rdma_gbps']:.1f} Gbps)"
+            f"ExposedComm={gr.get('exposed_comm_hw_ms', gr.get('comm_hw_ms', 0.0)):.3f} ms "
+            f"({gr.get('exposed_comm_pct', gr.get('comm_pct', 0.0)):.1f}%, "
+            f"serial={gr.get('serial_comm_steps', gr.get('comm_steps', 0))}, "
+            f"overlapped={gr.get('overlapped_comm_steps', 0)}) | "
+            f"OverlapWindow={gr.get('overlap_compute_window_ms', 0.0):.3f} ms"
         )
     scopes = data.get("scopes", [])[:top_k]
     if scopes:
         lines.append(f"Top {len(scopes)} Scopes (by self_hw_ms):")
-        lines.append(f"  {'Scope':<42s} {'Calls':>6s} {'Self ms':>9s} {'Pct':>6s} {'Incl ms':>9s} {'Host ms':>9s} {'MME':>5s} {'TPC':>5s}")
+        lines.append(f"  {'Scope':<42s} {'Calls':>6s} {'Self ms':>9s} {'Time%':>6s} {'Incl ms':>9s} {'TFLOPS':>7s} {'HBM GB/s':>9s}")
         for sc in scopes:
             lines.append(
                 f"  {sc['name'][:42]:<42s} {sc['calls']:6d} {sc['self_hw_ms']:9.3f} "
-                f"{sc['self_pct']:5.1f}% {sc['incl_hw_ms']:9.3f} {sc['host_ms']:9.3f} "
-                f"{sc['mme_ops']:5d} {sc['tpc_ops']:5d}"
+                f"{sc['self_pct']:5.1f}% {sc['incl_hw_ms']:9.3f} "
+                f"{sc.get('tflops', 0.0):7.2f} {sc.get('hbm_gbps', 0.0):9.1f}"
             )
     return "\n".join(lines)
