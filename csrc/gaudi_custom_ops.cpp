@@ -3103,12 +3103,64 @@ at::Tensor& gather_strided_2d_out_impl(const at::Tensor& table,
   return out;
 }
 
-std::tuple<at::Tensor, at::Tensor> paged_weighted_score_topk_out_impl(
+std::tuple<at::Tensor, at::Tensor> row_topk_dynamic_out_impl(
+    const at::Tensor& input,
+    const at::Tensor& row_lens,
+    at::Tensor& out_values,
+    at::Tensor& out_indices,
+    bool sorted) {
+  const int dev = require_gaudi_device(input, "gaudi::row_topk_dynamic_out input");
+  require_gaudi_device(row_lens, "gaudi::row_topk_dynamic_out row_lens", dev);
+  require_gaudi_device(out_values, "gaudi::row_topk_dynamic_out out_values", dev);
+  require_gaudi_device(out_indices, "gaudi::row_topk_dynamic_out out_indices", dev);
+
+  TORCH_CHECK(input.dim() == 2 && input.is_contiguous() &&
+                  (input.scalar_type() == at::kFloat || input.scalar_type() == at::kBFloat16),
+              "gaudi::row_topk_dynamic_out: input must be contiguous 2D FP32/BF16 [rows, max_cols]");
+  const int64_t rows = input.size(0);
+  const int64_t max_cols = input.size(1);
+  TORCH_CHECK(row_lens.dim() == 1 && row_lens.size(0) == rows &&
+                  row_lens.scalar_type() == at::kInt && row_lens.is_contiguous(),
+              "gaudi::row_topk_dynamic_out: row_lens must be contiguous 1D int32 [rows]");
+  TORCH_CHECK(out_values.dim() == 2 && out_values.size(0) == rows &&
+                  out_values.scalar_type() == input.scalar_type() && out_values.is_contiguous(),
+              "gaudi::row_topk_dynamic_out: out_values must match input dtype [rows, k]");
+  const int64_t k = out_values.size(1);
+  TORCH_CHECK(out_indices.dim() == 2 && out_indices.size(0) == rows && out_indices.size(1) == k &&
+                  out_indices.scalar_type() == at::kInt && out_indices.is_contiguous(),
+              "gaudi::row_topk_dynamic_out: out_indices must be contiguous int32 [rows, k]");
+  if (rows == 0 || k == 0) return {out_values, out_indices};
+  TORCH_CHECK(max_cols > 0 && max_cols <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::row_topk_dynamic_out: max_cols out of range");
+  TORCH_CHECK(k >= 1 && k <= 2048,
+              "gaudi::row_topk_dynamic_out: k must be in [1, 2048]");
+
+  ScopedContext ctx(dev);
+  const grt_addr_t ina = resolve_tensor_addr(dev, input);
+  const grt_addr_t rla = resolve_tensor_addr(dev, row_lens);
+  const grt_addr_t ova = resolve_tensor_addr(dev, out_values);
+  const grt_addr_t oia = resolve_tensor_addr(dev, out_indices);
+  const gaudirt::DType dt =
+      (input.scalar_type() == at::kBFloat16) ? gaudirt::DType::BF16 : gaudirt::DType::FP32;
+  const size_t sram_bytes = gaudirt::ops::row_topk_dynamic(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      &gaudirt::capi::sram_arena(ctx),
+      gaudirt::capi::to_addr_ref(ina), gaudirt::capi::to_addr_ref(rla),
+      gaudirt::capi::to_addr_ref(ova), gaudirt::capi::to_addr_ref(oia),
+      static_cast<uint32_t>(rows), static_cast<uint32_t>(max_cols),
+      static_cast<uint32_t>(k), dt, sorted);
+  track_op(ctx, {{ina, tensor_nbytes(input)}, {rla, tensor_nbytes(row_lens)}},
+           {{ova, tensor_nbytes(out_values)}, {oia, tensor_nbytes(out_indices)}},
+           sram_bytes);
+  return {out_values, out_indices};
+}
+
+std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_impl(
     const at::Tensor& q,
     const at::Tensor& weights,
     const at::Tensor& k_pool,
     const at::Tensor& slot_table,
-    at::Tensor& out_topk_vals,
+    const std::optional<at::Tensor>& out_topk_vals_opt,
     at::Tensor& out_topk_idx,
     const std::optional<at::Tensor>& req_rows_opt,
     const std::optional<at::Tensor>& row_lens_opt,
@@ -3116,14 +3168,15 @@ std::tuple<at::Tensor, at::Tensor> paged_weighted_score_topk_out_impl(
     int64_t max_cols,
     int64_t slot_stride,
     int64_t slot_shift,
-    int64_t block_size) {
+    int64_t block_size,
+    int64_t bmax_skip_threshold) {
   const int dev = require_gaudi_device(q, "gaudi::paged_weighted_score_topk_out q");
   require_gaudi_device(weights, "gaudi::paged_weighted_score_topk_out weights", dev);
   require_gaudi_device(k_pool, "gaudi::paged_weighted_score_topk_out k_pool", dev);
   require_gaudi_device(slot_table, "gaudi::paged_weighted_score_topk_out slot_table", dev);
-  require_gaudi_device(out_topk_vals, "gaudi::paged_weighted_score_topk_out out_topk_vals", dev);
   require_gaudi_device(out_topk_idx, "gaudi::paged_weighted_score_topk_out out_topk_idx", dev);
 
+  const bool emit_vals = out_topk_vals_opt.has_value() && out_topk_vals_opt->defined();
   TORCH_CHECK(q.dim() == 3 && q.scalar_type() == at::kBFloat16 && q.is_contiguous(),
               "gaudi::paged_weighted_score_topk_out: q must be contiguous 3D BF16 [B, H, D]");
   const int64_t batch = q.size(0);
@@ -3138,15 +3191,20 @@ std::tuple<at::Tensor, at::Tensor> paged_weighted_score_topk_out_impl(
               "gaudi::paged_weighted_score_topk_out: k_pool must be contiguous 2D BF16 [N, D]");
   TORCH_CHECK(slot_table.dim() == 2 && slot_table.scalar_type() == at::kInt && slot_table.is_contiguous(),
               "gaudi::paged_weighted_score_topk_out: slot_table must be contiguous 2D int32");
-  TORCH_CHECK(out_topk_vals.dim() == 2 && out_topk_vals.size(0) == batch &&
-                  out_topk_vals.scalar_type() == at::kFloat && out_topk_vals.is_contiguous(),
-              "gaudi::paged_weighted_score_topk_out: out_topk_vals must be contiguous FP32 [B, K]");
-  const int64_t k = out_topk_vals.size(1);
   TORCH_CHECK(out_topk_idx.dim() == 2 && out_topk_idx.size(0) == batch &&
-                  out_topk_idx.size(1) == k && out_topk_idx.scalar_type() == at::kInt &&
-                  out_topk_idx.is_contiguous(),
+                  out_topk_idx.scalar_type() == at::kInt && out_topk_idx.is_contiguous(),
               "gaudi::paged_weighted_score_topk_out: out_topk_idx must be contiguous int32 [B, K]");
-  if (batch == 0 || k == 0) return {out_topk_vals, out_topk_idx};
+  const int64_t k = out_topk_idx.size(1);
+  if (emit_vals) {
+    const at::Tensor& ov = *out_topk_vals_opt;
+    require_gaudi_device(ov, "gaudi::paged_weighted_score_topk_out out_topk_vals", dev);
+    TORCH_CHECK(ov.dim() == 2 && ov.size(0) == batch && ov.size(1) == k &&
+                    ov.scalar_type() == at::kFloat && ov.is_contiguous(),
+                "gaudi::paged_weighted_score_topk_out: out_topk_vals must be contiguous FP32 [B, K]");
+  }
+  TORCH_CHECK(bmax_skip_threshold >= 0 && bmax_skip_threshold <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::paged_weighted_score_topk_out: invalid bmax_skip_threshold");
+  if (batch == 0 || k == 0) return {out_topk_vals_opt, out_topk_idx};
 
   const bool indirect = req_rows_opt.has_value() && req_rows_opt->defined();
   const bool has_lens = row_lens_opt.has_value() && row_lens_opt->defined();
@@ -3199,9 +3257,9 @@ std::tuple<at::Tensor, at::Tensor> paged_weighted_score_topk_out_impl(
   const grt_addr_t wa = resolve_tensor_addr(dev, weights);
   const grt_addr_t ka = resolve_tensor_addr(dev, k_pool);
   const grt_addr_t sa = resolve_tensor_addr(dev, slot_table);
-  const grt_addr_t va = resolve_tensor_addr(dev, out_topk_vals);
   const grt_addr_t ia = resolve_tensor_addr(dev, out_topk_idx);
-  grt_addr_t rra{}, rla{}, bma{};
+  grt_addr_t va{}, rra{}, rla{}, bma{};
+  if (emit_vals) va = resolve_tensor_addr(dev, *out_topk_vals_opt);
   if (indirect) rra = resolve_tensor_addr(dev, *req_rows_opt);
   if (has_lens) rla = resolve_tensor_addr(dev, *row_lens_opt);
   if (emit_bmax) bma = resolve_tensor_addr(dev, *out_block_max_opt);
@@ -3215,7 +3273,8 @@ std::tuple<at::Tensor, at::Tensor> paged_weighted_score_topk_out_impl(
       gaudirt::capi::to_addr_ref(ka), gaudirt::capi::to_addr_ref(sa),
       indirect ? gaudirt::capi::to_addr_ref(rra) : gaudirt::AddrRef{},
       has_lens ? gaudirt::capi::to_addr_ref(rla) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(va), gaudirt::capi::to_addr_ref(ia),
+      emit_vals ? gaudirt::capi::to_addr_ref(va) : gaudirt::AddrRef{},
+      gaudirt::capi::to_addr_ref(ia),
       emit_bmax ? gaudirt::capi::to_addr_ref(bma) : gaudirt::AddrRef{},
       static_cast<uint32_t>(batch), static_cast<uint32_t>(num_heads),
       static_cast<uint32_t>(head_dim), static_cast<uint32_t>(k_pool.size(0)),
@@ -3223,7 +3282,8 @@ std::tuple<at::Tensor, at::Tensor> paged_weighted_score_topk_out_impl(
       w_dt, static_cast<uint32_t>(slot_table.size(0)),
       static_cast<uint32_t>(slot_table.size(1)),
       static_cast<uint32_t>(slot_stride), static_cast<uint32_t>(slot_shift),
-      static_cast<uint32_t>(block_size));
+      static_cast<uint32_t>(block_size),
+      static_cast<uint32_t>(bmax_skip_threshold));
 
   std::vector<TensorSpan> reads = {
       {qa, tensor_nbytes(q)},
@@ -3234,12 +3294,12 @@ std::tuple<at::Tensor, at::Tensor> paged_weighted_score_topk_out_impl(
   if (indirect) reads.push_back({rra, tensor_nbytes(*req_rows_opt)});
   if (has_lens) reads.push_back({rla, tensor_nbytes(*row_lens_opt)});
   std::vector<TensorSpan> writes = {
-      {va, tensor_nbytes(out_topk_vals)},
       {ia, tensor_nbytes(out_topk_idx)},
   };
+  if (emit_vals) writes.push_back({va, tensor_nbytes(*out_topk_vals_opt)});
   if (emit_bmax) writes.push_back({bma, tensor_nbytes(*out_block_max_opt)});
   track_op(ctx, reads, writes, sram_bytes);
-  return {out_topk_vals, out_topk_idx};
+  return {out_topk_vals_opt, out_topk_idx};
 }
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
 
@@ -3484,11 +3544,16 @@ at::Tensor& gather_strided_2d_out_meta(const at::Tensor&, const at::Tensor&, con
                                        int64_t, int64_t) {
   return out;
 }
-std::tuple<at::Tensor, at::Tensor> paged_weighted_score_topk_out_meta(
+std::tuple<at::Tensor, at::Tensor> row_topk_dynamic_out_meta(
+    const at::Tensor&, const at::Tensor&, at::Tensor& out_values, at::Tensor& out_indices, bool) {
+  return {out_values, out_indices};
+}
+std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_meta(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-    at::Tensor& out_topk_vals, at::Tensor& out_topk_idx,
+    const std::optional<at::Tensor>& out_topk_vals, at::Tensor& out_topk_idx,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
-    const std::optional<at::Tensor>&, int64_t, int64_t, int64_t, int64_t) {
+    const std::optional<at::Tensor>&, int64_t, int64_t, int64_t, int64_t,
+    int64_t) {
   return {out_topk_vals, out_topk_idx};
 }
 
@@ -3545,7 +3610,8 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("scan_last_dim_out(Tensor input, int op, bool exclusive, Tensor(a!) out) -> Tensor(a!)");
   m.def("reduce_axis_out(Tensor input, int dim, int op, Tensor(a!) out) -> Tensor(a!)");
   m.def("gather_strided_2d_out(Tensor table, Tensor row_ids, Tensor col_ids, Tensor(o!) out, Tensor? row_lens=None, int col_stride=1, int val_shift=0) -> Tensor(o!)");
-  m.def("paged_weighted_score_topk_out(Tensor q, Tensor weights, Tensor k_pool, Tensor slot_table, Tensor(v!) out_topk_vals, Tensor(i!) out_topk_idx, Tensor? req_rows=None, Tensor? row_lens=None, Tensor(b!)? out_block_max=None, int max_cols=0, int slot_stride=1, int slot_shift=0, int block_size=0) -> (Tensor, Tensor)");
+  m.def("row_topk_dynamic_out(Tensor input, Tensor row_lens, Tensor(v!) out_values, Tensor(i!) out_indices, bool sorted=False) -> (Tensor, Tensor)");
+  m.def("paged_weighted_score_topk_out(Tensor q, Tensor weights, Tensor k_pool, Tensor slot_table, Tensor(v!)? out_topk_vals, Tensor(i!) out_topk_idx, Tensor? req_rows=None, Tensor? row_lens=None, Tensor(b!)? out_block_max=None, int max_cols=0, int slot_stride=1, int slot_shift=0, int block_size=0, int bmax_skip_threshold=0) -> (Tensor?, Tensor)");
 }
 
 #if TORCH_GAUDIRT_WITH_DEVICE
@@ -3600,6 +3666,7 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("scan_last_dim_out", TORCH_FN(scan_last_dim_out_impl));
   m.impl("reduce_axis_out", TORCH_FN(reduce_axis_out_impl));
   m.impl("gather_strided_2d_out", TORCH_FN(gather_strided_2d_out_impl));
+  m.impl("row_topk_dynamic_out", TORCH_FN(row_topk_dynamic_out_impl));
   m.impl("paged_weighted_score_topk_out", TORCH_FN(paged_weighted_score_topk_out_impl));
 }
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
@@ -3655,6 +3722,7 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("scan_last_dim_out", TORCH_FN(scan_last_dim_out_meta));
   m.impl("reduce_axis_out", TORCH_FN(reduce_axis_out_meta));
   m.impl("gather_strided_2d_out", TORCH_FN(gather_strided_2d_out_meta));
+  m.impl("row_topk_dynamic_out", TORCH_FN(row_topk_dynamic_out_meta));
   m.impl("paged_weighted_score_topk_out", TORCH_FN(paged_weighted_score_topk_out_meta));
 }
 

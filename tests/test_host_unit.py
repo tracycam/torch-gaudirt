@@ -238,10 +238,17 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
         ps_q, ps_w, ps_k, r2t_m, ps_vals, ps_idx, ridx_m, ridx_m, ps_bmax, 64, 1, 0, 8
     )
     assert pv_o.shape == (4, 64) and pi_o.shape == (4, 64)
+    pv_n, pi_n = torch.ops.gaudi.paged_weighted_score_topk_out(
+        ps_q, ps_w, ps_k, r2t_m, None, ps_idx, ridx_m, ridx_m, ps_bmax, 64, 1, 0, 8, 8
+    )
+    assert pv_n is None and pi_n.shape == (4, 64)
     pv_d, pi_d = torch.ops.gaudi.paged_weighted_score_topk_out(
         ps_q, ps_w, ps_k, gs_cols, ps_vals, ps_idx
     )
     assert pv_d.shape == (4, 64) and pi_d.shape == (4, 64)
+    rt_in = torch.empty((4, 128), dtype=torch.float32, device="meta")
+    rt_v, rt_i = torch.ops.gaudi.row_topk_dynamic_out(rt_in, ridx_m, ps_vals, ps_idx, False)
+    assert rt_v.shape == (4, 64) and rt_i.shape == (4, 64)
 
     # Device module PyTorch compatibility surface (including native torch.Stream on host-only builds)
     previous_device = torch.gaudi.current_device()
