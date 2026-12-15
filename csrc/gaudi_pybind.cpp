@@ -348,6 +348,51 @@ PYBIND11_MODULE(_C, m) {
     return ctx ? grt_context_sram_used(ctx) : 0ull;
   }, py::arg("device") = -1);
 
+  m.def("sram_mark", [](int dev) -> uint64_t {
+    size_t mark = 0u;
+    check_grt(grt_sram_mark(get_context(resolve_dev(dev)), &mark), "grt_sram_mark");
+    return static_cast<uint64_t>(mark);
+  }, py::arg("device") = -1);
+
+  m.def("sram_restore", [](uint64_t mark, int dev) {
+    check_grt(grt_sram_restore(get_context(resolve_dev(dev)), static_cast<size_t>(mark)),
+              "grt_sram_restore");
+  }, py::arg("mark"), py::arg("device") = -1);
+
+  m.def("prefetch_to_sram", [](const at::Tensor& src, uint64_t alignment) -> at::Tensor {
+    const int dev = require_gaudi_device(src, "prefetch_to_sram");
+    TORCH_CHECK(src.is_contiguous(), "prefetch_to_sram: source tensor must be contiguous");
+    grt_context_t* ctx = get_context(dev);
+    const size_t nbytes = tensor_nbytes(src);
+    const grt_addr_t src_addr = resolve_tensor_addr(dev, src);
+    if (grt_context_is_capturing(ctx) == 1 && src_addr.patch_id == 0u && src_addr.addr != 0ull) {
+      pin_addr_for_capture(dev, src_addr.addr);
+    }
+    uint64_t sram_addr = 0ull;
+    {
+      py::gil_scoped_release nogil;
+      check_grt(
+          grt_sram_prefetch(ctx, src_addr, nbytes, static_cast<size_t>(alignment), &sram_addr),
+          "grt_sram_prefetch");
+    }
+    const c10::Device device(kGaudiDeviceType, static_cast<c10::DeviceIndex>(dev));
+    auto storage = c10::Storage(
+        c10::Storage::use_byte_size_t(),
+        nbytes,
+        c10::DataPtr(reinterpret_cast<void*>(sram_addr),
+                     reinterpret_cast<void*>(sram_addr),
+                     [](void*) {},
+                     device),
+        /*allocator=*/nullptr,
+        /*resizable=*/false);
+    auto impl = c10::make_intrusive<c10::TensorImpl>(
+        std::move(storage),
+        c10::DispatchKeySet(c10::DispatchKey::PrivateUse1),
+        src.dtype());
+    impl->set_sizes_and_strides(src.sizes(), src.strides());
+    return at::Tensor(std::move(impl));
+  }, py::arg("tensor"), py::arg("alignment") = 256ull);
+
   m.def("memory_allocated", [](int dev) -> uint64_t {
     return memory_allocated(resolve_dev(dev));
   }, py::arg("device") = -1);
@@ -427,6 +472,12 @@ PYBIND11_MODULE(_C, m) {
   m.def("last_submit_seq", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
   m.def("sram_capacity", [](int) -> uint64_t { return 48ull * 1024ull * 1024ull; }, py::arg("device") = -1);
   m.def("sram_used", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
+  m.def("sram_mark", [](int) -> uint64_t { throw_no_device("sram_mark"); }, py::arg("device") = -1);
+  m.def("sram_restore", [](uint64_t, int) { throw_no_device("sram_restore"); },
+        py::arg("mark"), py::arg("device") = -1);
+  m.def("prefetch_to_sram", [](const at::Tensor&, uint64_t) -> at::Tensor {
+    throw_no_device("prefetch_to_sram");
+  }, py::arg("tensor"), py::arg("alignment") = 256ull);
   m.def("memory_allocated", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
   m.def("max_memory_allocated", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
   m.def("memory_reserved", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);

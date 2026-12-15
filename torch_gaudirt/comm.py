@@ -171,14 +171,18 @@ class GaudiComm:
         recv: Optional[torch.Tensor] = None,
         *,
         on_comm_stream: bool = False,
+        deterministic_fp32: bool = False,
     ) -> torch.Tensor:
-        """BF16 Sum AllReduce on Compute Stream (`on_comm_stream=False`) or logical Comm stream.
+        """Sum AllReduce (BF16 or FP32) on Compute Stream (`on_comm_stream=False`) or Comm stream.
 
-        Works identically in Eager mode and inside `with torch.gaudi.graph() as g:` capture
-        (supporting transparent `g.mark_param()` hot-patching onto collectively registered buffers).
+        When `deterministic_fp32=True` (or `send.dtype == torch.float32`), uses pure RDMA-Write
+        (`red_op=0`) + 24-TPC canonical ascending-rank FP32 reduction (bit-exact across all ranks,
+        runs, Eager, GraphExec, and PatchSlot replays).
         When `recv is None`, executes in-place (`recv = send`).
         """
-        return self._require_handle().all_reduce(send, recv, bool(on_comm_stream))
+        return self._require_handle().all_reduce(
+            send, recv, bool(on_comm_stream), bool(deterministic_fp32)
+        )
 
     def reduce_scatter(
         self,
@@ -186,9 +190,12 @@ class GaudiComm:
         recv: torch.Tensor,
         *,
         on_comm_stream: bool = False,
+        deterministic_fp32: bool = False,
     ) -> torch.Tensor:
-        """BF16 Sum ReduceScatter (`send`: world_size * recv_count, `recv`: recv_count)."""
-        return self._require_handle().reduce_scatter(send, recv, bool(on_comm_stream))
+        """Sum ReduceScatter (BF16 or FP32; `send`: world_size * recv_count, `recv`: recv_count)."""
+        return self._require_handle().reduce_scatter(
+            send, recv, bool(on_comm_stream), bool(deterministic_fp32)
+        )
 
     def all_gather(
         self,

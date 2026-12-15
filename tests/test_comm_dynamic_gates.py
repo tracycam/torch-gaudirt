@@ -471,6 +471,82 @@ def _worker_dynamic_comm_gate(rank: int, mods: List[int], port: int) -> None:
         "dist.reduce_scatter_tensor BF16 SUM mismatch"
     )
 
+    # 8. D1.2c: Native GaudiRT Pure RDMA-Write Deterministic FP32 Reduction (BF16 + FP32)
+    #    & RDMA-Window SRAM Weight Prefetch (`torch.gaudi.sram_scope` + `prefetch_to_sram`)
+    # 8a. Native FP32 SUM via torch.distributed (scalar count=1 < W AND 128 KiB + RS FP32)
+    for f32_n in (1, 131, 32768):
+        f32_r0 = torch.arange(f32_n, dtype=torch.float32) * 0.125 + 64.0
+        f32_r1 = torch.arange(f32_n, dtype=torch.float32) * (-0.0625) - 64.0
+        f32_t = (f32_r0 if rank == 0 else f32_r1).to(dev)
+        dist.all_reduce(f32_t, op=dist.ReduceOp.SUM)
+        torch.gaudi.synchronize(mod_id)
+        assert torch.equal(f32_t.cpu(), f32_r0 + f32_r1), f"FP32 SUM AR bit diff n={f32_n}"
+
+    f32_rs_in0 = torch.arange(1024, dtype=torch.float32) * 0.25 + 1.0
+    f32_rs_in1 = torch.arange(1024, dtype=torch.float32) * (-0.125) + 2.0
+    f32_rs_in = (f32_rs_in0 if rank == 0 else f32_rs_in1).to(dev)
+    f32_rs_out = torch.empty((512,), dtype=torch.float32, device=dev)
+    dist.reduce_scatter_tensor(f32_rs_out, f32_rs_in, op=dist.ReduceOp.SUM)
+    torch.gaudi.synchronize(mod_id)
+    sl = slice(rank * 512, (rank + 1) * 512)
+    assert torch.equal(f32_rs_out.cpu(), f32_rs_in0[sl] + f32_rs_in1[sl]), "FP32 RS bit diff"
+
+    # 8b. Explicit BF16 DeterministicFp32 (Eager + GraphExec) -> 0 bit diffs vs FP32 reference
+    bf_n = 65536
+    bf_r0 = (torch.arange(bf_n, dtype=torch.float32) * 0.001 + 32.0).to(torch.bfloat16)
+    bf_r1 = (torch.arange(bf_n, dtype=torch.float32) * (-0.0005) - 32.0).to(torch.bfloat16)
+    bf_exp = (bf_r0.float() + bf_r1.float()).to(torch.bfloat16)
+    bf_s = (bf_r0 if rank == 0 else bf_r1).to(dev)
+    bf_out = torch.empty((bf_n,), dtype=torch.bfloat16, device=dev)
+    be.all_reduce_deterministic(bf_s, bf_out)
+    torch.gaudi.synchronize(mod_id)
+    assert torch.equal(bf_out.cpu(), bf_exp), "BF16 DeterministicFp32 Eager bit diff"
+    with torch.gaudi.graph(mod_id) as g_det:
+        be.all_reduce_deterministic(bf_s, bf_out)
+    bf_out.zero_()
+    g_det.replay()
+    torch.gaudi.synchronize(mod_id)
+    assert torch.equal(bf_out.cpu(), bf_exp), "BF16 DeterministicFp32 Graph bit diff"
+    g_det.close()
+
+    # 8c. RDMA-Window SRAM Weight Prefetch (`sram_scope` + `prefetch_to_sram`) in Eager & Graph
+    pf_x_orig = (torch.ones((256, 512), dtype=torch.bfloat16) * float(rank + 1) * 0.05).to(dev)
+    pf_w_hbm = (torch.arange(512 * 512, dtype=torch.float32).reshape(512, 512) % 13 - 6).to(torch.bfloat16).to(dev) * 0.05
+    pf_x_ref = pf_x_orig.clone()
+    dist.all_reduce(pf_x_ref, op=dist.ReduceOp.SUM)
+    pf_y_ref = torch.mm(pf_x_ref, pf_w_hbm.t())
+    torch.gaudi.synchronize(mod_id)
+
+    # Eager: all_reduce_async(x) || prefetch_to_sram(w) -> wait -> torch.mm(x, w_sram.t())
+    pf_x_eag = pf_x_orig.clone()
+    assert torch.gaudi.sram_used(mod_id) == 0
+    with torch.gaudi.sram_scope(mod_id):
+        w_pf = be.all_reduce_async(pf_x_eag, "sum")
+        w_sram = torch.gaudi.prefetch_to_sram(pf_w_hbm)
+        assert torch.gaudi.sram_used(mod_id) >= pf_w_hbm.numel() * 2
+        w_pf.wait()
+        pf_y_eag = torch.mm(pf_x_eag, w_sram.t())
+    assert torch.gaudi.sram_used(mod_id) == 0
+    torch.gaudi.synchronize(mod_id)
+    assert torch.equal(pf_y_eag.cpu(), pf_y_ref.cpu()), "Eager AR||SRAM-prefetch GEMM mismatch"
+
+    # Fork-Join single GraphExec capture with SRAM weight prefetch
+    pf_x_grp = pf_x_orig.clone()
+    pf_y_grp = torch.empty_like(pf_y_ref)
+    with torch.gaudi.graph(mod_id) as g_pf:
+        with torch.gaudi.sram_scope(mod_id):
+            w_pfg = be.all_reduce_async(pf_x_grp, "sum")
+            wg_sram = torch.gaudi.prefetch_to_sram(pf_w_hbm)
+            w_pfg.wait()
+            torch.mm(pf_x_grp, wg_sram.t(), out=pf_y_grp)
+    assert torch.gaudi.sram_used(mod_id) == 0
+    pf_x_grp.copy_(pf_x_orig)
+    pf_y_grp.zero_()
+    g_pf.replay()
+    torch.gaudi.synchronize(mod_id)
+    assert torch.equal(pf_y_grp.cpu(), pf_y_ref.cpu()), "Graph AR||SRAM-prefetch GEMM mismatch"
+    g_pf.close()
+
     # Clean hardware barrier before process exit (avoids TCPStore teardown race).
     be.all_reduce_bf16(torch.ones(16, dtype=torch.bfloat16, device=dev), None, False)
     torch.gaudi.synchronize(mod_id)

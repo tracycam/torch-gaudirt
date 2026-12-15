@@ -340,6 +340,27 @@ def sram_used(device: Optional[Union[int, str, torch.device]] = None) -> int:
     return int(_C.sram_used(_normalize_device_index(device)))
 
 
+@contextlib.contextmanager
+def sram_scope(device: Optional[Union[int, str, torch.device]] = None) -> Iterator[int]:
+    """RAII scope for on-chip SRAM bump allocations (`prefetch_to_sram`); restores mark on exit."""
+    idx = _normalize_device_index(device)
+    mark = int(_C.sram_mark(idx))
+    try:
+        yield mark
+    finally:
+        _C.sram_restore(mark, idx)
+
+
+def prefetch_to_sram(tensor: torch.Tensor, *, alignment: int = 256) -> torch.Tensor:
+    """Asynchronously prefetch a contiguous HBM tensor into on-chip SRAM via 5x Compute EDMA.
+
+    Overlaps concurrently with in-flight async RDMA collectives on `Comm::stream()`.
+    Returns a non-owning Gaudi tensor view backed by the `SramArena` slice (valid until
+    the enclosing `sram_scope()` exits). Fails fast on already-SRAM sources or SRAM OOM.
+    """
+    return _C.prefetch_to_sram(tensor, int(alignment))
+
+
 def memory_allocated(device: Optional[Union[int, str, torch.device]] = None) -> int:
     return int(_C.memory_allocated(_normalize_device_index(device)))
 

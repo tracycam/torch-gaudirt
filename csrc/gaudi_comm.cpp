@@ -188,20 +188,25 @@ size_t sum_rank_bytes(const std::array<size_t, 8>& arr, uint32_t world_size, con
 // Unified Single-Source Collective Dispatch Helpers (shared by Comm & ProcessGroup)
 // =============================================================================
 
-at::Tensor comm_all_reduce_bf16_impl(grt_comm_t* h,
-                                     int device_idx,
-                                     const at::Tensor& send,
-                                     const std::optional<at::Tensor>& recv_opt,
-                                     bool on_comm_stream,
-                                     const char* where) {
+at::Tensor comm_all_reduce_impl(grt_comm_t* h,
+                                int device_idx,
+                                const at::Tensor& send,
+                                const std::optional<at::Tensor>& recv_opt,
+                                bool on_comm_stream,
+                                bool deterministic_fp32,
+                                const char* where) {
   at::Tensor recv = (recv_opt.has_value() && recv_opt->defined()) ? *recv_opt : send;
   require_gaudi_device(send, where, device_idx);
   require_gaudi_device(recv, where, device_idx);
-  TORCH_CHECK(send.is_contiguous() && recv.is_contiguous() &&
-                  send.scalar_type() == at::kBFloat16 && recv.scalar_type() == at::kBFloat16 &&
-                  send.numel() == recv.numel(),
-              where, ": contiguous matching BF16 tensors required");
+  const at::ScalarType st = send.scalar_type();
+  const bool valid_dt = (st == at::kBFloat16 || st == at::kFloat);
+  TORCH_CHECK(send.is_contiguous() && recv.is_contiguous() && valid_dt &&
+                  recv.scalar_type() == st && send.numel() == recv.numel(),
+              where, ": contiguous matching BF16 or FP32 tensors required");
   if (send.numel() == 0) return recv;
+  const bool use_det = deterministic_fp32 || (st == at::kFloat);
+  TORCH_CHECK(!(use_det && on_comm_stream),
+              where, ": deterministic FP32 / native FP32 all_reduce requires Compute stream");
   grt_context_t* ctx = get_context(device_idx);
   const bool capturing = (grt_context_is_capturing(ctx) == 1);
   const grt_addr_t sa = resolve_tensor_addr(device_idx, send);
@@ -209,35 +214,63 @@ at::Tensor comm_all_reduce_bf16_impl(grt_comm_t* h,
   pin_or_defer_addr(device_idx, capturing, on_comm_stream, sa);
   pin_or_defer_addr(device_idx, capturing, on_comm_stream, ra);
   const size_t count = static_cast<size_t>(send.numel());
-  const int32_t rc = on_comm_stream
-                         ? grt_comm_all_reduce_bf16_sum_on_comm_stream(h, ctx, sa, ra, count)
-                         : grt_comm_all_reduce_bf16_sum(h, ctx, sa, ra, count);
+  int32_t rc = GRT_OK;
+  if (use_det) {
+    rc = grt_comm_all_reduce_deterministic_fp32(
+        h, ctx, sa, ra, count, (st == at::kFloat) ? 1u : 0u);
+  } else {
+    rc = on_comm_stream
+             ? grt_comm_all_reduce_bf16_sum_on_comm_stream(h, ctx, sa, ra, count)
+             : grt_comm_all_reduce_bf16_sum(h, ctx, sa, ra, count);
+  }
   check_grt(rc, where);
   return recv;
 }
 
-at::Tensor comm_reduce_scatter_bf16_impl(grt_comm_t* h,
-                                         int device_idx,
-                                         uint32_t world_size,
-                                         const at::Tensor& send,
-                                         const at::Tensor& recv,
-                                         bool on_comm_stream,
-                                         const char* where) {
+at::Tensor comm_all_reduce_bf16_impl(grt_comm_t* h,
+                                     int device_idx,
+                                     const at::Tensor& send,
+                                     const std::optional<at::Tensor>& recv_opt,
+                                     bool on_comm_stream,
+                                     const char* where) {
+  TORCH_CHECK(send.scalar_type() == at::kBFloat16, where, ": BF16 tensor required");
+  return comm_all_reduce_impl(h, device_idx, send, recv_opt, on_comm_stream,
+                              /*deterministic_fp32=*/false, where);
+}
+
+at::Tensor comm_reduce_scatter_impl(grt_comm_t* h,
+                                    int device_idx,
+                                    uint32_t world_size,
+                                    const at::Tensor& send,
+                                    const at::Tensor& recv,
+                                    bool on_comm_stream,
+                                    bool deterministic_fp32,
+                                    const char* where) {
   require_gaudi_device(send, where, device_idx);
   require_gaudi_device(recv, where, device_idx);
-  TORCH_CHECK(send.is_contiguous() && recv.is_contiguous() &&
-                  send.scalar_type() == at::kBFloat16 && recv.scalar_type() == at::kBFloat16 &&
+  const at::ScalarType st = send.scalar_type();
+  const bool valid_dt = (st == at::kBFloat16 || st == at::kFloat);
+  TORCH_CHECK(send.is_contiguous() && recv.is_contiguous() && valid_dt &&
+                  recv.scalar_type() == st &&
                   send.numel() == recv.numel() * static_cast<int64_t>(world_size),
-              where, ": contiguous BF16 tensors with send.numel() == world_size * recv.numel() required");
+              where, ": contiguous BF16 or FP32 tensors with send.numel() == world_size * recv.numel() required");
   if (recv.numel() == 0) return recv;
+  const bool use_det = deterministic_fp32 || (st == at::kFloat);
+  TORCH_CHECK(!(use_det && on_comm_stream),
+              where, ": deterministic FP32 / native FP32 reduce_scatter requires Compute stream");
   grt_context_t* ctx = get_context(device_idx);
   const bool capturing = (grt_context_is_capturing(ctx) == 1);
   const grt_addr_t sa = resolve_tensor_addr(device_idx, send);
   const grt_addr_t ra = resolve_tensor_addr(device_idx, recv);
   pin_or_defer_addr(device_idx, capturing, on_comm_stream, sa);
   pin_or_defer_addr(device_idx, capturing, on_comm_stream, ra);
-  const int32_t rc = grt_comm_reduce_scatter_bf16_sum(
-      h, ctx, sa, ra, static_cast<size_t>(recv.numel()), on_comm_stream ? 1u : 0u);
+  const int32_t rc =
+      use_det ? grt_comm_reduce_scatter_deterministic_fp32(
+                    h, ctx, sa, ra, static_cast<size_t>(recv.numel()),
+                    (st == at::kFloat) ? 1u : 0u)
+              : grt_comm_reduce_scatter_bf16_sum(
+                    h, ctx, sa, ra, static_cast<size_t>(recv.numel()),
+                    on_comm_stream ? 1u : 0u);
   check_grt(rc, where);
   return recv;
 }
@@ -946,6 +979,16 @@ class ProcessGroupGaudi final : public c10d::Backend {
       return make_work(ctx, capturing, tensors, c10d::OpType::ALLREDUCE, {t});
     }
 
+    // Native GaudiRT FP32 SUM: pure RDMA-Write (red_op=0) + 24-TPC canonical ascending-rank FP32 sum.
+    if (t.scalar_type() == at::kFloat && opts.reduceOp == c10d::ReduceOp::SUM) {
+      const grt_addr_t addr = resolve_tensor_addr(state_->device_idx, t);
+      pin_or_defer_addr(state_->device_idx, capturing, /*on_comm_stream=*/false, addr);
+      check_grt(grt_comm_all_reduce_deterministic_fp32(
+                    comm, ctx, addr, addr, static_cast<size_t>(t.numel()), /*is_fp32=*/1u),
+                "ProcessGroupGaudi::allreduce(FP32)");
+      return make_work(ctx, capturing, tensors, c10d::OpType::ALLREDUCE, {t});
+    }
+
     // General dtype / ReduceOp path: pure-byte AllGather + 24-core reduce_axis submitted upfront.
     TORCH_CHECK(opts.reduceOp == c10d::ReduceOp::SUM ||
                     opts.reduceOp == c10d::ReduceOp::AVG ||
@@ -1083,6 +1126,17 @@ class ProcessGroupGaudi final : public c10d::Backend {
           std::nullopt, "ProcessGroupGaudi::reduce_scatter", &ev_join);
       return make_work_from_join(ev_join, capturing, {outputBuffer}, {inputBuffer, outputBuffer},
                                  c10d::OpType::_REDUCE_SCATTER_BASE);
+    }
+    if (inputBuffer.scalar_type() == at::kFloat && opts.reduceOp == c10d::ReduceOp::SUM) {
+      const grt_addr_t sa = resolve_tensor_addr(state_->device_idx, inputBuffer);
+      const grt_addr_t ra = resolve_tensor_addr(state_->device_idx, outputBuffer);
+      pin_or_defer_addr(state_->device_idx, capturing, /*on_comm_stream=*/false, sa);
+      pin_or_defer_addr(state_->device_idx, capturing, /*on_comm_stream=*/false, ra);
+      check_grt(grt_comm_reduce_scatter_deterministic_fp32(
+                    comm, ctx, sa, ra, static_cast<size_t>(outputBuffer.numel()), /*is_fp32=*/1u),
+                "ProcessGroupGaudi::reduce_scatter(FP32)");
+      return make_work(ctx, capturing, {outputBuffer}, c10d::OpType::_REDUCE_SCATTER_BASE,
+                       {inputBuffer, outputBuffer});
     }
     const int64_t recv_count_i64 = outputBuffer.numel();
     at::Tensor recv_all = at::empty({static_cast<int64_t>(size_), recv_count_i64}, inputBuffer.options());
@@ -1454,6 +1508,35 @@ class ProcessGroupGaudi final : public c10d::Backend {
     return allreduce(vec, opts);
   }
 
+  at::Tensor all_reduce_deterministic(const at::Tensor& send,
+                                      const std::optional<at::Tensor>& recv_opt) {
+    if (size_ < 2) {
+      at::Tensor recv = (recv_opt.has_value() && recv_opt->defined()) ? *recv_opt : send;
+      if (send.numel() > 0 && recv.data_ptr() != send.data_ptr()) {
+        recv.copy_(send);
+      }
+      return recv;
+    }
+    return comm_all_reduce_impl(
+        require_comm(), state_->device_idx, send, recv_opt,
+        /*on_comm_stream=*/false, /*deterministic_fp32=*/true,
+        "ProcessGroupGaudi.all_reduce_deterministic");
+  }
+
+  at::Tensor reduce_scatter_deterministic(const at::Tensor& send,
+                                          const at::Tensor& recv) {
+    if (size_ < 2) {
+      if (recv.numel() > 0 && recv.data_ptr() != send.data_ptr()) {
+        recv.view({-1}).copy_(send.view({-1}));
+      }
+      return recv;
+    }
+    return comm_reduce_scatter_impl(
+        require_comm(), state_->device_idx, static_cast<uint32_t>(size_), send, recv,
+        /*on_comm_stream=*/false, /*deterministic_fp32=*/true,
+        "ProcessGroupGaudi.reduce_scatter_deterministic");
+  }
+
   c10::intrusive_ptr<c10d::Work> barrier(
       const c10d::BarrierOptions& /*opts*/ = c10d::BarrierOptions()) override {
     synchronize_device(state_->device_idx);
@@ -1607,20 +1690,24 @@ void register_comm_bindings(py::module_& m) {
       .def("all_reduce", [](TorchGaudiCommHandle& c,
                             const at::Tensor& send,
                             const std::optional<at::Tensor>& recv_opt,
-                            bool on_comm_stream) -> at::Tensor {
-        return comm_all_reduce_bf16_impl(
+                            bool on_comm_stream,
+                            bool deterministic_fp32) -> at::Tensor {
+        return comm_all_reduce_impl(
             require_live_comm(c, "Comm.all_reduce"), c.device_idx, send, recv_opt,
-            on_comm_stream, "Comm.all_reduce");
+            on_comm_stream, deterministic_fp32, "Comm.all_reduce");
       }, py::arg("send"), py::arg("recv") = py::none(), py::arg("on_comm_stream") = false,
+         py::arg("deterministic_fp32") = false,
          py::call_guard<py::gil_scoped_release>())
       .def("reduce_scatter", [](TorchGaudiCommHandle& c,
                                 const at::Tensor& send,
                                 const at::Tensor& recv,
-                                bool on_comm_stream) -> at::Tensor {
-        return comm_reduce_scatter_bf16_impl(
+                                bool on_comm_stream,
+                                bool deterministic_fp32) -> at::Tensor {
+        return comm_reduce_scatter_impl(
             require_live_comm(c, "Comm.reduce_scatter"), c.device_idx, c.world_size,
-            send, recv, on_comm_stream, "Comm.reduce_scatter");
+            send, recv, on_comm_stream, deterministic_fp32, "Comm.reduce_scatter");
       }, py::arg("send"), py::arg("recv"), py::arg("on_comm_stream") = false,
+         py::arg("deterministic_fp32") = false,
          py::call_guard<py::gil_scoped_release>())
       .def("all_gather", [](TorchGaudiCommHandle& c,
                             const at::Tensor& send,
@@ -1739,6 +1826,12 @@ void register_comm_bindings(py::module_& m) {
       .def("wait_event", &ProcessGroupGaudi::wait_comm_event, py::arg("event_handle"))
       .def("all_reduce_bf16", &ProcessGroupGaudi::all_reduce_bf16_on_stream,
            py::arg("send"), py::arg("recv") = py::none(), py::arg("on_comm_stream") = false,
+           py::call_guard<py::gil_scoped_release>())
+      .def("all_reduce_deterministic", &ProcessGroupGaudi::all_reduce_deterministic,
+           py::arg("send"), py::arg("recv") = py::none(),
+           py::call_guard<py::gil_scoped_release>())
+      .def("reduce_scatter_deterministic", &ProcessGroupGaudi::reduce_scatter_deterministic,
+           py::arg("send"), py::arg("recv"),
            py::call_guard<py::gil_scoped_release>())
       .def("outplace_all_reduce", &ProcessGroupGaudi::outplace_all_reduce,
            py::arg("send"), py::arg("recv"), py::arg("reduce_op") = "sum",

@@ -329,13 +329,13 @@ def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
         def wait_event(self, ev_h: int) -> None:
             calls.append(("comm_wait_ev", self.device, ev_h))
 
-        def all_reduce(self, send, recv, on_comm_stream: bool):
+        def all_reduce(self, send, recv, on_comm_stream: bool, deterministic_fp32: bool = False):
             dst = send if recv is None else recv
-            calls.append(("ar", self.device, id(send), id(dst), bool(on_comm_stream)))
+            calls.append(("ar", self.device, id(send), id(dst), bool(on_comm_stream), bool(deterministic_fp32)))
             return dst
 
-        def reduce_scatter(self, send, recv, on_comm_stream: bool):
-            calls.append(("rs", self.device, id(send), id(recv), bool(on_comm_stream)))
+        def reduce_scatter(self, send, recv, on_comm_stream: bool, deterministic_fp32: bool = False):
+            calls.append(("rs", self.device, id(send), id(recv), bool(on_comm_stream), bool(deterministic_fp32)))
             return recv
 
         def all_gather(self, send, recv, on_comm_stream: bool):
@@ -415,6 +415,17 @@ def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
         def comm_create(self, dev: int, rank: int, ws: int, oob_fn):
             return StubCommHandle(dev, rank, ws, oob_fn)
 
+        def sram_mark(self, dev: int) -> int:
+            calls.append(("sram_mark", dev))
+            return 512
+
+        def sram_restore(self, mark: int, dev: int) -> None:
+            calls.append(("sram_restore", dev, mark))
+
+        def prefetch_to_sram(self, tensor, alignment: int):
+            calls.append(("prefetch_to_sram", id(tensor), alignment))
+            return tensor
+
     stub = StubC()
     monkeypatch.setattr(graph_mod, "_C", stub)
     monkeypatch.setattr(comm_mod, "_C", stub)
@@ -466,19 +477,28 @@ def test_recording_stub_graph_event_and_comm_fork_join(monkeypatch):
 
         g.close()
         assert comm.is_registered(buf1) is True
-        comm.reduce_scatter(buf1, buf2[:2])
+        comm.all_reduce(buf1, deterministic_fp32=True)
+        comm.reduce_scatter(buf1, buf2[:2], deterministic_fp32=True)
         comm.all_gather(buf2[:2], buf1)
         comm.all_to_all(buf1, buf2)
         comm.broadcast(buf1, root=1)
+        with torch.gaudi.sram_scope(2) as m:
+            assert m == 512
+            pf = torch.gaudi.prefetch_to_sram(buf1, alignment=512)
+            assert pf is buf1
         comm.unregister_buffer(buf2)
         comm.unregister_buffer(buf1)
 
     assert ("comm_close", 2) in calls
-    assert any(c[0] == "ar" and c[4] is True for c in calls)
-    assert any(c[0] == "rs" for c in calls)
+    assert any(c[0] == "ar" and c[4] is True and c[5] is False for c in calls)
+    assert any(c[0] == "ar" and c[4] is False and c[5] is True for c in calls)
+    assert any(c[0] == "rs" and c[5] is True for c in calls)
     assert any(c[0] == "ag" for c in calls)
     assert any(c[0] == "a2a" for c in calls)
     assert any(c[0] == "bcast" and c[3] == 1 for c in calls)
+    assert ("sram_mark", 2) in calls
+    assert ("prefetch_to_sram", id(buf1), 512) in calls
+    assert ("sram_restore", 2, 512) in calls
 
 
 def test_b20_streaming_meta_ops():
