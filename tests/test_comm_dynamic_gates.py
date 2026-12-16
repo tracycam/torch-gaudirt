@@ -685,6 +685,60 @@ def _worker_dynamic_comm_gate(rank: int, mods: List[int], port: int) -> None:
         assert torch.equal(r77_a.cpu(), _make_pattern(0, 256, torch.int32, salt=771))
         assert torch.equal(r77_b.cpu(), _make_pattern(0, 256, torch.int32, salt=772))
 
+    # 11c. Mismatched P2P batching across ranks (per-message progress deadlock-freedom):
+    #      Rank 0 submits ONE coalesced batch [send(tag=81), send(tag=82)], while Rank 1
+    #      posts recv(tag=81) and blocks on wait() BEFORE posting recv(tag=82)!
+    s81 = _make_pattern(0, 256, torch.int32, salt=881).to(dev)
+    s82 = _make_pattern(0, 256, torch.int32, salt=882).to(dev)
+    r81 = torch.empty((256,), dtype=torch.int32, device=dev)
+    r82 = torch.empty((256,), dtype=torch.int32, device=dev)
+    if rank == 0:
+        reqs_mb = dist.batch_isend_irecv([
+            dist.P2POp(dist.isend, s81, 1, tag=81),
+            dist.P2POp(dist.isend, s82, 1, tag=82),
+        ])
+        for req in reqs_mb:
+            req.wait()
+            assert req.is_completed() and req.is_success()
+    else:
+        w81 = dist.irecv(r81, src=0, tag=81)
+        w81.wait()
+        assert w81.is_completed() and w81.is_success()
+        w82 = dist.irecv(r82, src=0, tag=82)
+        w82.wait()
+        assert w82.is_completed() and w82.is_success()
+    torch.gaudi.synchronize(mod_id)
+    if rank == 1:
+        assert torch.equal(r81.cpu(), _make_pattern(0, 256, torch.int32, salt=881))
+        assert torch.equal(r82.cpu(), _make_pattern(0, 256, torch.int32, salt=882))
+
+    # 11d. Bidirectional asymmetric batching: Rank 0 batches [send(83), recv(84)] while Rank 1
+    #      synchronously waits on recv(83) BEFORE posting send(84)!
+    s83 = _make_pattern(0, 256, torch.int32, salt=883).to(dev)
+    s84 = _make_pattern(1, 256, torch.int32, salt=884).to(dev)
+    r83 = torch.empty((256,), dtype=torch.int32, device=dev)
+    r84 = torch.empty((256,), dtype=torch.int32, device=dev)
+    if rank == 0:
+        reqs_bi = dist.batch_isend_irecv([
+            dist.P2POp(dist.isend, s83, 1, tag=83),
+            dist.P2POp(dist.irecv, r84, 1, tag=84),
+        ])
+        for req in reqs_bi:
+            req.wait()
+            assert req.is_completed() and req.is_success()
+    else:
+        w83 = dist.irecv(r83, src=0, tag=83)
+        w83.wait()
+        assert w83.is_completed() and w83.is_success()
+        w84 = dist.isend(s84, dst=0, tag=84)
+        w84.wait()
+        assert w84.is_completed() and w84.is_success()
+    torch.gaudi.synchronize(mod_id)
+    if rank == 0:
+        assert torch.equal(r84.cpu(), _make_pattern(1, 256, torch.int32, salt=884))
+    else:
+        assert torch.equal(r83.cpu(), _make_pattern(0, 256, torch.int32, salt=883))
+
     # Clean hardware barrier before process exit (avoids TCPStore teardown race).
     be.all_reduce_bf16(torch.ones(16, dtype=torch.bfloat16, device=dev), None, False)
     torch.gaudi.synchronize(mod_id)

@@ -672,7 +672,16 @@ class GaudiWork final : public c10d::Work {
     if (p2p_work_ != nullptr) {
       int32_t done = 0;
       const int32_t rc = grt_p2p_work_is_completed(p2p_work_, &done);
-      if (rc == GRT_OK && done != 0) {
+      if (rc != GRT_OK) {
+        failed_ = true;
+        completed_ = true;
+        return true;
+      }
+      if (done != 0) {
+        int32_t ok = 1;
+        if (grt_p2p_work_is_success(p2p_work_, &ok) != GRT_OK || ok == 0) {
+          failed_ = true;
+        }
         completed_ = true;
         return true;
       }
@@ -681,6 +690,11 @@ class GaudiWork final : public c10d::Work {
     if (ev_ == nullptr) return true;
     if (is_capture_token_) return joined_;
     const int32_t rc = grt_event_query(ev_);
+    if (rc < 0) {
+      failed_ = true;
+      completed_ = true;
+      return true;
+    }
     if (rc > 0) {
       grt_event_destroy(std::exchange(ev_, nullptr));
       completed_ = true;
@@ -689,21 +703,41 @@ class GaudiWork final : public c10d::Work {
     return false;
   }
 
-  bool isSuccess() const override { return true; }
+  bool isSuccess() const override {
+    if (failed_) return false;
+    if (p2p_work_ != nullptr) {
+      int32_t ok = 1;
+      if (grt_p2p_work_is_success(p2p_work_, &ok) != GRT_OK || ok == 0) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   std::vector<at::Tensor> result() override { return outputs_; }
 
   void synchronize() override {
-    if (joined_) return;
-    joined_ = true;
+    if (joined_ && !failed_) return;
     if (p2p_work_ != nullptr && device_idx_ >= 0) {
       grt_context_t* ctx = get_context(device_idx_);
-      check_grt(grt_p2p_work_wait_compute(p2p_work_, ctx), "GaudiWork::synchronize");
+      const int32_t rc = grt_p2p_work_wait_compute(p2p_work_, ctx);
+      if (rc != GRT_OK) {
+        failed_ = true;
+        completed_ = true;
+        check_grt(rc, "GaudiWork::synchronize");
+      }
+      joined_ = true;
       return;
     }
+    joined_ = true;
     if (needs_stream_join_ && ev_ != nullptr && device_idx_ >= 0) {
       grt_context_t* ctx = get_context(device_idx_);
-      check_grt(grt_stream_wait_event(ctx, ev_), "GaudiWork::synchronize");
+      const int32_t rc = grt_stream_wait_event(ctx, ev_);
+      if (rc != GRT_OK) {
+        failed_ = true;
+        completed_ = true;
+        check_grt(rc, "GaudiWork::synchronize");
+      }
       if (is_capture_token_) {
         grt_event_destroy(std::exchange(ev_, nullptr));
         completed_ = true;
@@ -713,22 +747,32 @@ class GaudiWork final : public c10d::Work {
 
   bool wait(std::chrono::milliseconds /*timeout*/ = kNoTimeout) override {
     synchronize();
-    if (!is_capture_token_ && blocking_wait_enabled() && !completed_) {
+    if (!is_capture_token_ && blocking_wait_enabled()) {
       if (p2p_work_ != nullptr) {
         check_sync_allowed("GaudiWork::wait");
-        check_grt(grt_p2p_work_wait_host(p2p_work_), "GaudiWork::wait");
+        const int32_t rc = grt_p2p_work_wait_host(p2p_work_);
+        if (rc != GRT_OK) {
+          failed_ = true;
+          completed_ = true;
+          check_grt(rc, "GaudiWork::wait");
+        }
         grt_p2p_work_destroy(std::exchange(p2p_work_, nullptr));
         completed_ = true;
         return true;
       }
-      if (ev_ != nullptr) {
+      if (ev_ != nullptr && !completed_) {
         check_sync_allowed("GaudiWork::wait");
-        check_grt(grt_event_sync(ev_), "GaudiWork::wait");
+        const int32_t rc = grt_event_sync(ev_);
+        if (rc != GRT_OK) {
+          failed_ = true;
+          completed_ = true;
+          check_grt(rc, "GaudiWork::wait");
+        }
         grt_event_destroy(std::exchange(ev_, nullptr));
         completed_ = true;
       }
     }
-    return true;
+    return !failed_;
   }
 
  private:
@@ -739,6 +783,7 @@ class GaudiWork final : public c10d::Work {
   bool is_capture_token_ = false;
   bool joined_ = false;
   bool completed_ = false;
+  bool failed_ = false;
   std::vector<at::Tensor> outputs_;
   std::vector<at::Tensor> keep_tensors_;
 };
