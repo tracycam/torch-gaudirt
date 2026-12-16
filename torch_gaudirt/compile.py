@@ -19,6 +19,7 @@ captures cleanly inside `torch.gaudi.graph`.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import inspect
 import logging
 import math
 import operator
@@ -226,18 +227,103 @@ def _collect_tensor_args(node: fx.Node) -> List[fx.Node]:
     return _extract_nodes(node.args) + _extract_nodes(node.kwargs)
 
 
+_SIG_CACHE: Dict[Any, Optional[inspect.Signature]] = {}
+
+
+def _get_cached_signature(fn: Any) -> Optional[inspect.Signature]:
+    try:
+        if fn in _SIG_CACHE:
+            return _SIG_CACHE[fn]
+    except TypeError:
+        return None
+    try:
+        sig = inspect.signature(fn)
+    except (ValueError, TypeError):
+        sig = None
+    try:
+        _SIG_CACHE[fn] = sig
+    except TypeError:
+        pass
+    return sig
+
+
+def _bind_call_args(node: fx.Node) -> Optional[Dict[str, Any]]:
+    """Bind positional + keyword arguments of `node` to canonical parameter names via
+    PyTorch `_schema` or `inspect.signature`. Returns None if signature is unavailable."""
+    if node.op != "call_function":
+        return None
+    schema = getattr(node.target, "_schema", None)
+    if schema is not None:
+        try:
+            bound: Dict[str, Any] = {}
+            for idx, arg_spec in enumerate(schema.arguments):
+                if idx < len(node.args):
+                    bound[arg_spec.name] = node.args[idx]
+                elif arg_spec.name in node.kwargs:
+                    bound[arg_spec.name] = node.kwargs[arg_spec.name]
+            return bound
+        except Exception:
+            return None
+    sig = _get_cached_signature(node.target)
+    if sig is None:
+        return None
+    try:
+        ba = sig.bind_partial(*node.args, **node.kwargs)
+        return dict(ba.arguments)
+    except Exception:
+        return None
+
+
 def _out_kwarg_nodes(node: fx.Node) -> List[fx.Node]:
-    if "out" not in node.kwargs or node.kwargs["out"] is None:
+    out_val = node.kwargs.get("out", None)
+    if out_val is None:
+        bound = _bind_call_args(node)
+        if bound is not None:
+            out_val = bound.get("out", None)
+    if out_val is None:
         return []
-    return _extract_nodes(node.kwargs["out"])
+    return _extract_nodes(out_val)
 
 
 def _has_out_kwarg(node: fx.Node) -> bool:
-    return "out" in node.kwargs and node.kwargs["out"] is not None
+    if "out" in node.kwargs and node.kwargs["out"] is not None:
+        return True
+    bound = _bind_call_args(node)
+    return bound is not None and bound.get("out", None) is not None
 
 
 def _is_inplace_kwarg(node: fx.Node) -> bool:
-    return bool(node.kwargs.get("inplace", False))
+    if bool(node.kwargs.get("inplace", False)):
+        return True
+    bound = _bind_call_args(node)
+    if bound is not None and "inplace" in bound:
+        val = bound["inplace"]
+        # If `inplace` is a dynamic FX node or truthy literal, treat as mutating!
+        return isinstance(val, fx.Node) or bool(val)
+    return False
+
+
+def _to_copy_flag(node: fx.Node) -> Optional[bool]:
+    """Return True if `to()` forces fresh copy, False if provably copy=False, None if unknown."""
+    if node.op == "call_function" and node.target is torch.ops.aten._to_copy.default:
+        return True
+    if "copy" in node.kwargs:
+        val = node.kwargs["copy"]
+        return None if isinstance(val, fx.Node) else bool(val)
+    bound = _bind_call_args(node)
+    if bound is not None and "copy" in bound:
+        val = bound["copy"]
+        return None if isinstance(val, fx.Node) else bool(val)
+    if node.op == "call_method" and node.target == "to":
+        # Tensor.to overloads:
+        #   to(dtype, non_blocking=False, copy=False, memory_format=...)
+        #   to(device, dtype, non_blocking=False, copy=False, memory_format=...)
+        #   to(other, non_blocking=False, copy=False)
+        # Positional args beyond arg[1] may carry `copy=True`.
+        if len(node.args) > 2:
+            return None
+        return False
+    return False
 
 
 def _is_maybe_aliasing_copy_op(node: fx.Node) -> bool:
@@ -251,7 +337,7 @@ def _is_maybe_aliasing_copy_op(node: fx.Node) -> bool:
         "bool",
         "type_as",
     ):
-        return not bool(node.kwargs.get("copy", False))
+        return _to_copy_flag(node) is not True
     if node.op == "call_function" and node.target in (
         torch.ops.aten.contiguous.default,
         torch.ops.aten.to.dtype,
@@ -259,7 +345,137 @@ def _is_maybe_aliasing_copy_op(node: fx.Node) -> bool:
         torch.ops.aten.to.dtype_layout,
         torch.ops.aten.to.other,
     ):
-        return not bool(node.kwargs.get("copy", False))
+        return _to_copy_flag(node) is not True
+    return False
+
+
+_INPLACE_OPERATORS = frozenset(
+    {
+        operator.iadd,
+        operator.isub,
+        operator.imul,
+        operator.itruediv,
+        operator.ifloordiv,
+        operator.imod,
+        operator.ipow,
+        operator.ilshift,
+        operator.irshift,
+        operator.iand,
+        operator.ixor,
+        operator.ior,
+        operator.imatmul,
+    }
+)
+
+_PURE_OPERATORS = frozenset(
+    {
+        operator.add,
+        operator.sub,
+        operator.mul,
+        operator.truediv,
+        operator.floordiv,
+        operator.mod,
+        operator.pow,
+        operator.lshift,
+        operator.rshift,
+        operator.and_,
+        operator.xor,
+        operator.or_,
+        operator.matmul,
+        operator.neg,
+        operator.pos,
+        operator.abs,
+        operator.invert,
+        operator.eq,
+        operator.ne,
+        operator.lt,
+        operator.le,
+        operator.gt,
+        operator.ge,
+        operator.getitem,
+        getattr,
+    }
+)
+
+
+def _schema_aliasing_arg_nodes(node: fx.Node) -> Optional[List[fx.Node]]:
+    """Use PyTorch OpOverload schema alias_info to find all input args that may alias the return."""
+    if node.op != "call_function":
+        return None
+    schema = getattr(node.target, "_schema", None)
+    if schema is None:
+        return None
+    try:
+        ret_sets: Set[str] = set()
+        for ret in schema.returns:
+            ai = getattr(ret, "alias_info", None)
+            if ai is not None:
+                ret_sets.update(getattr(ai, "before_set", ()))
+                ret_sets.update(getattr(ai, "after_set", ()))
+        if not ret_sets:
+            return []
+        aliased: List[fx.Node] = []
+        for idx, arg_spec in enumerate(schema.arguments):
+            ai = getattr(arg_spec, "alias_info", None)
+            if ai is None:
+                continue
+            arg_sets = set(getattr(ai, "before_set", ())) | set(getattr(ai, "after_set", ()))
+            if ret_sets & arg_sets:
+                if idx < len(node.args):
+                    aliased.extend(_extract_nodes(node.args[idx]))
+                elif arg_spec.name in node.kwargs:
+                    aliased.extend(_extract_nodes(node.kwargs[arg_spec.name]))
+        return aliased
+    except Exception:
+        return None
+
+
+def _is_known_pure_call_function(node: fx.Node) -> bool:
+    """Return True iff `call_function` node is provably side-effect-free (no mutation)."""
+    target = node.target
+    if target in _PURE_OPERATORS or target in _VIEW_FUNCS:
+        return True
+    if target in (
+        torch.clone,
+        torch.detach,
+        torch.contiguous if hasattr(torch, "contiguous") else None,
+        torch.ops.aten.clone.default,
+        torch.ops.aten.detach.default,
+        torch.ops.aten.alias.default,
+        torch.ops.aten.contiguous.default,
+        torch.ops.aten._to_copy.default,
+        torch.ops.aten.to.dtype,
+        torch.ops.aten.to.device,
+        torch.ops.aten.to.dtype_layout,
+        torch.ops.aten.to.other,
+    ):
+        return True
+    op_name, _, _ = _resolve_method_or_func(node)
+    if op_name:
+        return True
+    # Standard non-mutating torch / F / aten functions without `_schema` (e.g. Python wrappers
+    # like `torch.nn.functional.linear`, `torch.matmul`, `torch.cat`, `torch.stack`, etc.):
+    # trust known pure namespaces only when name does not indicate mutation.
+    mod = getattr(target, "__module__", "") or ""
+    if mod.startswith(("torch.nn.functional", "torch._C", "torch.ops.aten")):
+        name = getattr(target, "__name__", None) or str(target)
+        parts = name.split(".")
+        base_name = parts[-2] if len(parts) >= 2 else parts[0]
+        overload = parts[-1] if len(parts) >= 2 else ""
+        if not (
+            name.endswith("_")
+            or base_name.endswith("_")
+            or name.endswith("_out")
+            or overload == "out"
+            or overload.startswith("out_")
+            or "._out" in name
+            or "_out." in name
+            or "copy_" in name
+            or "index_put" in name
+            or "scatter_" in name
+            or "scatter_add" in name
+        ):
+            return True
     return False
 
 
@@ -270,15 +486,26 @@ def _is_mutating_node(node: fx.Node) -> bool:
         name = str(node.target)
         return name.endswith("_") and not (name.startswith("__") and name.endswith("__"))
     if node.op == "call_function":
-        if node.target in (operator.setitem, operator.delitem, setattr, delattr):
+        if (
+            node.target in _INPLACE_OPERATORS
+            or node.target in (operator.setitem, operator.delitem, setattr, delattr)
+        ):
             return True
         schema = getattr(node.target, "_schema", None)
         if schema is not None:
             try:
                 if schema.is_mutable:
                     return True
+                # Schema explicitly declares non-mutable: trust it unless name flags collective/out.
+                name = getattr(node.target, "__name__", None) or str(node.target)
+                if any(
+                    tok in name
+                    for tok in ("all_reduce", "reduce_scatter", "all_gather", "broadcast")
+                ):
+                    return True
+                return False
             except Exception:
-                pass
+                return True
         name = getattr(node.target, "__name__", None) or str(node.target)
         parts = name.split(".")
         base_name = parts[-2] if len(parts) >= 2 else parts[0]
@@ -301,6 +528,8 @@ def _is_mutating_node(node: fx.Node) -> bool:
             or "scatter_add" in name
         ):
             return True
+        # Sound-by-default: any unknown callable without a verified pure signature may mutate.
+        return not _is_known_pure_call_function(node)
     if node.op == "call_module":
         # Unknown nn.Module calls may mutate buffers or issue collectives.
         return not str(node.target).startswith("_gaudi_codegen_")
@@ -321,7 +550,9 @@ def _written_arg_nodes(node: fx.Node) -> List[fx.Node]:
             written.append(node.args[0])
         return written
     if node.op == "call_function":
-        if node.target is operator.setitem and node.args and isinstance(node.args[0], fx.Node):
+        if (
+            node.target in _INPLACE_OPERATORS or node.target is operator.setitem
+        ) and node.args and isinstance(node.args[0], fx.Node):
             written.append(node.args[0])
             return written
         schema = getattr(node.target, "_schema", None)
@@ -426,7 +657,15 @@ class _EffectAnalysis:
 
         # 1. Build alias equivalence classes in topological order.
         for node in gm.graph.nodes:
-            if _is_view_node(node) or _is_maybe_aliasing_copy_op(node):
+            schema_aliases = _schema_aliasing_arg_nodes(node)
+            if schema_aliases is not None:
+                for a in schema_aliases:
+                    self.union(node, a)
+                if _is_mutating_node(node):
+                    for w in _written_arg_nodes(node):
+                        if _has_out_kwarg(node) or _is_inplace_kwarg(node):
+                            self.union(node, w)
+            elif _is_view_node(node) or _is_maybe_aliasing_copy_op(node):
                 if node.args and isinstance(node.args[0], fx.Node):
                     self.union(node, node.args[0])
             elif _is_mutating_node(node):
@@ -435,11 +674,16 @@ class _EffectAnalysis:
                     for w in _out_kwarg_nodes(node):
                         self.union(node, w)
                 elif node.args and isinstance(node.args[0], fx.Node) and (
-                    node.op == "call_method" or _is_inplace_kwarg(node)
+                    node.op == "call_method"
+                    or _is_inplace_kwarg(node)
+                    or (node.op == "call_function" and node.target in _INPLACE_OPERATORS)
                 ):
                     self.union(node, node.args[0])
                 elif len(written) == 1:
                     self.union(node, written[0])
+                else:
+                    for arg in _collect_tensor_args(node):
+                        self.union(node, arg)
             elif node.op == "call_module" and not str(node.target).startswith("_gaudi_codegen_"):
                 for arg in _collect_tensor_args(node):
                     self.union(node, arg)
@@ -546,11 +790,10 @@ def _is_noop_to(node: fx.Node) -> Optional[Tuple[fx.Node, bool]]:
             return None
     except Exception:
         return None
-    # `aten._to_copy.default` and `to(..., copy=True)` ALWAYS allocate fresh storage.
-    is_fresh_alloc = (
-        (node.op == "call_function" and node.target is torch.ops.aten._to_copy.default)
-        or bool(node.kwargs.get("copy", False))
-    )
+    # `aten._to_copy.default`, `to(..., copy=True)`, or any `to()` whose `copy` flag is not
+    # statically proven False must be treated as fresh-storage allocations.
+    copy_flag = _to_copy_flag(node)
+    is_fresh_alloc = (copy_flag is not False)
     return (src, is_fresh_alloc)
 
 
@@ -734,9 +977,13 @@ def _canonicalize_and_dce(gm: fx.GraphModule) -> int:
 
                 if cand_src is not None and effects.can_fold_fresh_storage(node, cand_src):
                     v_src = _node_val(cand_src)
+                    # Strictly integer-only identities: IEEE-754 floating-point signed zero
+                    # (`(-0.0) + 0.0 == +0.0 != -0.0`) and NaN semantics are NOT identity-preserving.
                     if (
                         isinstance(v_src, torch.Tensor)
                         and isinstance(out_v, torch.Tensor)
+                        and not out_v.is_floating_point()
+                        and not out_v.is_complex()
                         and v_src.dtype == out_v.dtype
                         and v_src.device == out_v.device
                         and _shape_eq(v_src.shape, out_v.shape)

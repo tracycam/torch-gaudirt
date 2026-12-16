@@ -475,3 +475,89 @@ def test_detach_preserves_metadata_isolation():
     c_pure = torch.compile(pure_detach_compute, backend="gaudi", fullgraph=True)
     xp = torch.arange(6, dtype=torch.float32).reshape(2, 3).to(dev)
     torch.testing.assert_close(c_pure(xp).cpu(), xp.cpu() + 1.0)
+
+
+def test_clone_followed_by_inplace_operator_preserves_input():
+    """Regression: `y = x.clone(); y += 2; return y - x` must NOT fold clone or mutate x."""
+    dev = _need_device()
+
+    def fn_iadd(x):
+        y = x.clone()
+        y += 2.0
+        return y - x
+
+    def fn_imul_isub(x):
+        y = x.clone()
+        y *= 3.0
+        y -= 1.0
+        return y - x
+
+    def fn_setitem(x):
+        y = x.clone()
+        y[0] = 99.0
+        return y - x
+
+    for target_dev in ("cpu", dev):
+        for fn, expected in (
+            (fn_iadd, torch.tensor([2.0, 2.0, 2.0, 2.0])),
+            (fn_imul_isub, torch.tensor([1.0, 3.0, 5.0, 7.0])),
+            (fn_setitem, torch.tensor([98.0, 0.0, 0.0, 0.0])),
+        ):
+            torch._dynamo.reset()
+            cfn = torch.compile(fn, backend="gaudi", fullgraph=True)
+            x0 = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+            x = x0.clone().to(target_dev)
+            out = cfn(x).cpu()
+            torch.testing.assert_close(out, expected)
+            torch.testing.assert_close(x.cpu(), x0)
+
+
+def test_positional_copy_inplace_and_ieee754_signed_zero():
+    """Regressions for positional copy/inplace args and IEEE-754 signed-zero preservation."""
+    dev = _need_device()
+
+    def fn_pos_to_copy(x):
+        y = x.to(x.dtype, False, True)
+        y += 1.0
+        return y - x
+
+    def fn_pos_relu_inplace(x):
+        y = x.clone()
+        F.relu(y, True)
+        return y - x
+
+    def fn_pos_silu_inplace(x):
+        y = x.clone()
+        F.silu(y, True)
+        return y - x
+
+    def fn_neg_zero_add(x):
+        return 1.0 / (x + 0.0)
+
+    for target_dev in ("cpu", dev):
+        # 1. Positional `to(dtype, False, True)` forces fresh copy
+        torch._dynamo.reset()
+        c_to = torch.compile(fn_pos_to_copy, backend="gaudi", fullgraph=True)
+        x0 = torch.tensor([1.0, 2.0], dtype=torch.float32)
+        x = x0.clone().to(target_dev)
+        torch.testing.assert_close(c_to(x).cpu(), torch.tensor([1.0, 1.0]))
+        torch.testing.assert_close(x.cpu(), x0)
+
+        # 2. Positional `F.relu(y, True)` and `F.silu(y, True)` mutate `y` without folding `clone()`
+        for fn in (fn_pos_relu_inplace, fn_pos_silu_inplace):
+            torch._dynamo.reset()
+            cfn = torch.compile(fn, backend="gaudi", fullgraph=True)
+            xr0 = torch.tensor([-1.0, 4.0], dtype=torch.float32)
+            xr = xr0.clone().to(target_dev)
+            ref = fn(xr0.clone())
+            torch.testing.assert_close(cfn(xr).cpu(), ref)
+            torch.testing.assert_close(xr.cpu(), xr0)
+
+        # 3. IEEE-754 signed zero: `1.0 / ((-0.0) + 0.0)` must be `+inf`, NEVER `-inf`!
+        torch._dynamo.reset()
+        c_nz = torch.compile(fn_neg_zero_add, backend="gaudi", fullgraph=True)
+        xz = torch.tensor([-0.0, -0.0], dtype=torch.float32).to(target_dev)
+        got_nz = c_nz(xz).cpu()
+        assert torch.all(torch.isposinf(got_nz)), f"expected +inf, got {got_nz}"
+
+
