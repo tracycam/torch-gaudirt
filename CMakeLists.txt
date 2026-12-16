@@ -49,6 +49,7 @@ if(TORCH_GAUDIRT_BUILD_DEVICE)
     csrc/gaudi_runtime.cpp
     csrc/gaudi_aten_ops.cpp
     csrc/gaudi_custom_ops.cpp
+    csrc/gaudi_codegen_bridge.cpp
     csrc/gaudi_comm.cpp
     csrc/gaudi_pybind.cpp
   )
@@ -96,6 +97,7 @@ else()
   # and the exact GaudiRT C++ MoE planner for CPU-only CI verification.
   add_library(_C MODULE
     csrc/gaudi_custom_ops.cpp
+    csrc/gaudi_codegen_bridge.cpp
     csrc/gaudi_pybind.cpp
     "${GAUDIRT_SOURCE_DIR}/src/ops/moe_plan.cpp"
   )

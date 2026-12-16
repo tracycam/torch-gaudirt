@@ -28,6 +28,7 @@ namespace torch_gaudirt {
 #if TORCH_GAUDIRT_WITH_DEVICE
 void register_comm_bindings(py::module_& m);
 #endif
+void register_codegen_bindings(py::module_& m);
 
 namespace {
 
@@ -894,6 +895,7 @@ PYBIND11_MODULE(_C, m) {
         [](py::object, int, int, int) { throw_no_device("create_process_group_gaudi"); },
         py::arg("store"), py::arg("rank"), py::arg("size"), py::arg("device") = -1);
 #endif
+  register_codegen_bindings(m);
 }
 
 }  // namespace torch_gaudirt

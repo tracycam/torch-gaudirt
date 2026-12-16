@@ -50,6 +50,7 @@ from .comm import (  # noqa: E402
     unregister_comm_buffer,
 )
 from .graph import GaudiGraph, GraphSlot, GraphStats, PatchSlotHandle  # noqa: E402
+from . import compile  # noqa: E402
 from . import ops  # noqa: E402
 from . import profiler  # noqa: E402
 
@@ -69,6 +70,7 @@ def _register_backend() -> None:
         torch.distributed.Backend.register_backend(
             "gaudi", _create_process_group_gaudi, extended_api=True, devices=["gaudi"]
         )
+    compile.register_compile_backend()
     atexit.register(_C.shutdown)
     _REGISTERED = True
 
@@ -133,6 +135,7 @@ __all__ = [
     "PatchSlotHandle",
     "Stream",
     "borrow_grt_context",
+    "compile",
     "context_id",
     "current_device",
     "current_stream",

@@ -1,0 +1,311 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Silicon & host verification gates for `torch.compile(backend="gaudi")`."""
+
+from __future__ import annotations
+
+import os
+import time
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+import torch_gaudirt
+
+
+def _dev_idx() -> int:
+    return int(os.environ.get("GAUDI_TEST_MODULE_ID", os.environ.get("GAUDI_MODULE_ID", "4")))
+
+
+def _need_device() -> torch.device:
+    if not torch_gaudirt.has_device_support():
+        pytest.skip("torch-gaudirt built without device support")
+    idx = _dev_idx()
+    torch.gaudi.set_device(idx)
+    return torch.device(f"gaudi:{idx}")
+
+
+def _randn(shape, dtype, dev: torch.device) -> torch.Tensor:
+    return torch.randn(shape, dtype=dtype).to(dev)
+
+
+def _capture_tpc_count(dev: torch.device, fn, *args) -> tuple[object, int]:
+    """Capture `fn(*args)` in a GaudiGraph and return (output, num_tpc_ops)."""
+    # Warm up first so any lazy kernel compilation completes before capture.
+    _ = fn(*args)
+    torch.gaudi.synchronize(dev.index)
+    pool = torch.gaudi.graph_pool_handle()
+    with torch.gaudi.graph(dev.index, pool=pool) as g:
+        out = fn(*args)
+    stats = g.stats
+    with torch.gaudi.forbid_sync():
+        g.replay()
+    torch.gaudi.synchronize(dev.index)
+    tpc = int(stats.num_tpc_ops)
+    g.close()
+    return out, tpc
+
+
+def test_backend_registered_and_cpu_passthrough():
+    assert "gaudi" in torch._dynamo.list_backends()
+
+    def f(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return (x.clone() + y) * 2.0
+
+    torch._dynamo.reset()
+    cf = torch.compile(f, backend="gaudi")
+    x = torch.randn(4, 16)
+    y = torch.randn(4, 16)
+    out = cf(x, y)
+    torch.testing.assert_close(out, f(x, y))
+
+
+def test_clone_elimination_respects_mutation_safety():
+    # Pure read-only clone is eliminated, while clone protecting a later in-place
+    # mutation MUST be preserved!
+    def safe_fn(x: torch.Tensor) -> torch.Tensor:
+        y = x.clone()
+        y.add_(1.0)
+        return x + y
+
+    torch._dynamo.reset()
+    cf = torch.compile(safe_fn, backend="gaudi")
+    x_ref = torch.tensor([1.0, 2.0, 3.0])
+    x_test = x_ref.clone()
+    out_ref = safe_fn(x_ref)
+    out_test = cf(x_test)
+    torch.testing.assert_close(out_test, out_ref)
+    torch.testing.assert_close(x_test, torch.tensor([1.0, 2.0, 3.0]))
+
+
+def test_pointwise_fusion_and_op_reduction():
+    dev = _need_device()
+
+    def fn(x, scale_row, bias_col, gate):
+        y = x.clone().contiguous()
+        y = (y * scale_row + bias_col) * F.silu(gate)
+        mask = y > 0.0
+        return torch.where(mask, y * 1.25, y * 0.25)
+
+    torch._dynamo.reset()
+    torch_gaudirt.compile.reset_compile_stats()
+    cfn = torch.compile(fn, backend="gaudi")
+
+    for dtype, atol, rtol in [(torch.bfloat16, 2e-2, 2e-2), (torch.float32, 1e-4, 1e-4)]:
+        x = _randn((32, 256), dtype, dev)
+        scale_row = _randn((32, 1), dtype, dev)
+        bias_col = _randn((256,), dtype, dev)
+        gate = _randn((32, 256), dtype, dev)
+
+        ref, tpc_eager = _capture_tpc_count(dev, fn, x, scale_row, bias_col, gate)
+        out, tpc_comp = _capture_tpc_count(dev, cfn, x, scale_row, bias_col, gate)
+
+        torch.testing.assert_close(out.cpu(), ref.cpu(), atol=atol, rtol=rtol)
+        assert tpc_comp == 1, f"expected 1 fused TPC op for {dtype}, got {tpc_comp} (eager={tpc_eager})"
+        assert tpc_eager >= 5
+
+    # Zero-length boundary check
+    x0 = torch.empty(0, 256, dtype=torch.bfloat16, device=dev)
+    s0 = torch.empty(0, 1, dtype=torch.bfloat16, device=dev)
+    b0 = _randn((256,), torch.bfloat16, dev)
+    g0 = torch.empty(0, 256, dtype=torch.bfloat16, device=dev)
+    out0 = cfn(x0, s0, b0, g0)
+    assert tuple(out0.shape) == (0, 256) and out0.dtype == torch.bfloat16
+
+
+def test_split_pair_swiglu_single_kernel():
+    dev = _need_device()
+
+    def swiglu_fn(gate_up: torch.Tensor) -> torch.Tensor:
+        g, u = gate_up.chunk(2, dim=-1)
+        return F.silu(g) * u
+
+    torch._dynamo.reset()
+    cfn = torch.compile(swiglu_fn, backend="gaudi")
+
+    x = _randn((64, 1024), torch.bfloat16, dev)
+    ref, tpc_eager = _capture_tpc_count(dev, swiglu_fn, x)
+    out, tpc_comp = _capture_tpc_count(dev, cfn, x)
+
+    torch.testing.assert_close(out.cpu(), ref.cpu(), atol=2e-2, rtol=2e-2)
+    assert tpc_comp == 1, f"expected 1 fused SplitPair SwiGLU op, got {tpc_comp} (eager={tpc_eager})"
+
+
+def test_row_reduce_fusions_rmsnorm_softmax_layernorm():
+    dev = _need_device()
+
+    # 1. Pure PyTorch Residual + RMSNorm returning BOTH (normed, updated_residual) in 1 kernel!
+    def resid_rmsnorm_py(x, r, w):
+        h = x + r
+        hf = h.float()
+        var = hf.pow(2).mean(dim=-1, keepdim=True)
+        y = (hf * torch.rsqrt(var + 1e-6)).to(x.dtype) * w
+        return y, h
+
+    torch._dynamo.reset()
+    c_rms = torch.compile(resid_rmsnorm_py, backend="gaudi")
+    x = _randn((16, 512), torch.bfloat16, dev)
+    r = _randn((16, 512), torch.bfloat16, dev)
+    w = _randn((512,), torch.bfloat16, dev)
+
+    (ref_y, ref_h), tpc_eager = _capture_tpc_count(dev, resid_rmsnorm_py, x, r, w)
+    (out_y, out_h), tpc_comp = _capture_tpc_count(dev, c_rms, x, r, w)
+    torch.testing.assert_close(out_y.cpu(), ref_y.cpu(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out_h.cpu(), ref_h.cpu(), atol=1e-2, rtol=1e-2)
+    assert tpc_comp == 1, f"expected 1 fused Resid+RMSNorm kernel, got {tpc_comp} (eager={tpc_eager})"
+    assert tpc_eager >= 6
+
+    # 2. Residual + F.rms_norm -> fused 1 kernel
+    def resid_f_rms(x, r, w):
+        h = x + r
+        y = F.rms_norm(h, (512,), w, 1e-6)
+        return y, h
+
+    torch._dynamo.reset()
+    c_grms = torch.compile(resid_f_rms, backend="gaudi")
+    (ref_y2, ref_h2), tpc_e2 = _capture_tpc_count(dev, resid_f_rms, x, r, w)
+    (out_y2, out_h2), tpc_c2 = _capture_tpc_count(dev, c_grms, x, r, w)
+    torch.testing.assert_close(out_y2.cpu(), ref_y2.cpu(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out_h2.cpu(), ref_h2.cpu(), atol=1e-2, rtol=1e-2)
+    assert tpc_c2 == 1 and tpc_e2 >= 2
+
+    # 3. Scaled + Biased Softmax (2-stage RowReduce) -> 1 kernel
+    def scaled_softmax(x, bias):
+        return F.softmax(x * 0.125 + bias, dim=-1)
+
+    torch._dynamo.reset()
+    c_sm = torch.compile(scaled_softmax, backend="gaudi")
+    bias = _randn((512,), torch.bfloat16, dev)
+    ref_sm, tpc_es = _capture_tpc_count(dev, scaled_softmax, x, bias)
+    out_sm, tpc_cs = _capture_tpc_count(dev, c_sm, x, bias)
+    torch.testing.assert_close(out_sm.cpu(), ref_sm.cpu(), atol=1e-2, rtol=1e-2)
+    assert tpc_cs == 1 and tpc_es >= 3
+
+    # 4. Residual + LayerNorm (2-stage RowReduce) -> 1 kernel
+    def resid_ln(x, r, w, b):
+        return F.layer_norm(x + r, (512,), w, b, 1e-5)
+
+    torch._dynamo.reset()
+    c_ln = torch.compile(resid_ln, backend="gaudi")
+    b = _randn((512,), torch.bfloat16, dev)
+    ref_ln, tpc_el = _capture_tpc_count(dev, resid_ln, x, r, w, b)
+    out_ln, tpc_cl = _capture_tpc_count(dev, c_ln, x, r, w, b)
+    torch.testing.assert_close(out_ln.cpu(), ref_ln.cpu(), atol=2e-2, rtol=2e-2)
+    assert tpc_cl == 1 and tpc_el >= 2
+
+
+def test_dynamic_shapes_zero_recompiles():
+    dev = _need_device()
+
+    def dyn_fn(x, w):
+        xf = x.float()
+        var = xf.pow(2).mean(dim=-1, keepdim=True)
+        return (xf * torch.rsqrt(var + 1e-6)).to(x.dtype) * w + x
+
+    torch._dynamo.reset()
+    torch_gaudirt.compile.reset_compile_stats()
+    cfn = torch.compile(dyn_fn, backend="gaudi", dynamic=True)
+
+    # All dims >= 2 avoid PyTorch Dynamo's built-in 0/1 dim specialization,
+    # proving a single compiled GaudiRT VLIW kernel executes across varying (rows, cols).
+    for rows, cols in [(7, 257), (64, 512), (128, 1024), (3, 128)]:
+        x = _randn((rows, cols), torch.bfloat16, dev)
+        w = _randn((cols,), torch.bfloat16, dev)
+        out = cfn(x, w)
+        ref = dyn_fn(x, w)
+        torch.testing.assert_close(out.cpu(), ref.cpu(), atol=2e-2, rtol=2e-2)
+
+    stats = torch_gaudirt.compile.get_compile_stats()
+    assert stats["graphs_compiled"] == 1, f"expected 1 dynamic compilation, got {stats}"
+    assert stats["fused_kernels"] == 1, f"expected 1 fused kernel, got {stats}"
+    assert stats["vliw_compile_fallbacks"] == 0
+
+    # Also verify rows=1 edge case produces exact parity.
+    x1 = _randn((1, 128), torch.bfloat16, dev)
+    w1 = _randn((128,), torch.bfloat16, dev)
+    torch.testing.assert_close(cfn(x1, w1).cpu(), dyn_fn(x1, w1).cpu(), atol=2e-2, rtol=2e-2)
+
+
+def test_mixed_mme_mutation_and_graph_capture():
+    dev = _need_device()
+
+    # Realistic transformer MLP block with opaque MME (`mm`), dead clone,
+    # fusible SplitPair SwiGLU, residual + RMSNorm, and an in-place buffer update.
+    def mlp_block(x, residual, norm_w, w_gate_up, w_down, cache_buf):
+        h = x.clone() + residual
+        normed = F.rms_norm(h, (H,), norm_w, 1e-6)
+        gu = torch.mm(normed, w_gate_up)
+        g, u = gu.chunk(2, dim=-1)
+        act = F.silu(g) * u
+        down = torch.mm(act, w_down)
+        out = down + h
+        cache_buf.copy_(out)
+        return out
+
+    torch._dynamo.reset()
+    cblock = torch.compile(mlp_block, backend="gaudi")
+
+    T, H, I = 16, 512, 1024
+    x = (_randn((T, H), torch.bfloat16, dev) * 0.2)
+    residual = (_randn((T, H), torch.bfloat16, dev) * 0.2)
+    norm_w = (_randn((H,), torch.bfloat16, dev) * 0.5 + 1.0)
+    w_gu = (_randn((H, 2 * I), torch.bfloat16, dev) * 0.05)
+    w_dn = (_randn((I, H), torch.bfloat16, dev) * 0.05)
+    cache_e = torch.zeros(T, H, dtype=torch.bfloat16, device=dev)
+    cache_c = torch.zeros(T, H, dtype=torch.bfloat16, device=dev)
+
+    ref, tpc_eager = _capture_tpc_count(dev, mlp_block, x, residual, norm_w, w_gu, w_dn, cache_e)
+    out, tpc_comp = _capture_tpc_count(dev, cblock, x, residual, norm_w, w_gu, w_dn, cache_c)
+
+    torch.testing.assert_close(out.cpu(), ref.cpu(), atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(cache_c.cpu(), cache_e.cpu(), atol=5e-2, rtol=5e-2)
+    assert tpc_comp < tpc_eager, f"expected fewer TPC ops: compiled={tpc_comp} vs eager={tpc_eager}"
+
+
+def test_compiled_fusion_silicon_speedup_abba():
+    dev = _need_device()
+
+    def block(x, r, w):
+        h = x + r
+        hf = h.float()
+        var = hf.pow(2).mean(dim=-1, keepdim=True)
+        y = (hf * torch.rsqrt(var + 1e-6)).to(x.dtype) * w
+        return y, h
+
+    torch._dynamo.reset()
+    cblock = torch.compile(block, backend="gaudi")
+
+    x = _randn((1024, 5120), torch.bfloat16, dev)
+    r = _randn((1024, 5120), torch.bfloat16, dev)
+    w = _randn((5120,), torch.bfloat16, dev)
+
+    # Capture both as graphs and compare pure HW replay latency (ABBA).
+    def bench_graph(fn):
+        for _ in range(3):
+            fn(x, r, w)
+        torch.gaudi.synchronize(dev.index)
+        pool = torch.gaudi.graph_pool_handle()
+        with torch.gaudi.graph(dev.index, pool=pool) as g:
+            fn(x, r, w)
+        for _ in range(5):
+            g.replay()
+        torch.gaudi.synchronize(dev.index)
+        iters = 30
+        t0 = time.perf_counter()
+        with torch.gaudi.forbid_sync():
+            for _ in range(iters):
+                g.replay()
+        torch.gaudi.synchronize(dev.index)
+        us = (time.perf_counter() - t0) * 1e6 / iters
+        g.close()
+        return us
+
+    a1 = bench_graph(block)
+    b1 = bench_graph(cblock)
+    b2 = bench_graph(cblock)
+    a2 = bench_graph(block)
+    eager_us = 0.5 * (a1 + a2)
+    comp_us = 0.5 * (b1 + b2)
+    speedup = eager_us / max(comp_us, 1e-6)
+    print(f"[ABBA Resid+RMSNorm 1024x5120 BF16] eager={eager_us:.1f}us compiled={comp_us:.1f}us speedup={speedup:.2f}x")
+    assert speedup >= 2.0, f"expected >=2.0x speedup from fused VLIW RowReduce, got {speedup:.2f}x"
