@@ -156,3 +156,106 @@ def test_continuous_multigraph_mixed_batch_dynamic_length():
     )
     torch.gaudi.synchronize()
     torch.testing.assert_close(out_idx.cpu(), out_idx_ref.cpu())
+
+
+def test_eager_moe_plan_cache_parity_eviction_and_rebind():
+    """Verify device-scoped Eager MoE GraphExec cache: bit-parity, rebind, LRU eviction while in-flight, empty_cache."""
+    import time
+
+    dev = _dev()
+    torch.manual_seed(77)
+    E, H, I, K = 32, 256, 256, 4
+    ws1 = torch.empty(64 * 1024 * 1024, dtype=torch.uint8, device=dev)
+    ws2 = torch.empty(64 * 1024 * 1024, dtype=torch.uint8, device=dev)
+
+    # 1. Rebind across 4 distinct layer weight sets + 2 distinct workspaces + in-place x==out -> bit-exact vs static graph.
+    T = 512
+    x_in = torch.randn(T, H, dtype=torch.bfloat16).to(dev)
+    ids = torch.randint(0, E, (T, K), dtype=torch.int32).to(dev)
+    tw = torch.full((T, K), 1.0 / K, dtype=torch.float32).to(dev)
+
+    for layer in range(4):
+        w13 = (torch.randn(E, 2 * I, H, dtype=torch.bfloat16) * 0.05).to(dev)
+        w2 = (torch.randn(E, H, I, dtype=torch.bfloat16) * 0.05).to(dev)
+        ws = ws1 if (layer % 2 == 0) else ws2
+        out_graph = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
+        with torch.gaudi.graph(0) as g:
+            torch.ops.gaudi.moe_routed_experts_out(
+                x_in, ids, tw, w13, w2, out_graph, hbm_workspace=ws, exec_mode="hybrid_mme"
+            )
+        g.replay()
+        torch.gaudi.synchronize()
+
+        out_eager = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
+        torch.ops.gaudi.moe_routed_experts_out(
+            x_in, ids, tw, w13, w2, out_eager, hbm_workspace=ws, exec_mode="hybrid_mme"
+        )
+        torch.gaudi.synchronize()
+        assert torch.equal(out_eager.cpu(), out_graph.cpu()), f"layer {layer} eager plan diverged from static graph"
+
+    # In-place x == out check
+    w13 = (torch.randn(E, 2 * I, H, dtype=torch.bfloat16) * 0.05).to(dev)
+    w2 = (torch.randn(E, H, I, dtype=torch.bfloat16) * 0.05).to(dev)
+    x_ip = x_in.clone()
+    out_ref = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
+    with torch.gaudi.graph(0) as g_ref:
+        torch.ops.gaudi.moe_routed_experts_out(
+            x_in, ids, tw, w13, w2, out_ref, hbm_workspace=ws1, exec_mode="hybrid_mme"
+        )
+    g_ref.replay()
+    torch.gaudi.synchronize()
+    torch.ops.gaudi.moe_routed_experts_out(
+        x_ip, ids, tw, w13, w2, x_ip, hbm_workspace=ws1, exec_mode="hybrid_mme"
+    )
+    torch.gaudi.synchronize()
+    assert torch.equal(x_ip.cpu(), out_ref.cpu()), "in-place x==out eager plan diverged"
+
+    # 2. LRU eviction (>16 distinct T shapes) submitted back-to-back while earlier replays are in-flight!
+    shapes = [512 + 8 * i for i in range(20)]
+    xs = [torch.randn(t, H, dtype=torch.bfloat16).to(dev) for t in shapes]
+    idss = [torch.randint(0, E, (t, K), dtype=torch.int32).to(dev) for t in shapes]
+    tws = [torch.full((t, K), 1.0 / K, dtype=torch.float32).to(dev) for t in shapes]
+    outs = [torch.empty(t, H, dtype=torch.bfloat16, device=dev) for t in shapes]
+    torch.gaudi.synchronize()
+    with torch_gaudirt.forbid_sync():
+        for i in range(len(shapes)):
+            torch.ops.gaudi.moe_routed_experts_out(
+                xs[i], idss[i], tws[i], w13, w2, outs[i], hbm_workspace=ws1, exec_mode="hybrid_mme"
+            )
+    torch.gaudi.synchronize()
+    # Verify both evicted entry (i=0) and newest entry (i=19) against static graph
+    for check_i in (0, 19):
+        chk = torch.empty_like(outs[check_i])
+        with torch.gaudi.graph(0) as gc:
+            torch.ops.gaudi.moe_routed_experts_out(
+                xs[check_i], idss[check_i], tws[check_i], w13, w2, chk, hbm_workspace=ws1, exec_mode="hybrid_mme"
+            )
+        gc.replay()
+        torch.gaudi.synchronize()
+        assert torch.equal(outs[check_i].cpu(), chk.cpu()), f"eviction stress shape idx={check_i} mismatch"
+
+    # 3. empty_cache() clears plans cleanly and subsequent calls recompile & match bit-for-bit
+    torch.gaudi.empty_cache()
+    out_post = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
+    torch.ops.gaudi.moe_routed_experts_out(
+        x_in, ids, tw, w13, w2, out_post, hbm_workspace=ws1, exec_mode="hybrid_mme"
+    )
+    torch.gaudi.synchronize()
+    assert torch.equal(out_post.cpu(), out_ref.cpu())
+
+    # 4. Measure warm host submit speedup on T=4096 (must be < 0.6 ms/call)
+    T4 = 4096
+    x4 = torch.randn(T4, H, dtype=torch.bfloat16).to(dev)
+    id4 = torch.randint(0, E, (T4, K), dtype=torch.int32).to(dev)
+    tw4 = torch.full((T4, K), 1.0 / K, dtype=torch.float32).to(dev)
+    o4 = torch.empty(T4, H, dtype=torch.bfloat16, device=dev)
+    ws4 = torch.empty(256 * 1024 * 1024, dtype=torch.uint8, device=dev)
+    # Cold compile
+    torch.ops.gaudi.moe_routed_experts_out(x4, id4, tw4, w13, w2, o4, hbm_workspace=ws4, exec_mode="hybrid_mme")
+    torch.gaudi.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(10):
+        torch.ops.gaudi.moe_routed_experts_out(x4, id4, tw4, w13, w2, o4, hbm_workspace=ws4, exec_mode="hybrid_mme")
+    host_ms = (time.perf_counter() - t0) / 10.0 * 1000.0
+    torch.gaudi.synchronize()
+    assert host_ms < 0.6, f"warm Eager MoE host submit too slow: {host_ms:.3f} ms"

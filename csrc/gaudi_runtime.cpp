@@ -1023,6 +1023,9 @@ void shutdown_all_contexts() {
     if (ctx != nullptr) {
       (void)grt_context_sync(ctx);
     }
+  }
+  clear_all_eager_op_plans();
+  for (auto& [ctx, pool] : slots) {
     std::vector<grt_buffer_t*> to_free;
     if (pool) {
       std::lock_guard<std::mutex> plk(pool->mu);
@@ -1116,6 +1119,9 @@ void empty_cache(int device_idx) {
   if (!ctx || !pool) return;
 
   const bool capturing = (grt_context_is_capturing(ctx) == 1);
+  if (!capturing) {
+    clear_eager_op_plans(device_idx);
+  }
   uint64_t done_seq = grt_context_poll_completed_seq(ctx);
   if (!capturing) {
     bool needs_sync = false;

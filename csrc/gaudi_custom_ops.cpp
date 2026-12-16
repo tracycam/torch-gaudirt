@@ -11,8 +11,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
+#include <list>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 namespace torch_gaudirt {
 
@@ -1088,6 +1092,127 @@ std::tuple<at::Tensor, at::Tensor> moe_router_topk_out_impl(
   return {out_weights, out_ids};
 }
 
+// Strongly-typed, device-scoped bounded LRU of parameterized GraphExec plans for
+// Eager HybridMme MoE calls (avoids rebuilding Static-CQ QMAN descriptors per layer
+// while keeping GaudiRT KernelCache strictly scoped to compiled TPC kernels).
+struct MoeEagerPlanKey {
+  uint32_t num_tokens = 0;
+  uint32_t hidden_dim = 0;
+  uint32_t inter_dim = 0;
+  uint32_t top_k = 0;
+  uint32_t num_experts = 0;
+  uint32_t local_begin = 0;
+  uint32_t local_experts = 0;
+  uint32_t mme_cap = 0;
+  uint32_t mme_num_tiles = 0;
+  uint32_t mme_chunk_experts = 0;
+  uint32_t mme_deq_w13_grp = 0;
+  uint32_t mme_deq_w2_grp = 0;
+  uint32_t clamp_bits = 0;
+  uint8_t quant_mode = 0;
+  uint8_t act_mode = 0;
+  uint8_t out_dtype = 0;
+  uint8_t flags = 0;  // bit0:zero_ovf, bit1:fits_sram, bit2:split_sram, bit3:x_is_out, bit4:has_scales
+  uint16_t align128_mask = 0;
+  uint64_t sram_hot_addr = 0;
+
+  bool operator==(const MoeEagerPlanKey& o) const noexcept {
+    return num_tokens == o.num_tokens && hidden_dim == o.hidden_dim &&
+           inter_dim == o.inter_dim && top_k == o.top_k &&
+           num_experts == o.num_experts && local_begin == o.local_begin &&
+           local_experts == o.local_experts && mme_cap == o.mme_cap &&
+           mme_num_tiles == o.mme_num_tiles && mme_chunk_experts == o.mme_chunk_experts &&
+           mme_deq_w13_grp == o.mme_deq_w13_grp && mme_deq_w2_grp == o.mme_deq_w2_grp &&
+           clamp_bits == o.clamp_bits && quant_mode == o.quant_mode &&
+           act_mode == o.act_mode && out_dtype == o.out_dtype &&
+           flags == o.flags && align128_mask == o.align128_mask &&
+           sram_hot_addr == o.sram_hot_addr;
+  }
+};
+
+struct MoeEagerPlanKeyHash {
+  size_t operator()(const MoeEagerPlanKey& k) const noexcept {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) noexcept {
+      h ^= v;
+      h *= 1099511628211ull;
+    };
+    mix((uint64_t(k.num_tokens) << 32) | k.hidden_dim);
+    mix((uint64_t(k.inter_dim) << 32) | (uint64_t(k.top_k) << 16) | k.local_experts);
+    mix((uint64_t(k.num_experts) << 32) | k.local_begin);
+    mix((uint64_t(k.mme_cap) << 32) | k.mme_num_tiles);
+    mix((uint64_t(k.mme_chunk_experts) << 32) | (uint64_t(k.mme_deq_w13_grp) << 16) |
+        k.mme_deq_w2_grp);
+    mix((uint64_t(k.clamp_bits) << 32) | (uint64_t(k.quant_mode) << 24) |
+        (uint64_t(k.act_mode) << 16) | (uint64_t(k.out_dtype) << 8) | k.flags);
+    mix((uint64_t(k.align128_mask) << 48) ^ k.sram_hot_addr);
+    return static_cast<size_t>(h);
+  }
+};
+
+struct MoeEagerPlanEntry {
+  gaudirt::GraphExec exec;
+  std::vector<gaudirt::PatchSlot> addr_slots;
+};
+
+struct DeviceMoePlanCache {
+  static constexpr size_t kMaxEntries = 16u;
+  std::mutex mu;
+  std::list<std::pair<MoeEagerPlanKey, std::shared_ptr<MoeEagerPlanEntry>>> lru;
+  std::unordered_map<
+      MoeEagerPlanKey,
+      std::list<std::pair<MoeEagerPlanKey, std::shared_ptr<MoeEagerPlanEntry>>>::iterator,
+      MoeEagerPlanKeyHash>
+      index;
+
+  std::shared_ptr<MoeEagerPlanEntry> find(const MoeEagerPlanKey& key) {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = index.find(key);
+    if (it == index.end()) return nullptr;
+    lru.splice(lru.begin(), lru, it->second);
+    return it->second->second;
+  }
+
+  void insert(const MoeEagerPlanKey& key, std::shared_ptr<MoeEagerPlanEntry> entry) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (auto it = index.find(key); it != index.end()) {
+      it->second->second = std::move(entry);
+      lru.splice(lru.begin(), lru, it->second);
+      return;
+    }
+    if (lru.size() >= kMaxEntries) {
+      index.erase(lru.back().first);
+      lru.pop_back();
+    }
+    lru.emplace_front(key, std::move(entry));
+    index.emplace(key, lru.begin());
+  }
+
+  void clear() {
+    std::lock_guard<std::mutex> lk(mu);
+    index.clear();
+    lru.clear();
+  }
+};
+
+DeviceMoePlanCache g_moe_eager_plans[kMaxGaudiDevices];
+
+}  // namespace
+
+void clear_eager_op_plans(int device_idx) {
+  if (device_idx >= 0 && device_idx < kMaxGaudiDevices) {
+    g_moe_eager_plans[device_idx].clear();
+  }
+}
+
+void clear_all_eager_op_plans() {
+  for (int d = 0; d < kMaxGaudiDevices; ++d) {
+    g_moe_eager_plans[d].clear();
+  }
+}
+
+namespace {
+
 at::Tensor& moe_routed_experts_out_impl(
     const at::Tensor& x,
     const at::Tensor& topk_ids,
@@ -1189,14 +1314,118 @@ at::Tensor& moe_routed_experts_out_impl(
     }
   }
 
-  gaudirt::ops::moe_routed_experts(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram, plan,
-      gaudirt::capi::to_addr_ref(xa),
-      gaudirt::capi::to_addr_ref(ida), gaudirt::capi::to_addr_ref(twa),
-      gaudirt::capi::to_addr_ref(w13a), gaudirt::capi::to_addr_ref(w13sa),
-      gaudirt::capi::to_addr_ref(w2a), gaudirt::capi::to_addr_ref(w2sa),
-      gaudirt::capi::to_addr_ref(oa),
-      gaudirt::capi::to_addr_ref(wsa));
+  auto& stream = gaudirt::capi::stream(ctx);
+  auto& kcache = gaudirt::capi::kernel_cache(ctx);
+  if (!stream.is_capturing() && !stream.is_eager_batching() &&
+      plan.resolved_mode == gaudirt::ops::MoeExecMode::HybridMme &&
+      dev >= 0 && dev < kMaxGaudiDevices) {
+    const bool has_scales = (mcfg.quant_mode == gaudirt::ops::MoeQuantMode::BlockFP8_128 ||
+                             mcfg.quant_mode == gaudirt::ops::MoeQuantMode::MXFP4);
+    const bool x_is_out = (xa.addr == oa.addr);
+    const bool has_hbm_ws = !plan.fits_in_sram;
+    const uint64_t sram_hot_addr =
+        (plan.fits_in_sram || plan.uses_split_sram) ? (sram.base() + aligned_used) : 0ull;
+
+    std::vector<uint64_t> addrs;
+    addrs.reserve(9u);
+    const size_t idx_x = addrs.size(); addrs.push_back(xa.addr);
+    const size_t idx_ids = addrs.size(); addrs.push_back(ida.addr);
+    const size_t idx_tw = addrs.size(); addrs.push_back(twa.addr);
+    const size_t idx_w13 = addrs.size(); addrs.push_back(w13a.addr);
+    const size_t idx_w2 = addrs.size(); addrs.push_back(w2a.addr);
+    size_t idx_w13s = 0u, idx_w2s = 0u, idx_ws = 0u;
+    if (has_scales) {
+      idx_w13s = addrs.size(); addrs.push_back(w13sa.addr);
+      idx_w2s = addrs.size(); addrs.push_back(w2sa.addr);
+    }
+    const size_t idx_out = x_is_out ? idx_x : addrs.size();
+    if (!x_is_out) addrs.push_back(oa.addr);
+    if (has_hbm_ws) {
+      idx_ws = addrs.size(); addrs.push_back(wsa.addr);
+    }
+
+    uint16_t align128_mask = 0u;
+    for (size_t i = 0u; i < addrs.size(); ++i) {
+      if ((addrs[i] % 128u) == 0ull) align128_mask |= static_cast<uint16_t>(1u << i);
+    }
+
+    MoeEagerPlanKey key{};
+    key.num_tokens = mcfg.num_tokens;
+    key.hidden_dim = mcfg.hidden_dim;
+    key.inter_dim = mcfg.inter_dim;
+    key.top_k = mcfg.top_k;
+    key.num_experts = mcfg.num_experts;
+    key.local_begin = mcfg.local_begin;
+    key.local_experts = plan.local_experts;
+    key.mme_cap = plan.mme_cap;
+    key.mme_num_tiles = plan.mme_num_tiles;
+    key.mme_chunk_experts = plan.mme_chunk_experts;
+    key.mme_deq_w13_grp = plan.mme_deq_w13_grp;
+    key.mme_deq_w2_grp = plan.mme_deq_w2_grp;
+    std::memcpy(&key.clamp_bits, &mcfg.clamp_limit, sizeof(key.clamp_bits));
+    key.quant_mode = static_cast<uint8_t>(mcfg.quant_mode);
+    key.act_mode = static_cast<uint8_t>(mcfg.act_mode);
+    key.out_dtype = static_cast<uint8_t>(mcfg.out_dtype);
+    key.flags = static_cast<uint8_t>((plan.mme_zero_overflow ? 1u : 0u) |
+                                     (plan.fits_in_sram ? 2u : 0u) |
+                                     (plan.uses_split_sram ? 4u : 0u) |
+                                     (x_is_out ? 8u : 0u) |
+                                     (has_scales ? 16u : 0u));
+    key.align128_mask = align128_mask;
+    key.sram_hot_addr = sram_hot_addr;
+
+    auto entry = g_moe_eager_plans[dev].find(key);
+    if (!entry) {
+      struct CaptureGuard {
+        gaudirt::Stream& s;
+        bool active = true;
+        ~CaptureGuard() noexcept {
+          if (active) s.abort_capture();
+        }
+      };
+      stream.begin_capture();
+      CaptureGuard cg{stream, true};
+      std::vector<gaudirt::AddrRef> prefs;
+      std::vector<gaudirt::PatchSlot> slots;
+      prefs.reserve(addrs.size());
+      slots.reserve(addrs.size());
+      for (size_t i = 0u; i < addrs.size(); ++i) {
+        gaudirt::AddrRef ref = stream.param_addr(addrs[i]);
+        if (((align128_mask >> i) & 1u) != 0u) {
+          stream.require_aligned(ref, 128u);
+        }
+        slots.push_back(ref.slot());
+        prefs.push_back(ref);
+      }
+      gaudirt::ops::moe_routed_experts(
+          stream, kcache, sram, plan,
+          prefs[idx_x], prefs[idx_ids], prefs[idx_tw],
+          prefs[idx_w13], has_scales ? prefs[idx_w13s] : gaudirt::AddrRef{},
+          prefs[idx_w2], has_scales ? prefs[idx_w2s] : gaudirt::AddrRef{},
+          prefs[idx_out], has_hbm_ws ? prefs[idx_ws] : gaudirt::AddrRef{});
+      auto built = std::make_shared<MoeEagerPlanEntry>();
+      built->exec = stream.end_capture();
+      cg.active = false;
+      built->addr_slots = std::move(slots);
+      g_moe_eager_plans[dev].insert(key, built);
+      entry = std::move(built);
+    }
+
+    // ScopedContext already holds this device's ContextLock -> serialized set_addr + launch.
+    for (size_t i = 0u; i < addrs.size(); ++i) {
+      entry->exec.set_addr(entry->addr_slots[i], addrs[i]);
+    }
+    entry->exec.launch(stream);
+  } else {
+    gaudirt::ops::moe_routed_experts(
+        stream, kcache, sram, plan,
+        gaudirt::capi::to_addr_ref(xa),
+        gaudirt::capi::to_addr_ref(ida), gaudirt::capi::to_addr_ref(twa),
+        gaudirt::capi::to_addr_ref(w13a), gaudirt::capi::to_addr_ref(w13sa),
+        gaudirt::capi::to_addr_ref(w2a), gaudirt::capi::to_addr_ref(w2sa),
+        gaudirt::capi::to_addr_ref(oa),
+        gaudirt::capi::to_addr_ref(wsa));
+  }
 
   track_op(ctx,
            {{xa, tensor_nbytes(x)}, {ida, tensor_nbytes(topk_ids)}, {twa, tensor_nbytes(topk_weights)},

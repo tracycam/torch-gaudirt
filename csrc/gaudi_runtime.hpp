@@ -57,6 +57,11 @@ void borrow_context(int device_idx, grt_context_t* external_ctx);
 // Releases all held `grt_context_t*` handles cleanly (called on module exit).
 void shutdown_all_contexts();
 
+// Explicit teardown hooks for device-scoped parameterized Eager GraphExec plan caches
+// (cleared on empty_cache() and before grt_context_destroy() during shutdown).
+void clear_eager_op_plans(int device_idx);
+void clear_all_eager_op_plans();
+
 // Synchronizes `device_idx` if initialized.
 void synchronize_device(int device_idx);
 
