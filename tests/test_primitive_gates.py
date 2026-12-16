@@ -1747,6 +1747,136 @@ def test_e3_indexing_sticky_oob_gate(module):
     g_oob.close()
 
 
+def test_e4_profiler_predicated_mme_accounting_gate(module):
+    """E4 silicon gate: Pass-2 profiler resolves exact executed FLOPs for predicated MME ops (paged_score_topk & HybridMme MoE) with 0 false 0% util."""
+    import torch_gaudirt.profiler as gprof
+
+    dev = f"gaudi:{module}"
+    # 1. Single 128K captured graph (captured with profiler OFF = zero Pass-1 overhead!)
+    B, H, D, MAX_COLS, K = 16, 32, 128, 131072, 512
+    q = torch.randn((B, H, D), dtype=torch.bfloat16).to(dev)
+    w = torch.ones((B, H), dtype=torch.float32, device=dev)
+    k_pool = torch.randn((MAX_COLS, D), dtype=torch.bfloat16).to(dev)
+    slot_table = torch.arange(MAX_COLS, dtype=torch.int32).unsqueeze(0).expand(B, MAX_COLS).contiguous().to(dev)
+    out_i = torch.empty((B, K), dtype=torch.int32, device=dev)
+    row_lens = torch.full((B,), MAX_COLS, dtype=torch.int32, device=dev)
+
+    gprof.disable(module)
+    with torch.gaudi.graph(module) as g:
+        torch.ops.gaudi.paged_weighted_score_topk_out(
+            q, w, k_pool, slot_table, None, out_i, None, row_lens, None, MAX_COLS, 1, 0, 0
+        )
+
+    # 1a. eff_len=0: all MME tiles hardware-skipped -> 0 executed, >0 skipped, complete=True, 0 FLOPs
+    row_lens.fill_(0)
+    torch.gaudi.synchronize(module)
+    gprof.enable(module, reset_stats=True)
+    g.replay()
+    d0 = gprof.summary(module)
+    gprof.disable(module)
+    m0 = d0["roofline"]["mme"]
+    assert m0["flops_accounting_complete"] is True, f"expected complete MME accounting: {m0}"
+    assert m0["predicated_unknown_mme_ops"] == 0, f"unexpected unknown predicated MME ops: {m0}"
+    assert m0["predicated_executed_mme_ops"] == 0, f"expected 0 executed MME ops for L=0: {m0}"
+    assert m0["predicated_skipped_mme_ops"] >= 1, f"expected skipped MME ops for L=0: {m0}"
+    assert m0["bf16_flops"] == 0
+
+    # 1b. eff_len=8192: partial tiles executed (strictly less than 128K full!)
+    row_lens.fill_(8192)
+    torch.gaudi.synchronize(module)
+    gprof.enable(module, reset_stats=True)
+    g.replay()
+    d8k = gprof.summary(module)
+    gprof.disable(module)
+    m8k = d8k["roofline"]["mme"]
+    assert m8k["flops_accounting_complete"] is True, f"expected complete MME accounting: {m8k}"
+    assert m8k["predicated_unknown_mme_ops"] == 0
+    assert m8k["predicated_executed_mme_ops"] >= 1
+    assert m8k["predicated_skipped_mme_ops"] >= 1
+    assert m8k["bf16_flops"] >= 2 * B * H * D * 8192
+    assert m8k["achieved_tflops"] > 0.0 and m8k["peak_util_pct"] > 0.0
+
+    # 1c. eff_len=131072: full tiles executed -> physical tile-aligned FLOPs >= logical 2*B*H*D*131072, non-zero peak_util_pct!
+    row_lens.fill_(MAX_COLS)
+    torch.gaudi.synchronize(module)
+    gprof.enable(module, reset_stats=True)
+    g.replay()
+    d128k = gprof.summary(module)
+    gprof.disable(module)
+    m128k = d128k["roofline"]["mme"]
+    assert m128k["flops_accounting_complete"] is True, f"expected complete MME accounting: {m128k}"
+    assert m128k["predicated_unknown_mme_ops"] == 0
+    assert m128k["predicated_executed_mme_ops"] > m8k["predicated_executed_mme_ops"]
+    logical_full_flops = 2 * B * H * D * MAX_COLS
+    assert logical_full_flops <= m128k["bf16_flops"] < logical_full_flops + 2 * B * H * D * 16384, (
+        f"expected physical tile-aligned BF16 FLOPs near {logical_full_flops}, got {m128k}"
+    )
+    assert m128k["achieved_tflops"] > 0.0 and m128k["peak_util_pct"] > 0.0
+    tbl = gprof.format_table(d128k)
+    assert "PredExec=" in tbl
+    g.close()
+
+    # 2. Predicated HybridMme BlockFP8 MoE: empty local EP (0 executed) vs active local EP (>0 executed, FP8 FLOPs > 0)
+    T_m, H_m, I_m, E_m, K_m = 64, 512, 512, 8, 2
+    x_m = torch.randn((T_m, H_m), dtype=torch.bfloat16).to(dev)
+    wts_m = torch.full((T_m, K_m), 0.5, dtype=torch.float32, device=dev)
+    w13 = torch.zeros((E_m, 2 * I_m, H_m), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+    w13_sc = torch.ones((E_m, (2 * I_m) // 128, H_m // 128), dtype=torch.float32, device=dev)
+    w2 = torch.zeros((E_m, H_m, I_m), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+    w2_sc = torch.ones((E_m, H_m // 128, I_m // 128), dtype=torch.float32, device=dev)
+    out_m = torch.empty((T_m, H_m), dtype=torch.bfloat16, device=dev)
+
+    # Empty local slice (local_begin=0, local_experts=8, all tokens routed to expert 99 >= 8 -> 0 active!)
+    ids_empty = torch.full((T_m, K_m), 8, dtype=torch.int32, device=dev)
+    gprof.enable(module, reset_stats=True)
+    torch.ops.gaudi.moe_routed_experts_out(
+        x_m, ids_empty, wts_m, w13, w2, out_m, w13_sc, w2_sc, None,
+        16, 0, E_m, "block_fp8_128", "silu", "hybrid_mme", 0, 0.0,
+    )
+    d_moe_empty = gprof.summary(module)
+    gprof.disable(module)
+    mm_e = d_moe_empty["roofline"]["mme"]
+    assert mm_e["flops_accounting_complete"] is True, f"empty MoE MME incomplete: {mm_e}"
+    assert mm_e["predicated_executed_mme_ops"] == 0 and mm_e["fp8_flops"] == 0
+
+    # Active local slice (tokens routed across experts 0..7)
+    ids_act = torch.stack(
+        [torch.arange(T_m, dtype=torch.int32) % E_m, (torch.arange(T_m, dtype=torch.int32) + 1) % E_m],
+        dim=1,
+    ).to(dev)
+    gprof.enable(module, reset_stats=True)
+    torch.ops.gaudi.moe_routed_experts_out(
+        x_m, ids_act, wts_m, w13, w2, out_m, w13_sc, w2_sc, None,
+        16, 0, E_m, "block_fp8_128", "silu", "hybrid_mme", 0, 0.0,
+    )
+    d_moe_act = gprof.summary(module)
+    gprof.disable(module)
+    mm_a = d_moe_act["roofline"]["mme"]
+    assert mm_a["flops_accounting_complete"] is True, f"active MoE MME incomplete: {mm_a}"
+    assert mm_a["predicated_executed_mme_ops"] > 0
+    assert mm_a["fp8_flops"] > 0 and mm_a["achieved_tflops"] > 0.0 and mm_a["peak_util_pct"] > 0.0
+
+    # 3. Verify format_table handles incomplete (None) MME accounting cleanly without TypeError
+    fake_inc = dict(d128k)
+    fake_inc["roofline"] = dict(d128k["roofline"])
+    fake_inc["roofline"]["mme"] = {
+        "flops_accounting_complete": False,
+        "known_mme_ops": 0,
+        "predicated_unknown_mme_ops": 16,
+        "coverage_pct": 0.0,
+        "known_lower_bound_tflops": 0.0,
+        "known_lower_bound_peak_util_pct": 0.0,
+        "upper_bound_tflops": 12.5,
+        "upper_bound_peak_util_pct": 2.9,
+        "achieved_tflops": None,
+        "peak_util_pct": None,
+        "mme_kernel_util_pct": None,
+    }
+    tbl_inc = gprof.format_table(fake_inc)
+    assert "MME : UNKNOWN" in tbl_inc
+
+
+
 
 
 

@@ -117,12 +117,34 @@ def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> s
         hbm = rf.get("hbm", {})
         cm = rf.get("comm", {})
         lines.append("Roofline Hardware Utilization:")
-        lines.append(
-            f"  MME : {mme.get('achieved_tflops', 0.0):6.2f} TFLOPS "
-            f"(WeightedPeakUtil={mme.get('peak_util_pct', 0.0):5.2f}%, "
-            f"MmeKernelUtil={mme.get('mme_kernel_util_pct', 0.0):5.2f}%, "
-            f"BF16={mme.get('bf16_flops', 0)/1e12:.3f} TF, FP8={mme.get('fp8_flops', 0)/1e12:.3f} TF)"
-        )
+        if mme.get("flops_accounting_complete", True):
+            pred_exec = int(mme.get("predicated_executed_mme_ops", 0))
+            pred_skip = int(mme.get("predicated_skipped_mme_ops", 0))
+            pred_tag = (
+                f", PredExec={pred_exec}/{pred_exec + pred_skip}"
+                if (pred_exec + pred_skip) > 0
+                else ""
+            )
+            ku = mme.get("mme_kernel_util_pct")
+            ku_str = f"{ku:5.2f}%" if ku is not None else "UNKNOWN"
+            lines.append(
+                f"  MME : {mme.get('achieved_tflops', 0.0):6.2f} TFLOPS "
+                f"(WeightedPeakUtil={mme.get('peak_util_pct', 0.0):5.2f}%, "
+                f"MmeKernelUtil={ku_str}, "
+                f"BF16={mme.get('bf16_flops', 0)/1e12:.3f} TF, "
+                f"FP8={mme.get('fp8_flops', 0)/1e12:.3f} TF{pred_tag})"
+            )
+        else:
+            known_m = int(mme.get("known_mme_ops", 0))
+            unk_m = int(mme.get("predicated_unknown_mme_ops", 0))
+            lines.append(
+                f"  MME : UNKNOWN (incomplete: {known_m}/{known_m + unk_m} ops known, "
+                f"cov={mme.get('coverage_pct', 0.0):5.1f}%; "
+                f"KnownLowerBound={mme.get('known_lower_bound_tflops', 0.0):6.2f} TFLOPS / "
+                f"{mme.get('known_lower_bound_peak_util_pct', 0.0):5.2f}%, "
+                f"UpperBound={mme.get('upper_bound_tflops', 0.0):6.2f} TFLOPS / "
+                f"{mme.get('upper_bound_peak_util_pct', 0.0):5.2f}%)"
+            )
         if hbm.get("accounting_complete", True):
             lines.append(
                 f"  HBM : {hbm.get('achieved_gbps', 0.0):7.1f} GB/s "
