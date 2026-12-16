@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Strongly-typed pybind11 bridge from FX-partitioned IR DAGs directly into GaudiRT's
-// in-memory 0-LUT VLIW codegen compilers (PointwiseBuilder / RowReduceBuilder).
+// in-memory 0-LUT VLIW codegen compiler strictly via C11 ABI (`gaudirt/c_ops.h`).
 #include <ATen/ATen.h>
 #include <ATen/record_function.h>
 #include <torch/extension.h>
 
 #if TORCH_GAUDIRT_WITH_DEVICE
 #include "gaudi_runtime.hpp"
+#include "grt_codegen_c.hpp"
+#else
+#include "gaudirt/c_ops.h"
 #endif
-
-#include "gaudirt/ops/codegen.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -31,18 +32,18 @@ enum class InputKind : uint8_t {
 };
 
 struct ParsedDType {
-  gaudirt::DType grt = gaudirt::DType::BF16;
+  uint32_t grt = GRT_DTYPE_BF16;
   at::ScalarType torch_st = at::kBFloat16;
 };
 
 ParsedDType parse_dtype(const std::string& s) {
-  if (s == "bf16") return {gaudirt::DType::BF16, at::kBFloat16};
-  if (s == "fp16") return {gaudirt::DType::FP16, at::kHalf};
-  if (s == "fp32") return {gaudirt::DType::FP32, at::kFloat};
-  if (s == "fp8") return {gaudirt::DType::FP8_143, at::kFloat8_e4m3fn};
-  if (s == "bool") return {gaudirt::DType::UINT8, at::kBool};
-  if (s == "uint8") return {gaudirt::DType::UINT8, at::kByte};
-  if (s == "int32") return {gaudirt::DType::INT32, at::kInt};
+  if (s == "bf16") return {GRT_DTYPE_BF16, at::kBFloat16};
+  if (s == "fp16") return {GRT_DTYPE_FP16, at::kHalf};
+  if (s == "fp32") return {GRT_DTYPE_FP32, at::kFloat};
+  if (s == "fp8") return {GRT_DTYPE_FP8_143, at::kFloat8_e4m3fn};
+  if (s == "bool") return {GRT_DTYPE_UINT8, at::kBool};
+  if (s == "uint8") return {GRT_DTYPE_UINT8, at::kByte};
+  if (s == "int32") return {GRT_DTYPE_INT32, at::kInt};
   throw std::invalid_argument("CodegenKernel: unsupported dtype '" + s + "'");
 }
 
@@ -55,6 +56,16 @@ InputKind parse_input_kind(const std::string& s) {
 }
 
 #if TORCH_GAUDIRT_WITH_DEVICE
+uint32_t to_cg_bcast(InputKind k) {
+  switch (k) {
+    case InputKind::Full2D:    return GRT_CG_FULL_2D;
+    case InputKind::RowVec:    return GRT_CG_ROW_VEC;
+    case InputKind::ColVec:    return GRT_CG_COL_VEC;
+    case InputKind::SplitPair: return GRT_CG_SPLIT_PAIR;
+  }
+  return GRT_CG_FULL_2D;
+}
+
 template <typename Builder>
 void emit_common_op(Builder& b,
                     const std::string& op,
@@ -62,8 +73,8 @@ void emit_common_op(Builder& b,
                     int64_t b_idx,
                     int64_t c,
                     float imm,
-                    std::vector<gaudirt::ops::Val>& vals) {
-  auto get = [&](int64_t idx) -> gaudirt::ops::Val {
+                    std::vector<CgVal>& vals) {
+  auto get = [&](int64_t idx) -> CgVal {
     if (idx < 0 || static_cast<size_t>(idx) >= vals.size()) {
       throw std::invalid_argument("CodegenKernel: value index out of bounds for op '" + op + "'");
     }
@@ -133,11 +144,11 @@ void emit_common_op(Builder& b,
   } else if (op == "where") {
     vals.push_back(b.where(get(a), get(b_idx), get(c)));
   } else if (op == "cast_bf16") {
-    vals.push_back(b.cast(get(a), gaudirt::DType::BF16));
+    vals.push_back(b.cast(get(a), GRT_DTYPE_BF16));
   } else if (op == "cast_fp16") {
-    vals.push_back(b.cast(get(a), gaudirt::DType::FP16));
+    vals.push_back(b.cast(get(a), GRT_DTYPE_FP16));
   } else if (op == "cast_fp8") {
-    vals.push_back(b.cast(get(a), gaudirt::DType::FP8_143));
+    vals.push_back(b.cast(get(a), GRT_DTYPE_FP8_143));
   } else if (op == "cast_fp32") {
     vals.push_back(get(a));
   } else if (op == "cast_bool") {
@@ -152,26 +163,16 @@ void add_inputs_and_srfs(
     Builder& b,
     const std::vector<std::pair<std::string, std::string>>& inputs,
     uint32_t num_srfs,
-    std::vector<gaudirt::ops::Val>& vals) {
+    std::vector<CgVal>& vals) {
   for (const auto& [dt_s, kind_s] : inputs) {
     const auto pdt = parse_dtype(dt_s);
     const auto kind = parse_input_kind(kind_s);
-    switch (kind) {
-      case InputKind::Full2D:
-        vals.push_back(b.input(pdt.grt, gaudirt::ops::Broadcast::Full2D));
-        break;
-      case InputKind::RowVec:
-        vals.push_back(b.input(pdt.grt, gaudirt::ops::Broadcast::RowVec));
-        break;
-      case InputKind::ColVec:
-        vals.push_back(b.input(pdt.grt, gaudirt::ops::Broadcast::ColVec));
-        break;
-      case InputKind::SplitPair: {
-        auto [h0, h1] = b.input_split_pair(pdt.grt);
-        vals.push_back(h0);
-        vals.push_back(h1);
-        break;
-      }
+    if (kind == InputKind::SplitPair) {
+      auto [h0, h1] = b.input_split_pair(pdt.grt);
+      vals.push_back(h0);
+      vals.push_back(h1);
+    } else {
+      vals.push_back(b.input(pdt.grt, to_cg_bcast(kind)));
     }
   }
   for (uint32_t i = 0u; i < num_srfs; ++i) {
@@ -249,11 +250,11 @@ class CompiledCodegenKernel {
     }
 
 #if TORCH_GAUDIRT_WITH_DEVICE
-    std::vector<gaudirt::ops::Val> vals;
+    std::vector<CgVal> vals;
     vals.reserve(inputs.size() * 2u + num_srfs_ + ops.size());
 
     if (!is_row_reduce_) {
-      gaudirt::ops::PointwiseBuilder b(name_);
+      PointwiseBuilderC b(name_);
       add_inputs_and_srfs(b, inputs, num_srfs_, vals);
       for (const auto& [op, a, b_idx, c, imm] : ops) {
         emit_common_op(b, op, a, b_idx, c, imm, vals);
@@ -266,12 +267,12 @@ class CompiledCodegenKernel {
         }
         b.output(vals[static_cast<size_t>(val_idx)], parse_dtype(dt_s).grt);
       }
-      spec_ = b.build();
+      spec_ = b.build(/*verify_vliw=*/true);
     } else {
-      gaudirt::ops::RowReduceBuilder b(name_);
+      RowReduceBuilderC b(name_);
       add_inputs_and_srfs(b, inputs, num_srfs_, vals);
       for (const auto& [op, a, b_idx, c, imm] : ops) {
-        auto get = [&](int64_t idx) -> gaudirt::ops::Val {
+        auto get = [&](int64_t idx) -> CgVal {
           if (idx < 0 || static_cast<size_t>(idx) >= vals.size()) {
             throw std::invalid_argument("CodegenKernel: value index out of bounds for op '" + op + "'");
           }
@@ -300,21 +301,18 @@ class CompiledCodegenKernel {
         if (val_idx < 0 || static_cast<size_t>(val_idx) >= vals.size()) {
           throw std::invalid_argument("CodegenKernel: output val_idx out of bounds");
         }
-        const auto dt = parse_dtype(dt_s).grt;
+        const uint32_t dt = parse_dtype(dt_s).grt;
         if (is_rs) {
           b.output_row_scalar(vals[static_cast<size_t>(val_idx)], dt);
         } else {
           b.output_2d(vals[static_cast<size_t>(val_idx)], dt);
         }
       }
-      spec_ = b.build();
+      spec_ = b.build(/*verify_vliw=*/true);
     }
 
-    // Fail-fast compile-time VLIW verification: ensures every compiled FX cluster
-    // lowers cleanly to 0-LUT Gaudi2 VLIW machine code before returning to Dynamo.
-    const auto machine_code = gaudirt::ops::compile_codegen_vliw(spec_);
-    vliw_bytes_ = machine_code.size();
-    canonical_hash_ = spec_.canonical_hash;
+    vliw_bytes_ = grt_codegen_spec_vliw_bytes(spec_.get());
+    canonical_hash_ = grt_codegen_spec_hash(spec_.get());
 #else
     (void)ops;
     vliw_bytes_ = 0u;
@@ -429,32 +427,28 @@ class CompiledCodegenKernel {
 
     RECORD_FUNCTION(prof_name_, std::vector<c10::IValue>{});
     ScopedContext sc(dev);
-    auto& stream = gaudirt::capi::stream(sc.get());
-    auto& kcache = gaudirt::capi::kernel_cache(sc.get());
 
-    std::vector<gaudirt::AddrRef> in_addrs;
+    std::vector<grt_addr_t> in_addrs;
     in_addrs.reserve(keep_alive.size());
+    std::vector<TensorSpan> read_spans;
+    read_spans.reserve(keep_alive.size());
     for (const auto& t : keep_alive) {
-      in_addrs.push_back(resolve_addr_ref(dev, t));
+      const grt_addr_t a = resolve_tensor_addr(dev, t);
+      in_addrs.push_back(a);
+      read_spans.push_back({a, tensor_nbytes(t)});
     }
-    std::vector<gaudirt::AddrRef> out_addrs;
+    std::vector<grt_addr_t> out_addrs;
     out_addrs.reserve(outs.size());
+    std::vector<TensorSpan> write_spans;
+    write_spans.reserve(outs.size());
     for (const auto& o : outs) {
-      out_addrs.push_back(resolve_addr_ref(dev, o));
-    }
-    std::vector<gaudirt::SrfArg> srf_args;
-    srf_args.reserve(raw_srfs.size());
-    for (float v : raw_srfs) {
-      srf_args.push_back(gaudirt::SrfArg::f32(v));
+      const grt_addr_t a = resolve_tensor_addr(dev, o);
+      out_addrs.push_back(a);
+      write_spans.push_back({a, tensor_nbytes(o)});
     }
 
-    if (!is_row_reduce_) {
-      gaudirt::ops::launch_pointwise(stream, kcache, spec_, in_addrs, out_addrs, rows, cols,
-                                     srf_args);
-    } else {
-      gaudirt::ops::launch_row_reduce(stream, kcache, spec_, in_addrs, out_addrs, rows, cols,
-                                      srf_args);
-    }
+    launch_codegen_c(sc.get(), spec_.get(), in_addrs, out_addrs, rows, cols, raw_srfs);
+    track_op(sc.get(), read_spans, write_spans);
     return pack_outputs(outs);
 #endif
   }
@@ -485,7 +479,7 @@ class CompiledCodegenKernel {
   std::vector<bool> out_is_row_scalar_;
   std::vector<bool> out_keepdim_;
 #if TORCH_GAUDIRT_WITH_DEVICE
-  gaudirt::ops::CodegenKernelSpec spec_;
+  CodegenSpecHandle spec_;
 #endif
 };
 

@@ -905,6 +905,9 @@ void check_grt(int32_t rc, const char* what) {
   const char* msg = grt_last_error();
   std::ostringstream oss;
   oss << what << ": " << (msg && msg[0] != '\0' ? msg : "GaudiRT error");
+  if (rc == GRT_ERR_OUT_OF_RANGE) {
+    TORCH_CHECK_INDEX(false, oss.str());
+  }
   if (rc == GRT_ERR_INVALID_ARG) {
     throw std::invalid_argument(oss.str());
   }
@@ -1098,6 +1101,14 @@ void synchronize_device(int device_idx) {
   check_sync_allowed("synchronize_device");
   if (grt_context_t* ctx = find_context(device_idx)) {
     check_grt(grt_context_sync(ctx), "grt_context_sync");
+    check_grt(grt_context_check_and_clear_oob(ctx), "grt_context_check_and_clear_oob");
+  }
+}
+
+void check_device_errors(int device_idx) {
+  check_sync_allowed("check_device_errors");
+  if (grt_context_t* ctx = find_context(device_idx)) {
+    check_grt(grt_context_check_and_clear_oob(ctx), "grt_context_check_and_clear_oob");
   }
 }
 
@@ -1439,10 +1450,6 @@ grt_addr_t resolve_tensor_addr(int device_idx, const at::Tensor& t) {
   return grt_addr_t{ptr, 0ull, 0u, 0ll};
 }
 
-gaudirt::AddrRef resolve_addr_ref(int device_idx, const at::Tensor& t) {
-  return gaudirt::capi::to_addr_ref(resolve_tensor_addr(device_idx, t));
-}
-
 int require_gaudi_device(const at::Tensor& t, const char* name, int expected_dev) {
   TORCH_CHECK(t.defined(), name, ": undefined tensor");
   TORCH_CHECK(t.device().type() == kGaudiDeviceType,
@@ -1455,23 +1462,23 @@ int require_gaudi_device(const at::Tensor& t, const char* name, int expected_dev
   return dev;
 }
 
-gaudirt::DType to_gaudirt_dtype(at::ScalarType st, const char* op_name) {
+uint32_t to_grt_dtype(at::ScalarType st, const char* op_name) {
   switch (st) {
     case at::kBFloat16:
-      return gaudirt::DType::BF16;
+      return GRT_DTYPE_BF16;
     case at::kFloat:
-      return gaudirt::DType::FP32;
+      return GRT_DTYPE_FP32;
     case at::kHalf:
-      return gaudirt::DType::FP16;
+      return GRT_DTYPE_FP16;
     case at::kInt:
-      return gaudirt::DType::INT32;
+      return GRT_DTYPE_INT32;
     case at::kByte:
     case at::kBool:
-      return gaudirt::DType::UINT8;
+      return GRT_DTYPE_UINT8;
     case at::kFloat8_e4m3fn:
-      return gaudirt::DType::FP8_143;
+      return GRT_DTYPE_FP8_143;
     case at::kFloat8_e5m2:
-      return gaudirt::DType::FP8_152;
+      return GRT_DTYPE_FP8_152;
     default:
       TORCH_CHECK(false, op_name, ": unsupported Gaudi dtype ", st);
   }

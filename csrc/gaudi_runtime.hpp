@@ -11,8 +11,7 @@
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 
 #include "gaudirt/c_api.h"
-#include "gaudirt/c_interop.hpp"
-#include "gaudirt/ops/ops.hpp"
+#include "gaudirt/c_ops.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -36,11 +35,16 @@ void set_default_device(int device_idx);
 grt_context_t* get_context(int device_idx);
 
 // Reentrant RAII handle returning a `grt_context_t*` while holding its native ContextLock
-// across `stream(ctx)` / `kernel_cache(ctx)` / `sram_arena(ctx)` submissions and `track_op`.
+// across C11 ABI submissions and `track_op`.
 class ScopedContext {
  public:
   explicit ScopedContext(int device_idx)
-      : ctx_(get_context(device_idx)), lock_(ctx_) {}
+      : ctx_(get_context(device_idx)) {
+    grt_context_lock(ctx_);
+  }
+  ~ScopedContext() noexcept {
+    if (ctx_) grt_context_unlock(ctx_);
+  }
   ScopedContext(const ScopedContext&) = delete;
   ScopedContext& operator=(const ScopedContext&) = delete;
   operator grt_context_t*() const noexcept { return ctx_; }
@@ -48,7 +52,6 @@ class ScopedContext {
 
  private:
   grt_context_t* ctx_;
-  gaudirt::capi::ContextLock lock_;
 };
 // Returns existing context without opening (nullptr if device_idx has not been initialized).
 grt_context_t* find_context(int device_idx);
@@ -62,8 +65,11 @@ void shutdown_all_contexts();
 void clear_eager_op_plans(int device_idx);
 void clear_all_eager_op_plans();
 
-// Synchronizes `device_idx` if initialized.
+// Synchronizes `device_idx` if initialized (and checks sticky device OOB error flag).
 void synchronize_device(int device_idx);
+// Explicitly synchronizes & checks/clears the sticky device OOB error flag on `device_idx`,
+// throwing c10::IndexError if any checked indexing op observed an out-of-bounds index.
+void check_device_errors(int device_idx);
 
 // Thread-local host-device synchronization guard (`torch.gaudi.forbid_sync()`).
 void push_forbid_sync() noexcept;
@@ -111,13 +117,22 @@ void end_capture_mem_pool(int device_idx);
 // Resolves a Gaudi tensor's current `data_ptr()` to either a registered PatchSlot+offset
 // (during active capture) or a fixed `grt_addr_t`.
 grt_addr_t resolve_tensor_addr(int device_idx, const at::Tensor& t);
-gaudirt::AddrRef resolve_addr_ref(int device_idx, const at::Tensor& t);
+
+constexpr grt_addr_t kNullGrtAddr{0ull, 0ull, 0u, 0ll};
+
+inline grt_addr_t grt_addr_offset(grt_addr_t a, int64_t delta_bytes) noexcept {
+  a.addr = static_cast<uint64_t>(static_cast<int64_t>(a.addr) + delta_bytes);
+  if (a.patch_id != 0u) {
+    a.patch_offset += delta_bytes;
+  }
+  return a;
+}
 
 // Validates tensor is on PrivateUse1 and returns its device index (requiring match if expected >= 0).
 int require_gaudi_device(const at::Tensor& t, const char* name, int expected_dev = -1);
 
-// Maps PyTorch ScalarType <-> GaudiRT DType.
-gaudirt::DType to_gaudirt_dtype(at::ScalarType st, const char* op_name);
+// Maps PyTorch ScalarType <-> GaudiRT C11 ABI grt_dtype_t.
+uint32_t to_grt_dtype(at::ScalarType st, const char* op_name);
 
 // Tracks read/write tensor spans on `ctx` (captures PatchSlot min-bytes / records eager Event).
 struct TensorSpan {
@@ -129,13 +144,13 @@ void track_op(grt_context_t* ctx,
               const std::vector<TensorSpan>& writes,
               size_t op_sram_bytes = 0u);
 
-// Shared 24-core 256B-SIMD axis reduction helper backed by `gaudirt::ops::reduce_axis`
+// Shared 24-core 256B-SIMD axis reduction helper backed by `grt_op_reduce_axis`
 // (used by both ATen / custom ops and ProcessGroupGaudi collectives with zero host loops).
 void launch_reduce_axis_tensor(int dev,
                                const at::Tensor& src,
                                at::Tensor& out,
                                int64_t dim,
-                               gaudirt::ops::ReduceAxisOp op);
+                               uint32_t op);
 
 // Convenience: contiguous byte span for a tensor.
 inline size_t tensor_nbytes(const at::Tensor& t) noexcept {

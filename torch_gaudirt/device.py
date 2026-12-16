@@ -255,6 +255,11 @@ def synchronize(device: Optional[Union[int, str, torch.device]] = None) -> None:
     _C.synchronize(_normalize_device_index(device))
 
 
+def check_device_errors(device: Optional[Union[int, str, torch.device]] = None) -> None:
+    """Synchronize and check/clear sticky device indexing OOB errors (raises IndexError if tripped)."""
+    _C.check_device_errors(_normalize_device_index(device))
+
+
 def is_sync_forbidden() -> bool:
     """Return True if the calling thread is inside a `torch.gaudi.forbid_sync()` scope."""
     return bool(_C.is_sync_forbidden())

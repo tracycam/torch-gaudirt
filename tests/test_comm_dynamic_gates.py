@@ -695,3 +695,43 @@ def test_dynamic_comm_slice_byte_contract_silicon():
     mods = _select_modules()
     port = int(os.environ.get("GAUDI_TEST_COMM_PORT", "29671"))
     mp.spawn(_worker_dynamic_comm_gate, args=(mods, port), nprocs=2, join=True)
+
+
+def test_e3_graph_cross_device_binding_gate():
+    """E3 negative gate: graph captured on device A must reject PatchSlot binding of a tensor on device B without mutating state."""
+    import torch_gaudirt  # noqa: F401 - register 'gaudi' PrivateUse1 backend in main process
+
+    mods = _select_modules()
+    dev_a = f"gaudi:{mods[0]}"
+    dev_b = f"gaudi:{mods[1]}"
+
+    x_a = torch.full((256,), 3.0, dtype=torch.float32, device=dev_a)
+    x_a2 = torch.full((256,), 7.0, dtype=torch.float32, device=dev_a)
+    y_a = torch.zeros((256,), dtype=torch.float32, device=dev_a)
+    x_b = torch.full((256,), 99.0, dtype=torch.float32, device=dev_b)
+
+    # 1. Cross-device mark_param during capture must fail fast.
+    with pytest.raises((RuntimeError, ValueError)):
+        with torch.gaudi.graph(mods[0]) as g_bad_mark:
+            g_bad_mark.mark_param(x_b)
+
+    # 2. Capture valid parameterized graph on device A.
+    with torch.gaudi.graph(mods[0]) as g_a:
+        s_x = g_a.mark_param(x_a)
+        torch.add(x_a, 1.0, out=y_a)
+
+    # 3. Attempting to bind device-B tensor into device-A graph MUST raise and MUST NOT mutate the bound address!
+    with pytest.raises((RuntimeError, ValueError)):
+        g_a.set_tensor(s_x, x_b)
+
+    # 4. Graph must still replay cleanly with its original device-A binding (`x_a` -> 4.0) and accept valid rebind (`x_a2` -> 8.0).
+    g_a.replay()
+    torch.gaudi.synchronize(mods[0])
+    assert torch.equal(y_a.cpu(), torch.full((256,), 4.0, dtype=torch.float32))
+
+    g_a.set_tensor(s_x, x_a2)
+    g_a.replay()
+    torch.gaudi.synchronize(mods[0])
+    assert torch.equal(y_a.cpu(), torch.full((256,), 8.0, dtype=torch.float32))
+    g_a.close()
+

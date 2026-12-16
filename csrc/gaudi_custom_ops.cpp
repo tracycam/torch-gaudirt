@@ -31,44 +31,44 @@ std::string lower_str(const std::string& s) {
   return out;
 }
 
-gaudirt::ops::DeltaDecayMode parse_decay_mode(const std::string& s) {
+uint32_t parse_decay_mode(const std::string& s) {
   const std::string k = lower_str(s);
-  if (k == "scalar") return gaudirt::ops::DeltaDecayMode::Scalar;
-  if (k == "per_key" || k == "perkey") return gaudirt::ops::DeltaDecayMode::PerKey;
+  if (k == "scalar") return GRT_DELTA_DECAY_SCALAR;
+  if (k == "per_key" || k == "perkey") return GRT_DELTA_DECAY_PER_KEY;
   TORCH_CHECK(false, "gaudi::delta_rule: invalid decay_mode '", s, "'");
 }
 
-gaudirt::ops::MoeQuantMode parse_moe_quant(const std::string& s) {
+uint32_t parse_moe_quant(const std::string& s) {
   const std::string k = lower_str(s);
-  if (k == "bf16" || k == "bfloat16") return gaudirt::ops::MoeQuantMode::BF16;
+  if (k == "bf16" || k == "bfloat16") return GRT_MOE_QUANT_BF16;
   if (k == "block_fp8" || k == "block_fp8_128" || k == "blockfp8" || k == "fp8") {
-    return gaudirt::ops::MoeQuantMode::BlockFP8_128;
+    return GRT_MOE_QUANT_BLOCKFP8_128;
   }
-  if (k == "mxfp4") return gaudirt::ops::MoeQuantMode::MXFP4;
+  if (k == "mxfp4") return GRT_MOE_QUANT_MXFP4;
   TORCH_CHECK(false, "gaudi::moe_block: invalid quant_mode '", s, "'");
 }
 
-gaudirt::ops::MoeScoringMode parse_moe_scoring(const std::string& s) {
+uint32_t parse_moe_scoring(const std::string& s) {
   const std::string k = lower_str(s);
-  if (k == "softmax") return gaudirt::ops::MoeScoringMode::Softmax;
-  if (k == "sigmoid") return gaudirt::ops::MoeScoringMode::Sigmoid;
-  if (k == "sqrt_softplus" || k == "sqrtsoftplus") return gaudirt::ops::MoeScoringMode::SqrtSoftplus;
+  if (k == "softmax") return GRT_MOE_SCORE_SOFTMAX;
+  if (k == "sigmoid") return GRT_MOE_SCORE_SIGMOID;
+  if (k == "sqrt_softplus" || k == "sqrtsoftplus") return GRT_MOE_SCORE_SQRT_SOFTPLUS;
   TORCH_CHECK(false, "gaudi::moe_block: invalid scoring_mode '", s, "'");
 }
 
-gaudirt::ops::MoeActMode parse_moe_act(const std::string& s) {
+uint32_t parse_moe_act(const std::string& s) {
   const std::string k = lower_str(s);
-  if (k == "silu") return gaudirt::ops::MoeActMode::SiLU;
-  if (k == "silu_oai") return gaudirt::ops::MoeActMode::SiLU_OAI;
-  if (k == "gelu_tanh") return gaudirt::ops::MoeActMode::GeLU_Tanh;
+  if (k == "silu") return GRT_MOE_ACT_SILU;
+  if (k == "silu_oai") return GRT_MOE_ACT_SILU_OAI;
+  if (k == "gelu_tanh") return GRT_MOE_ACT_GELU_TANH;
   TORCH_CHECK(false, "gaudi::moe_block: invalid act_mode '", s, "'");
 }
 
-gaudirt::ops::MoeExecMode parse_moe_exec(const std::string& s) {
+uint32_t parse_moe_exec(const std::string& s) {
   const std::string k = lower_str(s);
-  if (k == "auto") return gaudirt::ops::MoeExecMode::Auto;
-  if (k == "vpu" || k == "vpu_streaming") return gaudirt::ops::MoeExecMode::VpuStreaming;
-  if (k == "hybrid_mme" || k == "mme") return gaudirt::ops::MoeExecMode::HybridMme;
+  if (k == "auto") return GRT_MOE_EXEC_AUTO;
+  if (k == "vpu" || k == "vpu_streaming") return GRT_MOE_EXEC_VPU_STREAMING;
+  if (k == "hybrid_mme" || k == "mme") return GRT_MOE_EXEC_HYBRID_MME;
   TORCH_CHECK(false, "gaudi::moe_block: invalid exec_mode '", s, "'");
 }
 
@@ -156,18 +156,22 @@ at::Tensor& gemm_out_impl(const at::Tensor& a, const at::Tensor& b, at::Tensor& 
   const grt_addr_t ba = resolve_tensor_addr(dev, b);
   const grt_addr_t ca = resolve_tensor_addr(dev, out);
 
-  gaudirt::GemmParams gp{};
-  gp.addr_a = gaudirt::capi::to_addr_ref(aa);
-  gp.addr_b = gaudirt::capi::to_addr_ref(ba);
-  gp.addr_c = gaudirt::capi::to_addr_ref(ca);
+  grt_gemm_params_t gp{};
+  gp.addr_a = aa;
+  gp.addr_b = ba;
+  gp.addr_c = ca;
   gp.M = M;
   gp.N = N;
   gp.K = K;
-  gp.dtype_in = to_gaudirt_dtype(a.scalar_type(), "gemm_out");
-  gp.dtype_out = to_gaudirt_dtype(out.scalar_type(), "gemm_out");
-  gp.trans_b = trans_b;
-  gp.accumulate = accumulate;
-  gaudirt::capi::stream(ctx).gemm(gp);
+  gp.dtype_in = to_grt_dtype(a.scalar_type(), "gemm_out");
+  gp.dtype_out = to_grt_dtype(out.scalar_type(), "gemm_out");
+  gp.trans_b = trans_b ? 1u : 0u;
+  gp.accumulate = accumulate ? 1u : 0u;
+  gp.batch = 1u;
+  gp.stride_a = -1;
+  gp.stride_b = -1;
+  gp.stride_c = -1;
+  check_grt(grt_stream_gemm(ctx, &gp), "grt_stream_gemm");
   track_op(ctx, {{aa, tensor_nbytes(a)}, {ba, tensor_nbytes(b)}}, {{ca, tensor_nbytes(out)}});
   return out;
 }
@@ -188,14 +192,14 @@ at::Tensor& edma_copy_2d_impl(at::Tensor& dst, const at::Tensor& src,
   sa.addr += static_cast<uint64_t>(src_byte_offset);
   sa.patch_offset += src_byte_offset;
 
-  gaudirt::EdmaCopy2DParams ep{};
-  ep.dst = gaudirt::capi::to_addr_ref(da);
-  ep.src = gaudirt::capi::to_addr_ref(sa);
+  grt_edma_copy_2d_params_t ep{};
+  ep.dst = da;
+  ep.src = sa;
   ep.row_bytes = static_cast<uint32_t>(row_bytes);
   ep.rows = static_cast<uint32_t>(rows);
   ep.dst_stride = static_cast<uint32_t>(dst_stride);
   ep.src_stride = static_cast<uint32_t>(src_stride);
-  gaudirt::capi::stream(ctx).edma_copy_2d(ep);
+  check_grt(grt_stream_edma_copy_2d(ctx, &ep), "grt_stream_edma_copy_2d");
 
   const size_t eff_ss = (src_stride == 0) ? static_cast<size_t>(row_bytes) : static_cast<size_t>(src_stride);
   const size_t eff_ds = (dst_stride == 0) ? static_cast<size_t>(row_bytes) : static_cast<size_t>(dst_stride);
@@ -225,11 +229,10 @@ at::Tensor& rms_norm_out_impl(const at::Tensor& x, const at::Tensor& gamma, at::
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t ga = resolve_tensor_addr(dev, gamma);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::rms_norm(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(ga),
-      gaudirt::capi::to_addr_ref(oa), rows, cols,
-      static_cast<float>(eps), static_cast<float>(weight_offset), x_row_stride);
+  check_grt(grt_op_rms_norm(
+                ctx, xa, ga, oa, rows, cols,
+                static_cast<float>(eps), static_cast<float>(weight_offset), x_row_stride),
+            "grt_op_rms_norm");
   track_op(ctx, {{xa, tensor_view_span_bytes(x)}, {ga, tensor_nbytes(gamma)}},
            {{oa, tensor_nbytes(out)}});
   return out;
@@ -263,12 +266,10 @@ void fused_add_rms_norm_out_impl(const at::Tensor& x, const at::Tensor& residual
   const grt_addr_t ga = resolve_tensor_addr(dev, gamma);
   const grt_addr_t roa = resolve_tensor_addr(dev, residual_out);
   const grt_addr_t noa = resolve_tensor_addr(dev, norm_out);
-  gaudirt::ops::fused_add_rms_norm(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(ra),
-      gaudirt::capi::to_addr_ref(ga), gaudirt::capi::to_addr_ref(roa),
-      gaudirt::capi::to_addr_ref(noa), rows, cols,
-      static_cast<float>(eps), static_cast<float>(weight_offset));
+  check_grt(grt_op_fused_add_rms_norm(
+                ctx, xa, ra, ga, roa, noa, rows, cols,
+                static_cast<float>(eps), static_cast<float>(weight_offset)),
+            "grt_op_fused_add_rms_norm");
   const size_t xnb = tensor_nbytes(x);
   track_op(ctx, {{xa, xnb}, {ra, xnb}, {ga, tensor_nbytes(gamma)}}, {{roa, xnb}, {noa, xnb}});
 }
@@ -296,12 +297,11 @@ at::Tensor& rms_norm_gated_out_impl(const at::Tensor& x, const at::Tensor& gate,
   const grt_addr_t gaa = resolve_tensor_addr(dev, gate);
   const grt_addr_t gma = resolve_tensor_addr(dev, gamma);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::rms_norm_gated(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(gaa),
-      gaudirt::capi::to_addr_ref(gma), gaudirt::capi::to_addr_ref(oa),
-      rows, cols, static_cast<float>(eps), sigmoid_gate, norm_before_gate, gamma_f32,
-      x_row_stride, gate_row_stride);
+  check_grt(grt_op_rms_norm_gated(
+                ctx, xa, gaa, gma, oa, rows, cols, static_cast<float>(eps),
+                sigmoid_gate ? 1u : 0u, norm_before_gate ? 1u : 0u, gamma_f32 ? 1u : 0u,
+                x_row_stride, gate_row_stride),
+            "grt_op_rms_norm_gated");
   track_op(ctx,
            {{xa, tensor_view_span_bytes(x)}, {gaa, tensor_view_span_bytes(gate)},
             {gma, tensor_nbytes(gamma)}},
@@ -342,12 +342,10 @@ void rotary_pos_out_impl(const at::Tensor& query, const at::Tensor& key,
   const grt_addr_t csa = resolve_tensor_addr(dev, cos_sin_cache);
   const grt_addr_t qoa = resolve_tensor_addr(dev, query_out);
   const grt_addr_t koa = resolve_tensor_addr(dev, key_out);
-  gaudirt::ops::rotary_pos(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(qa), gaudirt::capi::to_addr_ref(ka),
-      gaudirt::capi::to_addr_ref(pa), gaudirt::capi::to_addr_ref(csa),
-      gaudirt::capi::to_addr_ref(qoa), gaudirt::capi::to_addr_ref(koa),
-      T, Hq, Hkv, D, rd, max_pos, is_neox, q_tok_stride, k_tok_stride);
+  check_grt(grt_op_rotary_pos(
+                ctx, qa, ka, pa, csa, qoa, koa,
+                T, Hq, Hkv, D, rd, max_pos, is_neox ? 1u : 0u, q_tok_stride, k_tok_stride),
+            "grt_op_rotary_pos");
   track_op(ctx,
            {{qa, tensor_view_span_bytes(query)}, {ka, tensor_view_span_bytes(key)},
             {pa, tensor_nbytes(positions)}, {csa, tensor_nbytes(cos_sin_cache)}},
@@ -369,15 +367,13 @@ at::Tensor& swiglu_out_impl(const at::Tensor& gate_up, at::Tensor& out, double c
                   gate_up.numel() == 2 * out.numel(),
               "gaudi::swiglu: shape mismatch");
   const uint32_t rows = static_cast<uint32_t>(out.numel() / inter_dim);
-  const auto dt = to_gaudirt_dtype(out.scalar_type(), "gaudi::swiglu");
+  const auto dt = to_grt_dtype(out.scalar_type(), "gaudi::swiglu");
 
   ScopedContext ctx(dev);
   const grt_addr_t gua = resolve_tensor_addr(dev, gate_up);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::swiglu(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(gua), gaudirt::capi::to_addr_ref(oa),
-      rows, inter_dim, dt, static_cast<float>(clamp_limit));
+  check_grt(grt_op_swiglu(ctx, gua, oa, rows, inter_dim, dt, static_cast<float>(clamp_limit)),
+            "grt_op_swiglu");
   track_op(ctx, {{gua, tensor_nbytes(gate_up)}}, {{oa, tensor_nbytes(out)}});
   return out;
 }
@@ -416,14 +412,13 @@ at::Tensor& gated_mul_add_out_impl(const at::Tensor& x, const at::Tensor& gate, 
     ra = resolve_tensor_addr(dev, *residual_opt);
     rnb = tensor_nbytes(*residual_opt);
   }
-  const auto dt = to_gaudirt_dtype(x.scalar_type(), "gaudi::gated_mul_add");
-  const auto gdt = to_gaudirt_dtype(gate.scalar_type(), "gaudi::gated_mul_add");
-  gaudirt::ops::gated_mul_add(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(ga),
-      gaudirt::capi::to_addr_ref(ra), gaudirt::capi::to_addr_ref(oa),
-      rows, cols, sigmoid_gate, gate_is_row_scalar, dt, gdt,
-      x_row_stride, gate_row_stride);
+  const auto dt = to_grt_dtype(x.scalar_type(), "gaudi::gated_mul_add");
+  const auto gdt = to_grt_dtype(gate.scalar_type(), "gaudi::gated_mul_add");
+  check_grt(grt_op_gated_mul_add(
+                ctx, xa, ga, ra, oa, rows, cols,
+                sigmoid_gate ? 1u : 0u, gate_is_row_scalar ? 1u : 0u, dt, gdt,
+                x_row_stride, gate_row_stride),
+            "grt_op_gated_mul_add");
   track_op(ctx, {{xa, tensor_view_span_bytes(x)}, {ga, tensor_view_span_bytes(gate)}, {ra, rnb}},
            {{oa, tensor_nbytes(out)}});
   return out;
@@ -446,14 +441,14 @@ at::Tensor& causal_conv1d_prefill_out_impl(
                   conv_state.is_contiguous() && out.is_contiguous(),
               "gaudi::causal_conv1d_prefill: contiguous weight/metadata/state/out required");
 
-  gaudirt::ops::CausalConv1dConfig ccfg{};
+  grt_causal_conv1d_cfg_t ccfg{};
   ccfg.dim = static_cast<uint32_t>(x.size(1));
   ccfg.width = static_cast<uint32_t>(weight.size(0));
   ccfg.state_len = static_cast<uint32_t>(conv_state.size(1));
   ccfg.num_slots = static_cast<uint32_t>(conv_state.size(0));
   ccfg.apply_silu = apply_silu;
   ccfg.pad_slot_id = static_cast<int32_t>(pad_slot_id);
-  ccfg.weight_dtype = to_gaudirt_dtype(weight.scalar_type(), "causal_conv1d_prefill");
+  ccfg.weight_dtype = to_grt_dtype(weight.scalar_type(), "causal_conv1d_prefill");
   const uint32_t x_row_stride = resolve_2d_row_stride(
       x, static_cast<uint32_t>(x.size(0)), ccfg.dim, "gaudi::causal_conv1d_prefill x");
 
@@ -474,13 +469,11 @@ at::Tensor& causal_conv1d_prefill_out_impl(
   const grt_addr_t sta = resolve_tensor_addr(dev, conv_state);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
 
-  gaudirt::ops::causal_conv1d_prefill(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), ccfg,
-      gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(wa), gaudirt::capi::to_addr_ref(ba),
-      gaudirt::capi::to_addr_ref(qsla), gaudirt::capi::to_addr_ref(cia), gaudirt::capi::to_addr_ref(hisa),
-      gaudirt::capi::to_addr_ref(sta), gaudirt::capi::to_addr_ref(oa),
-      static_cast<uint32_t>(x.size(0)), static_cast<uint32_t>(cache_indices.size(0)),
-      x_row_stride);
+  check_grt(grt_op_causal_conv1d_prefill(
+                ctx, &ccfg, xa, wa, ba, qsla, cia, hisa, sta, oa,
+                static_cast<uint32_t>(x.size(0)), static_cast<uint32_t>(cache_indices.size(0)),
+                x_row_stride),
+            "grt_op_causal_conv1d_prefill");
   track_op(ctx,
            {{xa, tensor_view_span_bytes(x)}, {wa, tensor_nbytes(weight)}, {ba, bnb},
             {qsla, tensor_nbytes(query_start_loc)}, {cia, tensor_nbytes(cache_indices)},
@@ -502,14 +495,14 @@ at::Tensor& causal_conv1d_update_out_impl(
                   conv_state.is_contiguous() && out.is_contiguous(),
               "gaudi::causal_conv1d_update: contiguous weight/state_indices/state/out required");
 
-  gaudirt::ops::CausalConv1dConfig ccfg{};
+  grt_causal_conv1d_cfg_t ccfg{};
   ccfg.dim = static_cast<uint32_t>(x.size(1));
   ccfg.width = static_cast<uint32_t>(weight.size(0));
   ccfg.state_len = static_cast<uint32_t>(conv_state.size(1));
   ccfg.num_slots = static_cast<uint32_t>(conv_state.size(0));
   ccfg.apply_silu = apply_silu;
   ccfg.pad_slot_id = static_cast<int32_t>(pad_slot_id);
-  ccfg.weight_dtype = to_gaudirt_dtype(weight.scalar_type(), "causal_conv1d_update");
+  ccfg.weight_dtype = to_grt_dtype(weight.scalar_type(), "causal_conv1d_update");
   const uint32_t x_row_stride = resolve_2d_row_stride(
       x, static_cast<uint32_t>(x.size(0)), ccfg.dim, "gaudi::causal_conv1d_update x");
 
@@ -528,11 +521,10 @@ at::Tensor& causal_conv1d_update_out_impl(
   const grt_addr_t sta = resolve_tensor_addr(dev, conv_state);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
 
-  gaudirt::ops::causal_conv1d_update(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), ccfg,
-      gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(wa), gaudirt::capi::to_addr_ref(ba),
-      gaudirt::capi::to_addr_ref(sia), gaudirt::capi::to_addr_ref(sta), gaudirt::capi::to_addr_ref(oa),
-      static_cast<uint32_t>(x.size(0)), x_row_stride);
+  check_grt(grt_op_causal_conv1d_update(
+                ctx, &ccfg, xa, wa, ba, sia, sta, oa,
+                static_cast<uint32_t>(x.size(0)), x_row_stride),
+            "grt_op_causal_conv1d_update");
   track_op(ctx,
            {{xa, tensor_view_span_bytes(x)}, {wa, tensor_nbytes(weight)}, {ba, bnb},
             {sia, tensor_nbytes(state_indices)}},
@@ -566,14 +558,14 @@ at::Tensor& causal_conv1d_verify_out_impl(
   TORCH_CHECK(inter_conv.size(2) == conv_state.size(1) && inter_conv.size(3) == x.size(1),
               "gaudi::causal_conv1d_verify: inter_conv trailing shape mismatch");
 
-  gaudirt::ops::CausalConv1dConfig ccfg{};
+  grt_causal_conv1d_cfg_t ccfg{};
   ccfg.dim = static_cast<uint32_t>(x.size(1));
   ccfg.width = static_cast<uint32_t>(weight.size(0));
   ccfg.state_len = static_cast<uint32_t>(conv_state.size(1));
   ccfg.num_slots = static_cast<uint32_t>(conv_state.size(0));
   ccfg.apply_silu = apply_silu;
   ccfg.pad_slot_id = static_cast<int32_t>(pad_slot_id);
-  ccfg.weight_dtype = to_gaudirt_dtype(weight.scalar_type(), "causal_conv1d_verify");
+  ccfg.weight_dtype = to_grt_dtype(weight.scalar_type(), "causal_conv1d_verify");
   const uint32_t x_row_stride = resolve_2d_row_stride(
       x, static_cast<uint32_t>(x.size(0)), ccfg.dim, "gaudi::causal_conv1d_verify x");
 
@@ -604,13 +596,10 @@ at::Tensor& causal_conv1d_verify_out_impl(
   const grt_addr_t ica = resolve_tensor_addr(dev, inter_conv);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
 
-  gaudirt::ops::causal_conv1d_verify(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), ccfg,
-      gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(wa), gaudirt::capi::to_addr_ref(ba),
-      gaudirt::capi::to_addr_ref(sia), gaudirt::capi::to_addr_ref(sta),
-      gaudirt::capi::to_addr_ref(ica), gaudirt::capi::to_addr_ref(oa),
-      gaudirt::capi::to_addr_ref(pa),
-      batch_size, draft_tokens, inter_slots, x_row_stride);
+  check_grt(grt_op_causal_conv1d_verify(
+                ctx, &ccfg, xa, wa, ba, sia, sta, ica, oa, pa,
+                batch_size, draft_tokens, inter_slots, x_row_stride),
+            "grt_op_causal_conv1d_verify");
   track_op(ctx,
            {{xa, tensor_view_span_bytes(x)}, {wa, tensor_nbytes(weight)}, {ba, bnb},
             {sia, tensor_nbytes(state_indices)}, {sta, tensor_nbytes(conv_state)}, {pa, pnb}},
@@ -652,15 +641,12 @@ void delta_rule_prepare_gates_out_impl(
   const grt_addr_t dta = resolve_tensor_addr(dev, dt_bias);
   const grt_addr_t ga = resolve_tensor_addr(dev, out_log_decay);
   const grt_addr_t bea = resolve_tensor_addr(dev, out_beta);
-  gaudirt::ops::delta_rule_prepare_gates(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(ara), gaudirt::capi::to_addr_ref(bra),
-      gaudirt::capi::to_addr_ref(ala), gaudirt::capi::to_addr_ref(dta),
-      gaudirt::capi::to_addr_ref(ga), gaudirt::capi::to_addr_ref(bea),
-      T, Hv,
-      to_gaudirt_dtype(a_raw.scalar_type(), "delta_rule_prepare_gates"),
-      to_gaudirt_dtype(a_log.scalar_type(), "delta_rule_prepare_gates"),
-      a_row_stride, b_row_stride);
+  check_grt(grt_op_delta_rule_prepare_gates(
+                ctx, ara, bra, ala, dta, ga, bea, T, Hv,
+                to_grt_dtype(a_raw.scalar_type(), "delta_rule_prepare_gates"),
+                to_grt_dtype(a_log.scalar_type(), "delta_rule_prepare_gates"),
+                a_row_stride, b_row_stride),
+            "grt_op_delta_rule_prepare_gates");
   track_op(ctx,
            {{ara, tensor_view_span_bytes(a_raw)}, {bra, tensor_view_span_bytes(b_raw)},
             {ala, tensor_nbytes(a_log)}, {dta, tensor_nbytes(dt_bias)}},
@@ -695,14 +681,14 @@ at::Tensor& delta_rule_dispatch(
   const uint32_t k_tok_stride = resolve_3d_tok_stride(k, "gaudi::delta_rule k");
   const uint32_t v_tok_stride = resolve_3d_tok_stride(v, "gaudi::delta_rule v");
 
-  gaudirt::ops::DeltaRuleConfig dcfg{};
+  grt_delta_rule_cfg_t dcfg{};
   dcfg.num_k_heads = static_cast<uint32_t>(q.size(1));
   dcfg.num_v_heads = static_cast<uint32_t>(v.size(1));
   dcfg.head_k_dim = static_cast<uint32_t>(q.size(2));
   dcfg.head_v_dim = static_cast<uint32_t>(v.size(2));
   dcfg.num_slots = static_cast<uint32_t>(ssm_state.size(0));
   dcfg.decay_mode = parse_decay_mode(decay_mode);
-  dcfg.state_dtype = to_gaudirt_dtype(ssm_state.scalar_type(), "delta_rule");
+  dcfg.state_dtype = to_grt_dtype(ssm_state.scalar_type(), "delta_rule");
   dcfg.l2_norm_qk = l2_norm_qk;
   if (q_scale_opt.has_value()) dcfg.q_scale = static_cast<float>(*q_scale_opt);
   dcfg.pad_slot_id = static_cast<int32_t>(pad_slot_id);
@@ -724,24 +710,15 @@ at::Tensor& delta_rule_dispatch(
 
   size_t sram_bytes = 0u;
   if (use_wy) {
-    auto& sram = gaudirt::capi::sram_arena(ctx);
-    const auto plan = gaudirt::ops::DeltaRulePlan::plan(dcfg, T, B, sram.remaining());
-    gaudirt::ops::delta_rule_prefill_wy(
-        gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram, plan,
-        gaudirt::capi::to_addr_ref(qa), gaudirt::capi::to_addr_ref(ka), gaudirt::capi::to_addr_ref(va),
-        gaudirt::capi::to_addr_ref(ga), gaudirt::capi::to_addr_ref(ba),
-        gaudirt::capi::to_addr_ref(qsla), gaudirt::capi::to_addr_ref(cia), gaudirt::capi::to_addr_ref(hisa),
-        gaudirt::capi::to_addr_ref(sta), gaudirt::capi::to_addr_ref(oa),
-        q_tok_stride, k_tok_stride, v_tok_stride);
-    sram_bytes = plan.sram_workspace_bytes;
+    check_grt(grt_op_delta_rule_prefill_wy(
+                  ctx, &dcfg, qa, ka, va, ga, ba, qsla, cia, hisa, sta, oa,
+                  T, B, q_tok_stride, k_tok_stride, v_tok_stride, &sram_bytes),
+              "grt_op_delta_rule_prefill_wy");
   } else {
-    gaudirt::ops::delta_rule_recurrent(
-        gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), dcfg,
-        gaudirt::capi::to_addr_ref(qa), gaudirt::capi::to_addr_ref(ka), gaudirt::capi::to_addr_ref(va),
-        gaudirt::capi::to_addr_ref(ga), gaudirt::capi::to_addr_ref(ba),
-        gaudirt::capi::to_addr_ref(qsla), gaudirt::capi::to_addr_ref(cia), gaudirt::capi::to_addr_ref(hisa),
-        gaudirt::capi::to_addr_ref(sta), gaudirt::capi::to_addr_ref(oa), T, B,
-        q_tok_stride, k_tok_stride, v_tok_stride);
+    check_grt(grt_op_delta_rule_recurrent(
+                  ctx, &dcfg, qa, ka, va, ga, ba, qsla, cia, hisa, sta, oa,
+                  T, B, q_tok_stride, k_tok_stride, v_tok_stride),
+              "grt_op_delta_rule_recurrent");
   }
   track_op(ctx,
            {{qa, tensor_view_span_bytes(q)}, {ka, tensor_view_span_bytes(k)},
@@ -811,14 +788,14 @@ at::Tensor& delta_rule_verify_out_impl(
   const uint32_t k_tok_stride = resolve_3d_tok_stride(k, "gaudi::delta_rule_verify k");
   const uint32_t v_tok_stride = resolve_3d_tok_stride(v, "gaudi::delta_rule_verify v");
 
-  gaudirt::ops::DeltaRuleConfig dcfg{};
+  grt_delta_rule_cfg_t dcfg{};
   dcfg.num_k_heads = static_cast<uint32_t>(q.size(1));
   dcfg.num_v_heads = static_cast<uint32_t>(v.size(1));
   dcfg.head_k_dim = static_cast<uint32_t>(q.size(2));
   dcfg.head_v_dim = static_cast<uint32_t>(v.size(2));
   dcfg.num_slots = static_cast<uint32_t>(ssm_state.size(0));
   dcfg.decay_mode = parse_decay_mode(decay_mode);
-  dcfg.state_dtype = to_gaudirt_dtype(ssm_state.scalar_type(), "delta_rule_verify");
+  dcfg.state_dtype = to_grt_dtype(ssm_state.scalar_type(), "delta_rule_verify");
   dcfg.l2_norm_qk = l2_norm_qk;
   if (q_scale_opt.has_value()) dcfg.q_scale = static_cast<float>(*q_scale_opt);
   dcfg.pad_slot_id = static_cast<int32_t>(pad_slot_id);
@@ -845,15 +822,11 @@ at::Tensor& delta_rule_verify_out_impl(
     pnb = tensor_nbytes(*parent_idx_opt);
   }
 
-  gaudirt::ops::delta_rule_verify(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), dcfg,
-      gaudirt::capi::to_addr_ref(qa), gaudirt::capi::to_addr_ref(ka), gaudirt::capi::to_addr_ref(va),
-      gaudirt::capi::to_addr_ref(ga), gaudirt::capi::to_addr_ref(ba),
-      gaudirt::capi::to_addr_ref(cia), gaudirt::capi::to_addr_ref(sta),
-      gaudirt::capi::to_addr_ref(isa), gaudirt::capi::to_addr_ref(oa),
-      gaudirt::capi::to_addr_ref(pa),
-      batch_size, draft_tokens, inter_slots,
-      q_tok_stride, k_tok_stride, v_tok_stride);
+  check_grt(grt_op_delta_rule_verify(
+                ctx, &dcfg, qa, ka, va, ga, ba, cia, sta, isa, oa, pa,
+                batch_size, draft_tokens, inter_slots,
+                q_tok_stride, k_tok_stride, v_tok_stride),
+            "grt_op_delta_rule_verify");
   track_op(ctx,
            {{qa, tensor_view_span_bytes(q)}, {ka, tensor_view_span_bytes(k)},
             {va, tensor_view_span_bytes(v)}, {ga, tensor_nbytes(log_decay)},
@@ -925,13 +898,11 @@ at::Tensor& state_pool_spec_commit_impl(
     tst_nb = tensor_nbytes(*track_src_steps_opt);
   }
 
-  gaudirt::ops::state_pool_spec_commit(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(da), gaudirt::capi::to_addr_ref(sa),
-      gaudirt::capi::to_addr_ref(sla), gaudirt::capi::to_addr_ref(sta),
-      gaudirt::capi::to_addr_ref(tsla), gaudirt::capi::to_addr_ref(tsta),
-      num_layers, dst_num_slots, inter_num_slots, draft_tokens,
-      static_cast<uint32_t>(state_bytes64), batch_size, static_cast<int32_t>(pad_slot_id));
+  check_grt(grt_op_state_pool_spec_commit(
+                ctx, da, sa, sla, sta, tsla, tsta,
+                num_layers, dst_num_slots, inter_num_slots, draft_tokens,
+                static_cast<uint32_t>(state_bytes64), batch_size, static_cast<int32_t>(pad_slot_id)),
+            "grt_op_state_pool_spec_commit");
   track_op(ctx,
            {{sa, tensor_nbytes(src_inter)}, {sla, tensor_nbytes(dst_slots)},
             {sta, tensor_nbytes(src_steps)}, {tsla, tsl_nb}, {tsta, tst_nb}},
@@ -958,7 +929,7 @@ at::Tensor& moe_block_out_impl(
   require_gaudi_device(w2, "moe_block w2", dev);
   require_gaudi_device(out, "moe_block out", dev);
 
-  gaudirt::ops::MoeConfig mcfg{};
+  grt_moe_config_t mcfg{};
   mcfg.num_tokens = static_cast<uint32_t>(x.size(0));
   mcfg.hidden_dim = static_cast<uint32_t>(x.size(1));
   mcfg.inter_dim = static_cast<uint32_t>(w2.size(1));
@@ -975,13 +946,15 @@ at::Tensor& moe_block_out_impl(
   mcfg.renormalize = renormalize;
   mcfg.routed_scale = static_cast<float>(routed_scale);
   mcfg.clamp_limit = static_cast<float>(clamp_limit);
-  mcfg.out_dtype = to_gaudirt_dtype(out.scalar_type(), "moe_block");
+  mcfg.out_dtype = to_grt_dtype(out.scalar_type(), "moe_block");
 
   ScopedContext ctx(dev);
-  auto& sram = gaudirt::capi::sram_arena(ctx);
-  const size_t aligned_used = (sram.used() + 255u) & ~size_t(255u);
-  const size_t aligned_rem = (aligned_used <= sram.capacity()) ? (sram.capacity() - aligned_used) : 0u;
-  const auto plan = gaudirt::ops::MoePlan::plan(mcfg, aligned_rem);
+  const size_t sram_used = static_cast<size_t>(grt_context_sram_used(ctx));
+  const size_t sram_cap = static_cast<size_t>(grt_context_sram_capacity(ctx));
+  const size_t aligned_used = (sram_used + 255u) & ~size_t(255u);
+  const size_t aligned_rem = (aligned_used <= sram_cap) ? (sram_cap - aligned_used) : 0u;
+  grt_moe_plan_info_t plan{};
+  check_grt(grt_moe_plan_compute(&mcfg, aligned_rem, &plan), "grt_moe_plan_compute");
 
   auto opt_addr = [&](const std::optional<at::Tensor>& opt, const char* nm, size_t& nb) -> grt_addr_t {
     if (opt.has_value() && opt->defined()) {
@@ -1011,14 +984,9 @@ at::Tensor& moe_block_out_impl(
                 " bytes, need >= ", plan.workspace_bytes, " bytes)");
   }
 
-  gaudirt::ops::moe_block(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram, plan,
-      gaudirt::capi::to_addr_ref(xa),
-      gaudirt::capi::to_addr_ref(wra), gaudirt::capi::to_addr_ref(cba),
-      gaudirt::capi::to_addr_ref(w13a), gaudirt::capi::to_addr_ref(w13sa),
-      gaudirt::capi::to_addr_ref(w2a), gaudirt::capi::to_addr_ref(w2sa),
-      gaudirt::capi::to_addr_ref(resa), gaudirt::capi::to_addr_ref(oa),
-      gaudirt::capi::to_addr_ref(wsa));
+  check_grt(grt_op_moe_block(
+                ctx, &mcfg, xa, wra, cba, w13a, w13sa, w2a, w2sa, resa, oa, wsa),
+            "grt_op_moe_block");
 
   track_op(ctx,
            {{xa, tensor_nbytes(x)}, {wra, tensor_nbytes(w_router)}, {cba, cb_nb},
@@ -1074,17 +1042,13 @@ std::tuple<at::Tensor, at::Tensor> moe_router_topk_out_impl(
   const grt_addr_t wa = resolve_tensor_addr(dev, out_weights);
   const grt_addr_t ia = resolve_tensor_addr(dev, out_ids);
 
-  gaudirt::ops::moe_router_topk(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(la),
-      has_cb ? gaudirt::capi::to_addr_ref(cba) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(wa),
-      gaudirt::capi::to_addr_ref(ia),
-      rows, num_experts, static_cast<uint32_t>(top_k),
-      parse_moe_scoring(scoring_mode),
-      renormalize,
-      static_cast<float>(routed_scale),
-      to_gaudirt_dtype(logits.scalar_type(), "moe_router_topk"));
+  check_grt(grt_op_moe_router_topk(
+                ctx, la, has_cb ? cba : kNullGrtAddr, wa, ia,
+                rows, num_experts, static_cast<uint32_t>(top_k),
+                parse_moe_scoring(scoring_mode), renormalize ? 1u : 0u,
+                static_cast<float>(routed_scale),
+                to_grt_dtype(logits.scalar_type(), "moe_router_topk")),
+            "grt_op_moe_router_topk");
 
   std::vector<TensorSpan> reads = {{la, tensor_nbytes(logits)}};
   if (has_cb) reads.push_back({cba, cb_nb});
@@ -1151,8 +1115,11 @@ struct MoeEagerPlanKeyHash {
 };
 
 struct MoeEagerPlanEntry {
-  gaudirt::GraphExec exec;
-  std::vector<gaudirt::PatchSlot> addr_slots;
+  grt_graph_t* graph = nullptr;
+  std::vector<grt_addr_t> addr_params;
+  ~MoeEagerPlanEntry() noexcept {
+    if (graph) grt_graph_destroy(graph);
+  }
 };
 
 struct DeviceMoePlanCache {
@@ -1258,7 +1225,7 @@ at::Tensor& moe_routed_experts_out_impl(
   const uint32_t eff_total = (num_experts > 0) ? static_cast<uint32_t>(num_experts)
                                                : (eff_begin + eff_local);
 
-  gaudirt::ops::MoeConfig mcfg{};
+  grt_moe_config_t mcfg{};
   mcfg.num_tokens = static_cast<uint32_t>(x.size(0));
   mcfg.hidden_dim = static_cast<uint32_t>(x.size(1));
   mcfg.inter_dim = static_cast<uint32_t>(w2.size(1));
@@ -1271,13 +1238,15 @@ at::Tensor& moe_routed_experts_out_impl(
   mcfg.exec_mode = parse_moe_exec(exec_mode);
   mcfg.mme_capacity = static_cast<uint32_t>(mme_capacity);
   mcfg.clamp_limit = static_cast<float>(clamp_limit);
-  mcfg.out_dtype = to_gaudirt_dtype(out.scalar_type(), "moe_routed_experts");
+  mcfg.out_dtype = to_grt_dtype(out.scalar_type(), "moe_routed_experts");
 
   ScopedContext ctx(dev);
-  auto& sram = gaudirt::capi::sram_arena(ctx);
-  const size_t aligned_used = (sram.used() + 255u) & ~size_t(255u);
-  const size_t aligned_rem = (aligned_used <= sram.capacity()) ? (sram.capacity() - aligned_used) : 0u;
-  const auto plan = gaudirt::ops::MoePlan::plan(mcfg, aligned_rem);
+  const size_t sram_used = static_cast<size_t>(grt_context_sram_used(ctx));
+  const size_t sram_cap = static_cast<size_t>(grt_context_sram_capacity(ctx));
+  const size_t aligned_used = (sram_used + 255u) & ~size_t(255u);
+  const size_t aligned_rem = (aligned_used <= sram_cap) ? (sram_cap - aligned_used) : 0u;
+  grt_moe_plan_info_t plan{};
+  check_grt(grt_moe_plan_compute(&mcfg, aligned_rem, &plan), "grt_moe_plan_compute");
 
   auto opt_addr = [&](const std::optional<at::Tensor>& opt, const char* nm, size_t& nb) -> grt_addr_t {
     if (opt.has_value() && opt->defined()) {
@@ -1314,17 +1283,16 @@ at::Tensor& moe_routed_experts_out_impl(
     }
   }
 
-  auto& stream = gaudirt::capi::stream(ctx);
-  auto& kcache = gaudirt::capi::kernel_cache(ctx);
-  if (!stream.is_capturing() && !stream.is_eager_batching() &&
-      plan.resolved_mode == gaudirt::ops::MoeExecMode::HybridMme &&
+  if (grt_context_is_capturing(ctx) == 0 && grt_context_is_eager_batching(ctx) == 0 &&
+      plan.resolved_mode == GRT_MOE_EXEC_HYBRID_MME &&
       dev >= 0 && dev < kMaxGaudiDevices) {
-    const bool has_scales = (mcfg.quant_mode == gaudirt::ops::MoeQuantMode::BlockFP8_128 ||
-                             mcfg.quant_mode == gaudirt::ops::MoeQuantMode::MXFP4);
+    const bool has_scales = (mcfg.quant_mode == GRT_MOE_QUANT_BLOCKFP8_128 ||
+                             mcfg.quant_mode == GRT_MOE_QUANT_MXFP4);
     const bool x_is_out = (xa.addr == oa.addr);
-    const bool has_hbm_ws = !plan.fits_in_sram;
+    const bool has_hbm_ws = (plan.fits_in_sram == 0u);
     const uint64_t sram_hot_addr =
-        (plan.fits_in_sram || plan.uses_split_sram) ? (sram.base() + aligned_used) : 0ull;
+        (plan.fits_in_sram != 0u || plan.uses_split_sram != 0u)
+            ? (grt_context_sram_base_addr(ctx) + aligned_used) : 0ull;
 
     std::vector<uint64_t> addrs;
     addrs.reserve(9u);
@@ -1366,9 +1334,9 @@ at::Tensor& moe_routed_experts_out_impl(
     key.quant_mode = static_cast<uint8_t>(mcfg.quant_mode);
     key.act_mode = static_cast<uint8_t>(mcfg.act_mode);
     key.out_dtype = static_cast<uint8_t>(mcfg.out_dtype);
-    key.flags = static_cast<uint8_t>((plan.mme_zero_overflow ? 1u : 0u) |
-                                     (plan.fits_in_sram ? 2u : 0u) |
-                                     (plan.uses_split_sram ? 4u : 0u) |
+    key.flags = static_cast<uint8_t>((plan.mme_zero_overflow != 0u ? 1u : 0u) |
+                                     (plan.fits_in_sram != 0u ? 2u : 0u) |
+                                     (plan.uses_split_sram != 0u ? 4u : 0u) |
                                      (x_is_out ? 8u : 0u) |
                                      (has_scales ? 16u : 0u));
     key.align128_mask = align128_mask;
@@ -1377,54 +1345,49 @@ at::Tensor& moe_routed_experts_out_impl(
     auto entry = g_moe_eager_plans[dev].find(key);
     if (!entry) {
       struct CaptureGuard {
-        gaudirt::Stream& s;
+        grt_context_t* c;
         bool active = true;
         ~CaptureGuard() noexcept {
-          if (active) s.abort_capture();
+          if (active) grt_capture_abort(c);
         }
       };
-      stream.begin_capture();
-      CaptureGuard cg{stream, true};
-      std::vector<gaudirt::AddrRef> prefs;
-      std::vector<gaudirt::PatchSlot> slots;
+      check_grt(grt_capture_begin(ctx), "grt_capture_begin(moe_eager_plan)");
+      CaptureGuard cg{ctx.get(), true};
+      std::vector<grt_addr_t> prefs;
       prefs.reserve(addrs.size());
-      slots.reserve(addrs.size());
       for (size_t i = 0u; i < addrs.size(); ++i) {
-        gaudirt::AddrRef ref = stream.param_addr(addrs[i]);
+        grt_addr_t ref{};
+        check_grt(grt_capture_param_addr(ctx, addrs[i], &ref), "grt_capture_param_addr");
         if (((align128_mask >> i) & 1u) != 0u) {
-          stream.require_aligned(ref, 128u);
+          check_grt(grt_stream_require_aligned(ctx, ref, 128u), "grt_stream_require_aligned");
         }
-        slots.push_back(ref.slot());
         prefs.push_back(ref);
       }
-      gaudirt::ops::moe_routed_experts(
-          stream, kcache, sram, plan,
-          prefs[idx_x], prefs[idx_ids], prefs[idx_tw],
-          prefs[idx_w13], has_scales ? prefs[idx_w13s] : gaudirt::AddrRef{},
-          prefs[idx_w2], has_scales ? prefs[idx_w2s] : gaudirt::AddrRef{},
-          prefs[idx_out], has_hbm_ws ? prefs[idx_ws] : gaudirt::AddrRef{});
+      check_grt(grt_op_moe_routed_experts(
+                    ctx, &mcfg,
+                    prefs[idx_x], prefs[idx_ids], prefs[idx_tw],
+                    prefs[idx_w13], has_scales ? prefs[idx_w13s] : kNullGrtAddr,
+                    prefs[idx_w2], has_scales ? prefs[idx_w2s] : kNullGrtAddr,
+                    prefs[idx_out], has_hbm_ws ? prefs[idx_ws] : kNullGrtAddr),
+                "grt_op_moe_routed_experts(capture)");
       auto built = std::make_shared<MoeEagerPlanEntry>();
-      built->exec = stream.end_capture();
+      check_grt(grt_capture_end(ctx, &built->graph), "grt_capture_end(moe_eager_plan)");
       cg.active = false;
-      built->addr_slots = std::move(slots);
+      built->addr_params = std::move(prefs);
       g_moe_eager_plans[dev].insert(key, built);
       entry = std::move(built);
     }
 
     // ScopedContext already holds this device's ContextLock -> serialized set_addr + launch.
     for (size_t i = 0u; i < addrs.size(); ++i) {
-      entry->exec.set_addr(entry->addr_slots[i], addrs[i]);
+      check_grt(grt_graph_set_addr_raw(entry->graph, entry->addr_params[i], addrs[i]),
+                "grt_graph_set_addr_raw");
     }
-    entry->exec.launch(stream);
+    check_grt(grt_graph_launch_raw(ctx, entry->graph), "grt_graph_launch_raw");
   } else {
-    gaudirt::ops::moe_routed_experts(
-        stream, kcache, sram, plan,
-        gaudirt::capi::to_addr_ref(xa),
-        gaudirt::capi::to_addr_ref(ida), gaudirt::capi::to_addr_ref(twa),
-        gaudirt::capi::to_addr_ref(w13a), gaudirt::capi::to_addr_ref(w13sa),
-        gaudirt::capi::to_addr_ref(w2a), gaudirt::capi::to_addr_ref(w2sa),
-        gaudirt::capi::to_addr_ref(oa),
-        gaudirt::capi::to_addr_ref(wsa));
+    check_grt(grt_op_moe_routed_experts(
+                  ctx, &mcfg, xa, ida, twa, w13a, w13sa, w2a, w2sa, oa, wsa),
+              "grt_op_moe_routed_experts");
   }
 
   track_op(ctx,
@@ -1436,25 +1399,25 @@ at::Tensor& moe_routed_experts_out_impl(
   return out;
 }
 
-gaudirt::ops::KvLayout parse_kv_layout(const std::string& s, const char* op_name) {
+uint32_t parse_kv_layout(const std::string& s, const char* op_name) {
   const std::string k = lower_str(s);
-  if (k == "nhd") return gaudirt::ops::KvLayout::NHD;
-  if (k == "hnd") return gaudirt::ops::KvLayout::HND;
+  if (k == "nhd") return GRT_KV_LAYOUT_NHD;
+  if (k == "hnd") return GRT_KV_LAYOUT_HND;
   TORCH_CHECK(false, op_name, ": kv_layout must be 'nhd' or 'hnd', got '", s, "'");
 }
 
-gaudirt::ops::KvFormat parse_kv_format(const std::string& s, const char* op_name) {
+uint32_t parse_kv_format(const std::string& s, const char* op_name) {
   const std::string k = lower_str(s);
-  if (k == "bf16" || k == "bfloat16") return gaudirt::ops::KvFormat::BF16;
-  if (k == "fp8" || k == "fp8_e4m3" || k == "fp8_143") return gaudirt::ops::KvFormat::FP8_143;
-  if (k == "mxfp4" || k == "fp4") return gaudirt::ops::KvFormat::MXFP4;
+  if (k == "bf16" || k == "bfloat16") return GRT_KV_FORMAT_BF16;
+  if (k == "fp8" || k == "fp8_e4m3" || k == "fp8_143") return GRT_KV_FORMAT_FP8_143;
+  if (k == "mxfp4" || k == "fp4") return GRT_KV_FORMAT_MXFP4;
   TORCH_CHECK(false, op_name, ": kv_format must be 'bf16', 'fp8_e4m3'/'fp8_143', or 'mxfp4', got '",
               s, "'");
 }
 
 void validate_kv_storage(const at::Tensor& data,
                          const std::optional<at::Tensor>& scale_opt,
-                         gaudirt::ops::KvFormat fmt,
+                         uint32_t fmt,
                          uint32_t head_dim,
                          int dev,
                          const char* op_name,
@@ -1462,7 +1425,7 @@ void validate_kv_storage(const at::Tensor& data,
   require_gaudi_device(data, tag, dev);
   TORCH_CHECK(data.is_contiguous(), op_name, ": ", tag, " must be contiguous");
   const bool has_scale = scale_opt.has_value() && scale_opt->defined();
-  if (fmt == gaudirt::ops::KvFormat::BF16) {
+  if (fmt == GRT_KV_FORMAT_BF16) {
     TORCH_CHECK(data.scalar_type() == at::kBFloat16,
                 op_name, ": ", tag, " must be BF16 for kv_format='bf16'");
     TORCH_CHECK(static_cast<uint32_t>(data.size(-1)) == head_dim,
@@ -1473,14 +1436,14 @@ void validate_kv_storage(const at::Tensor& data,
   }
   TORCH_CHECK((head_dim % 32u) == 0u,
               op_name, ": ", tag, " quantized kv_format requires head_dim % 32 == 0");
-  if (fmt == gaudirt::ops::KvFormat::FP8_143) {
+  if (fmt == GRT_KV_FORMAT_FP8_143) {
     TORCH_CHECK(data.scalar_type() == at::kFloat8_e4m3fn || data.scalar_type() == at::kByte,
                 op_name, ": ", tag, " must be float8_e4m3fn or uint8 for kv_format='fp8_143'");
   } else {
     TORCH_CHECK(data.scalar_type() == at::kByte,
                 op_name, ": ", tag, " must be uint8 for kv_format='mxfp4'");
   }
-  const uint32_t expected_d0 = gaudirt::ops::kv_format_data_dim0(fmt, head_dim);
+  const uint32_t expected_d0 = grt_kv_format_data_dim0(fmt, head_dim);
   TORCH_CHECK(static_cast<uint32_t>(data.size(-1)) == expected_d0,
               op_name, ": ", tag, " last dim mismatch (expected ", expected_d0, ")");
   TORCH_CHECK(has_scale,
@@ -1527,15 +1490,13 @@ void kv_store_rows_impl(const at::Tensor& src, const at::Tensor& slots,
   const grt_addr_t la = resolve_tensor_addr(dev, slots);
   const grt_addr_t da = resolve_tensor_addr(dev, dst_data);
   grt_addr_t dsa{};
-  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
+  const bool has_sc = (fmt != GRT_KV_FORMAT_BF16);
   if (has_sc) dsa = resolve_tensor_addr(dev, *dst_scale_opt);
 
-  gaudirt::ops::kv_store_rows(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(la),
-      gaudirt::capi::to_addr_ref(da),
-      has_sc ? gaudirt::capi::to_addr_ref(dsa) : gaudirt::AddrRef{},
-      nnz, head_dim, static_cast<uint32_t>(max_slots64), fmt);
+  check_grt(grt_op_kv_store_rows(
+                ctx, sa, la, da, has_sc ? dsa : kNullGrtAddr,
+                nnz, head_dim, static_cast<uint32_t>(max_slots64), fmt),
+            "grt_op_kv_store_rows");
 
   std::vector<TensorSpan> writes = {{da, tensor_nbytes(dst_data)}};
   if (has_sc) writes.push_back({dsa, tensor_nbytes(*dst_scale_opt)});
@@ -1573,15 +1534,13 @@ at::Tensor& kv_gather_rows_out_impl(const at::Tensor& src_data,
   const grt_addr_t la = resolve_tensor_addr(dev, slots);
   const grt_addr_t da = resolve_tensor_addr(dev, dst);
   grt_addr_t ssa{};
-  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
+  const bool has_sc = (fmt != GRT_KV_FORMAT_BF16);
   if (has_sc) ssa = resolve_tensor_addr(dev, *src_scale_opt);
 
-  gaudirt::ops::kv_gather_rows(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(sa),
-      has_sc ? gaudirt::capi::to_addr_ref(ssa) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(la), gaudirt::capi::to_addr_ref(da),
-      nnz, head_dim, static_cast<uint32_t>(max_slots64), fmt);
+  check_grt(grt_op_kv_gather_rows(
+                ctx, sa, has_sc ? ssa : kNullGrtAddr, la, da,
+                nnz, head_dim, static_cast<uint32_t>(max_slots64), fmt),
+            "grt_op_kv_gather_rows");
 
   std::vector<TensorSpan> reads = {{sa, tensor_nbytes(src_data)}, {la, tensor_nbytes(slots)}};
   if (has_sc) reads.push_back({ssa, tensor_nbytes(*src_scale_opt)});
@@ -1623,9 +1582,9 @@ void kv_store_inplace_impl(const at::Tensor& key, const at::Tensor& value,
                       "gaudi::kv_store_inplace_", "v_cache");
   const uint32_t num_pages = static_cast<uint32_t>(k_cache.size(0));
   const uint32_t page_size = static_cast<uint32_t>(
-      lay == gaudirt::ops::KvLayout::HND ? k_cache.size(2) : k_cache.size(1));
+      lay == GRT_KV_LAYOUT_HND ? k_cache.size(2) : k_cache.size(1));
   const uint32_t cache_hkv = static_cast<uint32_t>(
-      lay == gaudirt::ops::KvLayout::HND ? k_cache.size(1) : k_cache.size(2));
+      lay == GRT_KV_LAYOUT_HND ? k_cache.size(1) : k_cache.size(2));
   TORCH_CHECK(cache_hkv == num_kv_heads,
               "gaudi::kv_store_inplace_: cache head count mismatch");
   const uint64_t max_slots64 = static_cast<uint64_t>(num_pages) * page_size;
@@ -1640,21 +1599,19 @@ void kv_store_inplace_impl(const at::Tensor& key, const at::Tensor& value,
   const grt_addr_t kca = resolve_tensor_addr(dev, k_cache);
   const grt_addr_t vca = resolve_tensor_addr(dev, v_cache);
   grt_addr_t ksca{}, vsca{};
-  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
+  const bool has_sc = (fmt != GRT_KV_FORMAT_BF16);
   if (has_sc) {
     ksca = resolve_tensor_addr(dev, *k_scale_cache_opt);
     vsca = resolve_tensor_addr(dev, *v_scale_cache_opt);
   }
 
-  gaudirt::ops::kv_store_inplace(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(ka), gaudirt::capi::to_addr_ref(va),
-      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(kca),
-      gaudirt::capi::to_addr_ref(vca),
-      nnz, num_kv_heads, head_dim, static_cast<uint32_t>(max_slots64), lay, page_size,
-      logical_slots, k_tok_stride, v_tok_stride, fmt,
-      has_sc ? gaudirt::capi::to_addr_ref(ksca) : gaudirt::AddrRef{},
-      has_sc ? gaudirt::capi::to_addr_ref(vsca) : gaudirt::AddrRef{});
+  check_grt(grt_op_kv_store_inplace(
+                ctx, ka, va, sa, kca, vca,
+                nnz, num_kv_heads, head_dim, static_cast<uint32_t>(max_slots64), lay, page_size,
+                logical_slots, k_tok_stride, v_tok_stride, fmt,
+                has_sc ? ksca : kNullGrtAddr,
+                has_sc ? vsca : kNullGrtAddr),
+            "grt_op_kv_store_inplace");
 
   std::vector<TensorSpan> writes = {{kca, tensor_nbytes(k_cache)}, {vca, tensor_nbytes(v_cache)}};
   if (has_sc) {
@@ -1711,9 +1668,9 @@ at::Tensor& paged_attention_dynamic_out_impl(
                       "gaudi::paged_attention_dynamic_out", "v_cache");
   const uint32_t max_num_pages = static_cast<uint32_t>(k_cache.size(0));
   const uint32_t num_kv_heads = static_cast<uint32_t>(
-      lay == gaudirt::ops::KvLayout::HND ? k_cache.size(1) : k_cache.size(2));
+      lay == GRT_KV_LAYOUT_HND ? k_cache.size(1) : k_cache.size(2));
   const uint32_t page_size = static_cast<uint32_t>(
-      lay == gaudirt::ops::KvLayout::HND ? k_cache.size(2) : k_cache.size(1));
+      lay == GRT_KV_LAYOUT_HND ? k_cache.size(2) : k_cache.size(1));
   TORCH_CHECK(window_left >= -1 && window_left < std::numeric_limits<int32_t>::max(),
               "gaudi::paged_attention_dynamic_out: window_left out of range");
   TORCH_CHECK(kv_bucket_len >= 0 && kv_bucket_len <= std::numeric_limits<int32_t>::max(),
@@ -1731,7 +1688,7 @@ at::Tensor& paged_attention_dynamic_out_impl(
                                   : static_cast<uint32_t>(max_logical64);
   TORCH_CHECK(eff_bucket > 0u, "gaudi::paged_attention_dynamic_out: kv_bucket_len must be > 0");
 
-  gaudirt::ops::AttentionConfig acfg{};
+  grt_attention_config_t acfg{};
   acfg.num_q_heads = num_q_heads;
   acfg.num_kv_heads = num_kv_heads;
   acfg.head_dim = head_dim;
@@ -1746,15 +1703,11 @@ at::Tensor& paged_attention_dynamic_out_impl(
   acfg.window_size = (window_left >= 0) ? static_cast<int32_t>(window_left + 1) : 0;
   acfg.q_start_offset = static_cast<uint32_t>(q_start_offset);
   acfg.dynamic_kv_len = true;
-  acfg.q_layout = gaudirt::ops::KvLayout::NHD;
+  acfg.q_layout = GRT_KV_LAYOUT_NHD;
   acfg.kv_layout = lay;
-  acfg.out_layout = gaudirt::ops::KvLayout::NHD;
+  acfg.out_layout = GRT_KV_LAYOUT_NHD;
 
   ScopedContext ctx(dev);
-  auto& sram = gaudirt::capi::sram_arena(ctx);
-  const size_t rem_sram = sram.remaining();
-  const size_t aligned_rem = (rem_sram >= 256u) ? (rem_sram & ~size_t{255u}) : 0u;
-  const auto plan = gaudirt::ops::AttentionPlan::plan_auto(acfg, aligned_rem);
 
   const grt_addr_t qa = resolve_tensor_addr(dev, q);
   const grt_addr_t kca = resolve_tensor_addr(dev, k_cache);
@@ -1763,24 +1716,22 @@ at::Tensor& paged_attention_dynamic_out_impl(
   const grt_addr_t sla = resolve_tensor_addr(dev, seq_lens);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
   grt_addr_t ksca{}, vsca{};
-  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
+  const bool has_sc = (fmt != GRT_KV_FORMAT_BF16);
   if (has_sc) {
     ksca = resolve_tensor_addr(dev, *k_scale_cache_opt);
     vsca = resolve_tensor_addr(dev, *v_scale_cache_opt);
   }
 
-  gaudirt::ops::paged_attention_dynamic_sram(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
-      plan, batch_size,
-      gaudirt::capi::to_addr_ref(qa),
-      gaudirt::capi::to_addr_ref(kca), gaudirt::capi::to_addr_ref(vca),
-      gaudirt::capi::to_addr_ref(bta), max_blocks,
-      gaudirt::capi::to_addr_ref(sla),
-      page_size, max_num_pages,
-      gaudirt::capi::to_addr_ref(oa),
-      derive_q_start, fmt,
-      has_sc ? gaudirt::capi::to_addr_ref(ksca) : gaudirt::AddrRef{},
-      has_sc ? gaudirt::capi::to_addr_ref(vsca) : gaudirt::AddrRef{});
+  size_t sram_bytes = 0u;
+  check_grt(grt_op_paged_attention_dynamic_sram(
+                ctx, &acfg, batch_size,
+                qa, kca, vca, bta, max_blocks, sla,
+                page_size, max_num_pages, oa,
+                derive_q_start ? 1u : 0u, fmt,
+                has_sc ? ksca : kNullGrtAddr,
+                has_sc ? vsca : kNullGrtAddr,
+                &sram_bytes),
+            "grt_op_paged_attention_dynamic_sram");
 
   std::vector<TensorSpan> reads = {
       {qa, tensor_nbytes(q)}, {kca, tensor_nbytes(k_cache)}, {vca, tensor_nbytes(v_cache)},
@@ -1790,7 +1741,7 @@ at::Tensor& paged_attention_dynamic_out_impl(
     reads.push_back({ksca, tensor_nbytes(*k_scale_cache_opt)});
     reads.push_back({vsca, tensor_nbytes(*v_scale_cache_opt)});
   }
-  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, plan.sram_bytes_required);
+  track_op(ctx, reads, {{oa, tensor_nbytes(out)}}, sram_bytes);
   return out;
 }
 
@@ -1821,15 +1772,13 @@ at::Tensor& embedding_out_impl(const at::Tensor& weight,
   const grt_addr_t wa = resolve_tensor_addr(dev, weight);
   const grt_addr_t ia = resolve_tensor_addr(dev, indices);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::embedding(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(wa),
-      gaudirt::capi::to_addr_ref(ia),
-      gaudirt::capi::to_addr_ref(oa),
-      static_cast<uint32_t>(num_tokens),
-      static_cast<uint32_t>(weight.size(0)),
-      static_cast<uint32_t>(weight.size(1)),
-      indices.scalar_type() == at::kLong);
+  check_grt(grt_op_embedding(
+                ctx, wa, ia, oa,
+                static_cast<uint32_t>(num_tokens),
+                static_cast<uint32_t>(weight.size(0)),
+                static_cast<uint32_t>(weight.size(1)),
+                (indices.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
+            "grt_op_embedding");
   track_op(ctx, {{wa, tensor_nbytes(weight)}, {ia, tensor_nbytes(indices)}},
            {{oa, tensor_nbytes(out)}});
   return out;
@@ -1856,28 +1805,25 @@ at::Tensor& argmax_out_impl(const at::Tensor& logits,
   if (rows64 == 0) return out_indices;
   TORCH_CHECK(rows64 <= INT32_MAX, "gaudi::argmax_out: row count exceeds TPC range");
   const uint32_t rows = static_cast<uint32_t>(rows64);
-  const auto dt = to_gaudirt_dtype(logits.scalar_type(), "gaudi::argmax_out");
+  const auto dt = to_grt_dtype(logits.scalar_type(), "gaudi::argmax_out");
 
   ScopedContext ctx(dev);
-  auto& st = gaudirt::capi::stream(ctx);
-  auto& kc = gaudirt::capi::kernel_cache(ctx);
   const auto la = resolve_tensor_addr(dev, logits);
   const auto oa = resolve_tensor_addr(dev, out_indices);
-  const auto src = gaudirt::capi::to_addr_ref(la);
-  const auto dst = gaudirt::capi::to_addr_ref(oa);
 
   if (workspace_opt.has_value()) {
     const auto& ws = *workspace_opt;
     require_gaudi_device(ws, "argmax_out workspace", dev);
-    const size_t bytes = gaudirt::ops::argmax_workspace_bytes(rows, cols);
+    const size_t bytes = grt_argmax_workspace_bytes(rows, cols);
     TORCH_CHECK(ws.is_contiguous() && tensor_nbytes(ws) >= bytes,
                 "gaudi::argmax_out: expected contiguous workspace of at least ", bytes, " bytes");
     const auto wa = resolve_tensor_addr(dev, ws);
-    gaudirt::ops::argmax(st, kc, src, gaudirt::capi::to_addr_ref(wa), dst, rows, cols, dt);
+    check_grt(grt_op_argmax(ctx, la, wa, oa, rows, cols, dt), "grt_op_argmax");
     track_op(ctx, {{la, tensor_nbytes(logits)}}, {{oa, tensor_nbytes(out_indices)}, {wa, bytes}});
   } else {
-    const auto scratch = gaudirt::ops::argmax_sram(
-        st, kc, gaudirt::capi::sram_arena(ctx), src, dst, rows, cols, dt, false);
+    size_t scratch = 0u;
+    check_grt(grt_op_argmax_sram(ctx, la, oa, rows, cols, dt, /*wide=*/0u, &scratch),
+              "grt_op_argmax_sram");
     track_op(ctx, {{la, tensor_nbytes(logits)}}, {{oa, tensor_nbytes(out_indices)}}, scratch);
   }
   return out_indices;
@@ -1912,13 +1858,11 @@ at::Tensor& apply_vocab_bitmask_out_impl(const at::Tensor& logits,
   const grt_addr_t la = resolve_tensor_addr(dev, logits);
   const grt_addr_t ba = resolve_tensor_addr(dev, bitmask);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::apply_vocab_bitmask(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(la),
-      gaudirt::capi::to_addr_ref(ba),
-      gaudirt::capi::to_addr_ref(oa),
-      rows, vocab, mask_words, eff_active, mask_tail,
-      to_gaudirt_dtype(logits.scalar_type(), "gaudi::apply_vocab_bitmask_out"));
+  check_grt(grt_op_apply_vocab_bitmask(
+                ctx, la, ba, oa, rows, vocab, mask_words, eff_active,
+                mask_tail ? 1u : 0u,
+                to_grt_dtype(logits.scalar_type(), "gaudi::apply_vocab_bitmask_out")),
+            "grt_op_apply_vocab_bitmask");
   track_op(ctx, {{la, tensor_nbytes(logits)}, {ba, tensor_nbytes(bitmask)}},
            {{oa, tensor_nbytes(out)}});
   return out;
@@ -1987,21 +1931,15 @@ at::Tensor& sample_vocab_out_impl(const at::Tensor& logits,
   const grt_addr_t oa = resolve_tensor_addr(dev, out_ids);
   const grt_addr_t cla = has_chosen ? resolve_tensor_addr(dev, *out_chosen_logit) : grt_addr_t{};
   const grt_addr_t lsea = has_lse ? resolve_tensor_addr(dev, *out_logsumexp) : grt_addr_t{};
-  gaudirt::ops::sample_vocab(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(la),
-      gaudirt::capi::to_addr_ref(ta),
-      gaudirt::capi::to_addr_ref(pa),
-      gaudirt::capi::to_addr_ref(ka),
-      gaudirt::capi::to_addr_ref(ma),
-      gaudirt::capi::to_addr_ref(sa),
-      gaudirt::capi::to_addr_ref(oa),
-      static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab),
-      to_gaudirt_dtype(logits.scalar_type(), "gaudi::sample_vocab_out"),
-      nan_to_neg_inf,
-      has_chosen ? gaudirt::capi::to_addr_ref(cla) : gaudirt::AddrRef{},
-      has_lse ? gaudirt::capi::to_addr_ref(lsea) : gaudirt::AddrRef{},
-      logprob_unscaled);
+  check_grt(grt_op_sample_vocab(
+                ctx, la, ta, pa, ka, ma, sa, oa,
+                static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab),
+                to_grt_dtype(logits.scalar_type(), "gaudi::sample_vocab_out"),
+                nan_to_neg_inf ? 1u : 0u,
+                has_chosen ? cla : kNullGrtAddr,
+                has_lse ? lsea : kNullGrtAddr,
+                logprob_unscaled ? 1u : 0u),
+            "grt_op_sample_vocab");
   std::vector<TensorSpan> outs = {{oa, tensor_nbytes(out_ids)}};
   if (has_chosen) {
     outs.push_back({cla, tensor_nbytes(*out_chosen_logit)});
@@ -2037,12 +1975,11 @@ at::Tensor& top_k_renorm_prob_out_impl(const at::Tensor& probs,
   const grt_addr_t pa = resolve_tensor_addr(dev, probs);
   const grt_addr_t ka = resolve_tensor_addr(dev, top_ks);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::top_k_renorm_prob(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(pa), gaudirt::capi::to_addr_ref(ka),
-      gaudirt::capi::to_addr_ref(oa),
-      static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab),
-      to_gaudirt_dtype(probs.scalar_type(), "gaudi::top_k_renorm_prob_out"));
+  check_grt(grt_op_top_k_renorm_prob(
+                ctx, pa, ka, oa,
+                static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab),
+                to_grt_dtype(probs.scalar_type(), "gaudi::top_k_renorm_prob_out")),
+            "grt_op_top_k_renorm_prob");
   track_op(ctx, {{pa, tensor_nbytes(probs)}, {ka, tensor_nbytes(top_ks)}},
            {{oa, tensor_nbytes(out)}});
   return out;
@@ -2070,12 +2007,11 @@ at::Tensor& top_p_renorm_prob_out_impl(const at::Tensor& probs,
   const grt_addr_t pa = resolve_tensor_addr(dev, probs);
   const grt_addr_t tpa = resolve_tensor_addr(dev, top_ps);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::top_p_renorm_prob(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(pa), gaudirt::capi::to_addr_ref(tpa),
-      gaudirt::capi::to_addr_ref(oa),
-      static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab),
-      to_gaudirt_dtype(probs.scalar_type(), "gaudi::top_p_renorm_prob_out"));
+  check_grt(grt_op_top_p_renorm_prob(
+                ctx, pa, tpa, oa,
+                static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab),
+                to_grt_dtype(probs.scalar_type(), "gaudi::top_p_renorm_prob_out")),
+            "grt_op_top_p_renorm_prob");
   track_op(ctx, {{pa, tensor_nbytes(probs)}, {tpa, tensor_nbytes(top_ps)}},
            {{oa, tensor_nbytes(out)}});
   return out;
@@ -2154,17 +2090,16 @@ void build_verify_tree_out_impl(const std::optional<at::Tensor>& top_scores_inde
   const grt_addr_t rna = resolve_tensor_addr(dev, out_retrieve_next);
   const grt_addr_t rsa = resolve_tensor_addr(dev, out_retrieve_sib);
   const grt_addr_t maska = has_mask ? resolve_tensor_addr(dev, *out_tree_mask) : grt_addr_t{};
-  gaudirt::ops::build_verify_tree(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      (has_sel && top_scores_index->numel() > 0) ? gaudirt::capi::to_addr_ref(sela) : gaudirt::AddrRef{},
-      has_par ? gaudirt::capi::to_addr_ref(para) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(sla),
-      gaudirt::capi::to_addr_ref(posa), gaudirt::capi::to_addr_ref(ria),
-      gaudirt::capi::to_addr_ref(rna), gaudirt::capi::to_addr_ref(rsa),
-      has_mask ? gaudirt::capi::to_addr_ref(maska) : gaudirt::AddrRef{},
-      static_cast<uint32_t>(bs), static_cast<uint32_t>(topk),
-      static_cast<uint32_t>(spec_steps), static_cast<uint32_t>(num_verify_tokens),
-      parent_len);
+  check_grt(grt_op_build_verify_tree(
+                ctx,
+                (has_sel && top_scores_index->numel() > 0) ? sela : kNullGrtAddr,
+                has_par ? para : kNullGrtAddr,
+                sla, posa, ria, rna, rsa,
+                has_mask ? maska : kNullGrtAddr,
+                static_cast<uint32_t>(bs), static_cast<uint32_t>(topk),
+                static_cast<uint32_t>(spec_steps), static_cast<uint32_t>(num_verify_tokens),
+                parent_len),
+            "grt_op_build_verify_tree");
   std::vector<TensorSpan> ins = {{sla, tensor_nbytes(seq_lens)}};
   if (has_sel && top_scores_index->numel() > 0) ins.push_back({sela, tensor_nbytes(*top_scores_index)});
   if (has_par) ins.push_back({para, tensor_nbytes(*parent_list)});
@@ -2225,14 +2160,11 @@ void verify_tree_greedy_out_impl(const at::Tensor& candidates,
   const grt_addr_t opa = resolve_tensor_addr(dev, out_predicts);
   const grt_addr_t aia = resolve_tensor_addr(dev, out_accept_index);
   const grt_addr_t ana = resolve_tensor_addr(dev, out_accept_num);
-  gaudirt::ops::verify_tree_greedy(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(ca), gaudirt::capi::to_addr_ref(ria),
-      gaudirt::capi::to_addr_ref(rna), gaudirt::capi::to_addr_ref(rsa),
-      gaudirt::capi::to_addr_ref(tpa), gaudirt::capi::to_addr_ref(opa),
-      gaudirt::capi::to_addr_ref(aia), gaudirt::capi::to_addr_ref(ana),
-      static_cast<uint32_t>(bs), static_cast<uint32_t>(k),
-      static_cast<uint32_t>(out_accept_index.size(1)));
+  check_grt(grt_op_verify_tree_greedy(
+                ctx, ca, ria, rna, rsa, tpa, opa, aia, ana,
+                static_cast<uint32_t>(bs), static_cast<uint32_t>(k),
+                static_cast<uint32_t>(out_accept_index.size(1))),
+            "grt_op_verify_tree_greedy");
   track_op(ctx,
            {{ca, tensor_nbytes(candidates)}, {ria, tensor_nbytes(retrieve_index)},
             {rna, tensor_nbytes(retrieve_next_token)}, {rsa, tensor_nbytes(retrieve_next_sib)},
@@ -2322,19 +2254,15 @@ void verify_tree_sample_out_impl(const at::Tensor& candidates,
   const grt_addr_t opa = resolve_tensor_addr(dev, out_predicts);
   const grt_addr_t aia = resolve_tensor_addr(dev, out_accept_index);
   const grt_addr_t ana = resolve_tensor_addr(dev, out_accept_num);
-  gaudirt::ops::verify_tree_sample(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(ca), gaudirt::capi::to_addr_ref(ria),
-      gaudirt::capi::to_addr_ref(rna), gaudirt::capi::to_addr_ref(rsa),
-      gaudirt::capi::to_addr_ref(usa), gaudirt::capi::to_addr_ref(ufa),
-      gaudirt::capi::to_addr_ref(tpa),
-      has_draft ? gaudirt::capi::to_addr_ref(dpa) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(opa), gaudirt::capi::to_addr_ref(aia),
-      gaudirt::capi::to_addr_ref(ana),
-      static_cast<uint32_t>(bs), static_cast<uint32_t>(k),
-      static_cast<uint32_t>(out_accept_index.size(1)), static_cast<uint32_t>(vocab),
-      draft_cols, static_cast<float>(threshold_single), static_cast<float>(threshold_acc),
-      use_rejection);
+  check_grt(grt_op_verify_tree_sample(
+                ctx, ca, ria, rna, rsa, usa, ufa, tpa,
+                has_draft ? dpa : kNullGrtAddr,
+                opa, aia, ana,
+                static_cast<uint32_t>(bs), static_cast<uint32_t>(k),
+                static_cast<uint32_t>(out_accept_index.size(1)), static_cast<uint32_t>(vocab),
+                draft_cols, static_cast<float>(threshold_single), static_cast<float>(threshold_acc),
+                use_rejection ? 1u : 0u),
+            "grt_op_verify_tree_sample");
   std::vector<TensorSpan> ins = {
       {ca, tensor_nbytes(candidates)}, {ria, tensor_nbytes(retrieve_index)},
       {rna, tensor_nbytes(retrieve_next_token)}, {rsa, tensor_nbytes(retrieve_next_sib)},
@@ -2369,12 +2297,9 @@ std::tuple<at::Tensor, at::Tensor> fp8_row_quant_out_impl(const at::Tensor& x,
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t fa = resolve_tensor_addr(dev, out_fp8);
   const grt_addr_t sa = resolve_tensor_addr(dev, out_scale);
-  gaudirt::ops::fp8_row_quant(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(xa),
-      gaudirt::capi::to_addr_ref(fa),
-      gaudirt::capi::to_addr_ref(sa),
-      static_cast<uint32_t>(rows64), cols, static_cast<float>(fp8_max));
+  check_grt(grt_op_fp8_row_quant(
+                ctx, xa, fa, sa, static_cast<uint32_t>(rows64), cols, static_cast<float>(fp8_max)),
+            "grt_op_fp8_row_quant");
   track_op(ctx, {{xa, tensor_nbytes(x)}},
            {{fa, tensor_nbytes(out_fp8)}, {sa, tensor_nbytes(out_scale)}});
   return {out_fp8, out_scale};
@@ -2431,13 +2356,13 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
 
   const bool has_bias = bias_opt.has_value() && bias_opt->defined();
   const bool has_res = residual_opt.has_value() && residual_opt->defined();
-  gaudirt::DType bias_dt = gaudirt::DType::BF16;
+  uint32_t bias_dt = GRT_DTYPE_BF16;
   if (has_bias) {
     require_gaudi_device(*bias_opt, "fp8_linear bias", dev);
     TORCH_CHECK(bias_opt->dim() == 1 && bias_opt->size(0) == N && bias_opt->is_contiguous() &&
                     (bias_opt->scalar_type() == at::kBFloat16 || bias_opt->scalar_type() == at::kFloat),
                 "gaudi::fp8_linear_out: bias must be contiguous 1D [N] BF16 or FP32");
-    bias_dt = to_gaudirt_dtype(bias_opt->scalar_type(), "gaudi::fp8_linear_out bias");
+    bias_dt = to_grt_dtype(bias_opt->scalar_type(), "gaudi::fp8_linear_out bias");
   }
   if (has_res) {
     require_gaudi_device(*residual_opt, "fp8_linear residual", dev);
@@ -2447,29 +2372,22 @@ at::Tensor& fp8_linear_out_impl(const at::Tensor& x,
   }
 
   ScopedContext ctx(dev);
-  auto& st = gaudirt::capi::stream(ctx);
-  auto& kc = gaudirt::capi::kernel_cache(ctx);
-  auto& sram = gaudirt::capi::sram_arena(ctx);
 
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
-  const grt_addr_t sa = native ? resolve_tensor_addr(dev, *input_scale) : grt_addr_t{};
+  const grt_addr_t sa = native ? resolve_tensor_addr(dev, *input_scale) : kNullGrtAddr;
   const grt_addr_t wa = resolve_tensor_addr(dev, w_fp8);
   const grt_addr_t wsa = resolve_tensor_addr(dev, w_scale);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  const grt_addr_t ba = has_bias ? resolve_tensor_addr(dev, *bias_opt) : grt_addr_t{};
-  const grt_addr_t ra = has_res ? resolve_tensor_addr(dev, *residual_opt) : grt_addr_t{};
+  const grt_addr_t ba = has_bias ? resolve_tensor_addr(dev, *bias_opt) : kNullGrtAddr;
+  const grt_addr_t ra = has_res ? resolve_tensor_addr(dev, *residual_opt) : kNullGrtAddr;
 
-  const gaudirt::AddrRef x_ref = gaudirt::capi::to_addr_ref(xa);
-  const gaudirt::AddrRef w_ref = gaudirt::capi::to_addr_ref(wa);
-  const gaudirt::AddrRef ws_ref = gaudirt::capi::to_addr_ref(wsa);
-  const gaudirt::AddrRef o_ref = gaudirt::capi::to_addr_ref(oa);
-  const gaudirt::AddrRef b_ref = has_bias ? gaudirt::capi::to_addr_ref(ba) : gaudirt::AddrRef{};
-  const gaudirt::AddrRef r_ref = has_res ? gaudirt::capi::to_addr_ref(ra) : gaudirt::AddrRef{};
-
-  const size_t sram_bytes = gaudirt::ops::fp8_linear(
-      st, kc, sram, x_ref, gaudirt::capi::to_addr_ref(sa),
-      native ? static_cast<uint32_t>(input_scale->numel()) : 0u, w_ref, ws_ref, b_ref, r_ref, o_ref,
-      M, N, K, bias_dt, static_cast<float>(fp8_max));
+  size_t sram_bytes = 0u;
+  check_grt(grt_op_fp8_linear(
+                ctx, xa, sa,
+                native ? static_cast<uint32_t>(input_scale->numel()) : 0u,
+                wa, wsa, ba, ra, oa,
+                M, N, K, bias_dt, static_cast<float>(fp8_max), &sram_bytes),
+            "grt_op_fp8_linear");
 
   std::vector<TensorSpan> reads = {
       {xa, tensor_nbytes(x)}, {wa, tensor_nbytes(w_fp8)}, {wsa, tensor_nbytes(w_scale)}};
@@ -2523,13 +2441,13 @@ at::Tensor& block_fp8_linear_out_impl(const at::Tensor& x,
 
   const bool has_bias = bias_opt.has_value() && bias_opt->defined();
   const bool has_res = residual_opt.has_value() && residual_opt->defined();
-  gaudirt::DType bias_dt = gaudirt::DType::BF16;
+  uint32_t bias_dt = GRT_DTYPE_BF16;
   if (has_bias) {
     require_gaudi_device(*bias_opt, "block_fp8_linear bias", dev);
     TORCH_CHECK(bias_opt->dim() == 1 && bias_opt->size(0) == N && bias_opt->is_contiguous() &&
                     (bias_opt->scalar_type() == at::kBFloat16 || bias_opt->scalar_type() == at::kFloat),
                 "gaudi::block_fp8_linear_out: bias must be contiguous 1D [N] BF16 or FP32");
-    bias_dt = to_gaudirt_dtype(bias_opt->scalar_type(), "block_fp8_linear bias");
+    bias_dt = to_grt_dtype(bias_opt->scalar_type(), "block_fp8_linear bias");
   }
   if (has_res) {
     require_gaudi_device(*residual_opt, "block_fp8_linear residual", dev);
@@ -2539,26 +2457,19 @@ at::Tensor& block_fp8_linear_out_impl(const at::Tensor& x,
   }
 
   ScopedContext ctx(dev);
-  auto& sram = gaudirt::capi::sram_arena(ctx);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t wa = resolve_tensor_addr(dev, w_fp8);
   const grt_addr_t wsa = resolve_tensor_addr(dev, w_scale);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  const grt_addr_t ba = has_bias ? resolve_tensor_addr(dev, *bias_opt) : grt_addr_t{};
-  const grt_addr_t ra = has_res ? resolve_tensor_addr(dev, *residual_opt) : grt_addr_t{};
+  const grt_addr_t ba = has_bias ? resolve_tensor_addr(dev, *bias_opt) : kNullGrtAddr;
+  const grt_addr_t ra = has_res ? resolve_tensor_addr(dev, *residual_opt) : kNullGrtAddr;
 
-  const size_t scratch = gaudirt::ops::block_fp8_linear(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
-      gaudirt::capi::to_addr_ref(xa),
-      gaudirt::capi::to_addr_ref(wa),
-      gaudirt::capi::to_addr_ref(wsa),
-      has_bias ? gaudirt::capi::to_addr_ref(ba) : gaudirt::AddrRef{},
-      has_res ? gaudirt::capi::to_addr_ref(ra) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(oa),
-      M, N, K,
-      static_cast<uint32_t>(block_n),
-      static_cast<uint32_t>(block_k),
-      bias_dt, static_cast<float>(fp8_max));
+  size_t scratch = 0u;
+  check_grt(grt_op_block_fp8_linear(
+                ctx, xa, wa, wsa, ba, ra, oa,
+                M, N, K, static_cast<uint32_t>(block_n), static_cast<uint32_t>(block_k),
+                bias_dt, static_cast<float>(fp8_max), &scratch),
+            "grt_op_block_fp8_linear");
 
   std::vector<TensorSpan> reads = {
       {xa, tensor_nbytes(x)}, {wa, tensor_nbytes(w_fp8)}, {wsa, tensor_nbytes(w_scale)}};
@@ -2594,12 +2505,7 @@ at::Tensor& stream_mix_combine_out_impl(const at::Tensor& x,
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t wa = resolve_tensor_addr(dev, weights);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::stream_mix_combine(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(xa),
-      gaudirt::capi::to_addr_ref(wa),
-      gaudirt::capi::to_addr_ref(oa),
-      T, M, H);
+  check_grt(grt_op_stream_mix_combine(ctx, xa, wa, oa, T, M, H), "grt_op_stream_mix_combine");
   track_op(ctx, {{xa, tensor_nbytes(x)}, {wa, tensor_nbytes(weights)}},
            {{oa, tensor_nbytes(out)}});
   return out;
@@ -2640,11 +2546,7 @@ at::Tensor& stream_mix_post_out_impl(const at::Tensor& y,
   const grt_addr_t pa = resolve_tensor_addr(dev, post_weights);
   const grt_addr_t ca = resolve_tensor_addr(dev, comb_matrix);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::stream_mix_post(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(ya), gaudirt::capi::to_addr_ref(ra),
-      gaudirt::capi::to_addr_ref(pa), gaudirt::capi::to_addr_ref(ca),
-      gaudirt::capi::to_addr_ref(oa), T, M, H);
+  check_grt(grt_op_stream_mix_post(ctx, ya, ra, pa, ca, oa, T, M, H), "grt_op_stream_mix_post");
   track_op(ctx,
            {{ya, tensor_nbytes(y)}, {ra, tensor_nbytes(residual)},
             {pa, tensor_nbytes(post_weights)}, {ca, tensor_nbytes(comb_matrix)}},
@@ -2693,12 +2595,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> stream_mix_sinkhorn_out_impl(
   const grt_addr_t pra = resolve_tensor_addr(dev, out_pre);
   const grt_addr_t poa = resolve_tensor_addr(dev, out_post);
   const grt_addr_t coa = resolve_tensor_addr(dev, out_comb);
-  gaudirt::ops::stream_mix_sinkhorn(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(ma), gaudirt::capi::to_addr_ref(sa),
-      gaudirt::capi::to_addr_ref(ba), gaudirt::capi::to_addr_ref(pra),
-      gaudirt::capi::to_addr_ref(poa), gaudirt::capi::to_addr_ref(coa),
-      T, M, static_cast<uint32_t>(sinkhorn_iters), static_cast<float>(eps));
+  check_grt(grt_op_stream_mix_sinkhorn(
+                ctx, ma, sa, ba, pra, poa, coa, T, M,
+                static_cast<uint32_t>(sinkhorn_iters), static_cast<float>(eps)),
+            "grt_op_stream_mix_sinkhorn");
   track_op(ctx,
            {{ma, tensor_nbytes(mixes)}, {sa, tensor_nbytes(scale)}, {ba, tensor_nbytes(base)}},
            {{pra, tensor_nbytes(out_pre)}, {poa, tensor_nbytes(out_post)}, {coa, tensor_nbytes(out_comb)}});
@@ -2748,7 +2648,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> stream_mix_stats_out_impl(
   if (T == 0u) return {out_pre, out_post, out_comb};
 
   ScopedContext ctx(dev);
-  auto& sram = gaudirt::capi::sram_arena(ctx);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t wa = resolve_tensor_addr(dev, proj_weight);
   const grt_addr_t sa = resolve_tensor_addr(dev, scale);
@@ -2756,14 +2655,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> stream_mix_stats_out_impl(
   const grt_addr_t pra = resolve_tensor_addr(dev, out_pre);
   const grt_addr_t poa = resolve_tensor_addr(dev, out_post);
   const grt_addr_t coa = resolve_tensor_addr(dev, out_comb);
-  const size_t scratch = gaudirt::ops::stream_mix_stats(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
-      gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(wa),
-      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(ba),
-      gaudirt::capi::to_addr_ref(pra), gaudirt::capi::to_addr_ref(poa),
-      gaudirt::capi::to_addr_ref(coa),
-      T, M, D / M, static_cast<uint32_t>(sinkhorn_iters),
-      static_cast<float>(rms_eps), static_cast<float>(eps));
+  size_t scratch = 0u;
+  check_grt(grt_op_stream_mix_stats(
+                ctx, xa, wa, sa, ba, pra, poa, coa,
+                T, M, D / M, static_cast<uint32_t>(sinkhorn_iters),
+                static_cast<float>(rms_eps), static_cast<float>(eps), &scratch),
+            "grt_op_stream_mix_stats");
   track_op(ctx,
            {{xa, tensor_nbytes(x)}, {wa, tensor_nbytes(proj_weight)},
             {sa, tensor_nbytes(scale)}, {ba, tensor_nbytes(base)}},
@@ -2825,14 +2722,11 @@ at::Tensor& gated_norm_residual_out_impl(const at::Tensor& x,
   const grt_addr_t qwa = resolve_tensor_addr(dev, q_weight);
   const grt_addr_t kwa = resolve_tensor_addr(dev, k_weight);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::gated_norm_residual(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(kva),
-      gaudirt::capi::to_addr_ref(qwa), gaudirt::capi::to_addr_ref(kwa),
-      has_mask ? gaudirt::capi::to_addr_ref(ma) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(oa),
-      T, M, D, static_cast<float>(eps), static_cast<float>(clamp_value),
-      skip_id, mask_is_i64);
+  check_grt(grt_op_gated_norm_residual(
+                ctx, xa, kva, qwa, kwa, has_mask ? ma : kNullGrtAddr, oa,
+                T, M, D, static_cast<float>(eps), static_cast<float>(clamp_value),
+                skip_id, mask_is_i64 ? 1u : 0u),
+            "grt_op_gated_norm_residual");
   std::vector<TensorSpan> reads = {
       {xa, tensor_nbytes(x)}, {kva, tensor_nbytes(kv)},
       {qwa, tensor_nbytes(q_weight)}, {kwa, tensor_nbytes(k_weight)}};
@@ -2882,11 +2776,10 @@ at::Tensor& rotary_pos_tail_out_impl(const at::Tensor& x,
   const grt_addr_t fa = resolve_tensor_addr(dev, freqs_cos_sin);
   const grt_addr_t pa = resolve_tensor_addr(dev, positions);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::rotary_pos_tail(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(xa), gaudirt::capi::to_addr_ref(fa),
-      gaudirt::capi::to_addr_ref(pa), gaudirt::capi::to_addr_ref(oa),
-      T, H, D, rope_dim, max_pos, inverse, pos_is_i64);
+  check_grt(grt_op_rotary_pos_tail(
+                ctx, xa, fa, pa, oa, T, H, D, rope_dim, max_pos,
+                inverse ? 1u : 0u, pos_is_i64 ? 1u : 0u),
+            "grt_op_rotary_pos_tail");
   track_op(ctx,
            {{xa, tensor_nbytes(x)}, {fa, tensor_nbytes(freqs_cos_sin)}, {pa, tensor_nbytes(positions)}},
            {{oa, tensor_nbytes(out)}});
@@ -2924,8 +2817,8 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
   const float scale = sm_scale_opt.has_value()
       ? static_cast<float>(*sm_scale_opt)
       : (1.0f / std::sqrt(static_cast<float>(D)));
-  const uint32_t expected_d0 = gaudirt::ops::kv_format_data_dim0(fmt, D);
-  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
+  const uint32_t expected_d0 = grt_kv_format_data_dim0(fmt, D);
+  const bool has_sc = (fmt != GRT_KV_FORMAT_BF16);
 
   auto validate_source = [&](const std::optional<at::Tensor>& kc_opt,
                              const std::optional<at::Tensor>& ksc_opt,
@@ -2974,7 +2867,6 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
   };
 
   ScopedContext ctx(dev);
-  auto& sram = gaudirt::capi::sram_arena(ctx);
   const grt_addr_t qa = resolve_tensor_addr(dev, q);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
   std::vector<TensorSpan> reads = {{qa, tensor_nbytes(q)}};
@@ -3009,22 +2901,24 @@ at::Tensor& sparse_kv_attention_sram_out_impl(const at::Tensor& q,
     writes.push_back({lsea, tensor_nbytes(*out_lse_opt)});
   }
 
-  const size_t scratch = gaudirt::ops::sparse_kv_attention_sram(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
-      gaudirt::capi::to_addr_ref(qa),
-      ka > 0u ? gaudirt::capi::to_addr_ref(kca) : gaudirt::AddrRef{},
-      ka > 0u ? gaudirt::capi::to_addr_ref(ia) : gaudirt::AddrRef{},
-      la.addr != 0ull ? gaudirt::capi::to_addr_ref(la) : gaudirt::AddrRef{},
-      kb > 0u ? gaudirt::capi::to_addr_ref(kcb) : gaudirt::AddrRef{},
-      kb > 0u ? gaudirt::capi::to_addr_ref(ib) : gaudirt::AddrRef{},
-      lb.addr != 0ull ? gaudirt::capi::to_addr_ref(lb) : gaudirt::AddrRef{},
-      has_sink ? gaudirt::capi::to_addr_ref(sinka) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(oa),
-      T, H, D, nsa, ka, nsb, kb, scale,
-      has_lse ? gaudirt::capi::to_addr_ref(lsea) : gaudirt::AddrRef{},
-      fmt,
-      (ka > 0u && has_sc) ? gaudirt::capi::to_addr_ref(ksca) : gaudirt::AddrRef{},
-      (kb > 0u && has_sc) ? gaudirt::capi::to_addr_ref(kscb) : gaudirt::AddrRef{});
+  size_t scratch = 0u;
+  check_grt(grt_op_sparse_kv_attention_sram(
+                ctx, qa,
+                ka > 0u ? kca : kNullGrtAddr,
+                ka > 0u ? ia : kNullGrtAddr,
+                la.addr != 0ull ? la : kNullGrtAddr,
+                kb > 0u ? kcb : kNullGrtAddr,
+                kb > 0u ? ib : kNullGrtAddr,
+                lb.addr != 0ull ? lb : kNullGrtAddr,
+                has_sink ? sinka : kNullGrtAddr,
+                oa,
+                T, H, D, nsa, ka, nsb, kb, scale,
+                has_lse ? lsea : kNullGrtAddr,
+                fmt,
+                (ka > 0u && has_sc) ? ksca : kNullGrtAddr,
+                (kb > 0u && has_sc) ? kscb : kNullGrtAddr,
+                &scratch),
+            "grt_op_sparse_kv_attention_sram");
   track_op(ctx, reads, writes, scratch);
   return out;
 }
@@ -3066,21 +2960,20 @@ at::Tensor& sliding_window_attention_sram_out_impl(const at::Tensor& q,
     cu_q[i] = static_cast<uint32_t>(cu_seqlens_q_arr[i]);
     cu_kv[i] = static_cast<uint32_t>(cu_seqlens_kv_arr[i]);
   }
-  const uint32_t expected_d0 = gaudirt::ops::kv_format_data_dim0(fmt, D);
+  const uint32_t expected_d0 = grt_kv_format_data_dim0(fmt, D);
   const uint32_t num_slots = static_cast<uint32_t>(k_cache.numel() / static_cast<int64_t>(expected_d0));
   const float scale = sm_scale_opt.has_value()
       ? static_cast<float>(*sm_scale_opt)
       : (1.0f / std::sqrt(static_cast<float>(D)));
 
   ScopedContext ctx(dev);
-  auto& sram = gaudirt::capi::sram_arena(ctx);
   const grt_addr_t qa = resolve_tensor_addr(dev, q);
   const grt_addr_t ka = resolve_tensor_addr(dev, k_cache);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
   std::vector<TensorSpan> reads = {{qa, tensor_nbytes(q)}, {ka, tensor_nbytes(k_cache)}};
   std::vector<TensorSpan> writes = {{oa, tensor_nbytes(out)}};
   grt_addr_t ksca{};
-  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
+  const bool has_sc = (fmt != GRT_KV_FORMAT_BF16);
   if (has_sc) {
     ksca = resolve_tensor_addr(dev, *k_scale_opt);
     reads.push_back({ksca, tensor_nbytes(*k_scale_opt)});
@@ -3121,16 +3014,15 @@ at::Tensor& sliding_window_attention_sram_out_impl(const at::Tensor& q,
     writes.push_back({lsea, tensor_nbytes(*out_lse_opt)});
   }
 
-  const size_t scratch = gaudirt::ops::sliding_window_attention_sram(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
-      gaudirt::capi::to_addr_ref(qa), gaudirt::capi::to_addr_ref(ka),
-      has_slots ? gaudirt::capi::to_addr_ref(sla) : gaudirt::AddrRef{},
-      cu_q.data(), cu_kv.data(), B,
-      has_sink ? gaudirt::capi::to_addr_ref(sinka) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(oa),
-      has_lse ? gaudirt::capi::to_addr_ref(lsea) : gaudirt::AddrRef{},
-      T, H, D, num_slots, total_kv, static_cast<uint32_t>(window_size), scale,
-      fmt, has_sc ? gaudirt::capi::to_addr_ref(ksca) : gaudirt::AddrRef{});
+  size_t scratch = 0u;
+  check_grt(grt_op_sliding_window_attention_sram(
+                ctx, qa, ka, has_slots ? sla : kNullGrtAddr,
+                cu_q.data(), cu_kv.data(), B,
+                has_sink ? sinka : kNullGrtAddr, oa,
+                has_lse ? lsea : kNullGrtAddr,
+                T, H, D, num_slots, total_kv, static_cast<uint32_t>(window_size), scale,
+                fmt, has_sc ? ksca : kNullGrtAddr, &scratch),
+            "grt_op_sliding_window_attention_sram");
   track_op(ctx, reads, writes, scratch);
   return out;
 }
@@ -3165,11 +3057,8 @@ at::Tensor& merge_attention_outputs_out_impl(const at::Tensor& out_a,
   const grt_addr_t ob = resolve_tensor_addr(dev, out_b);
   const grt_addr_t lb = resolve_tensor_addr(dev, lse_b);
   const grt_addr_t oo = resolve_tensor_addr(dev, out);
-  gaudirt::ops::merge_attention_outputs(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(oa), gaudirt::capi::to_addr_ref(la),
-      gaudirt::capi::to_addr_ref(ob), gaudirt::capi::to_addr_ref(lb),
-      gaudirt::capi::to_addr_ref(oo), rows, D);
+  check_grt(grt_op_merge_attention_outputs(ctx, oa, la, ob, lb, oo, rows, D),
+            "grt_op_merge_attention_outputs");
   track_op(ctx, {{oa, tensor_nbytes(out_a)}, {la, tensor_nbytes(lse_a)},
                  {ob, tensor_nbytes(out_b)}, {lb, tensor_nbytes(lse_b)}},
            {{oo, tensor_nbytes(out)}});
@@ -3199,12 +3088,10 @@ at::Tensor& weighted_relu_reduce_out_impl(const at::Tensor& scores,
   const grt_addr_t sa = resolve_tensor_addr(dev, scores);
   const grt_addr_t wa = resolve_tensor_addr(dev, weights);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  const gaudirt::DType wdt =
-      (weights.scalar_type() == at::kBFloat16) ? gaudirt::DType::BF16 : gaudirt::DType::FP32;
-  gaudirt::ops::weighted_relu_reduce(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(wa),
-      gaudirt::capi::to_addr_ref(oa), R, H, W, wdt);
+  const uint32_t wdt =
+      (weights.scalar_type() == at::kBFloat16) ? GRT_DTYPE_BF16 : GRT_DTYPE_FP32;
+  check_grt(grt_op_weighted_relu_reduce(ctx, sa, wa, oa, R, H, W, wdt),
+            "grt_op_weighted_relu_reduce");
   track_op(ctx, {{sa, tensor_nbytes(scores)}, {wa, tensor_nbytes(weights)}},
            {{oa, tensor_nbytes(out)}});
   return out;
@@ -3261,28 +3148,21 @@ at::Tensor& fp8_mlp_sram_out_impl(const at::Tensor& x,
   if (rows == 0u) return out;
 
   ScopedContext ctx(dev);
-  auto& sram = gaudirt::capi::sram_arena(ctx);
   const grt_addr_t xa = resolve_tensor_addr(dev, x);
   const grt_addr_t ga = resolve_tensor_addr(dev, gamma);
   const grt_addr_t wgua = resolve_tensor_addr(dev, w_gate_up_fp8);
   const grt_addr_t wgusa = resolve_tensor_addr(dev, w_gate_up_scale);
   const grt_addr_t wda = resolve_tensor_addr(dev, w_down_fp8);
   const grt_addr_t wdsa = resolve_tensor_addr(dev, w_down_scale);
-  const grt_addr_t ra = has_res ? resolve_tensor_addr(dev, *residual_opt) : grt_addr_t{};
+  const grt_addr_t ra = has_res ? resolve_tensor_addr(dev, *residual_opt) : kNullGrtAddr;
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
 
-  const size_t scratch = gaudirt::ops::fp8_mlp_sram(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), sram,
-      gaudirt::capi::to_addr_ref(xa),
-      gaudirt::capi::to_addr_ref(ga),
-      gaudirt::capi::to_addr_ref(wgua),
-      gaudirt::capi::to_addr_ref(wgusa),
-      gaudirt::capi::to_addr_ref(wda),
-      gaudirt::capi::to_addr_ref(wdsa),
-      has_res ? gaudirt::capi::to_addr_ref(ra) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(oa),
-      rows, H, I, static_cast<float>(eps), static_cast<float>(weight_offset),
-      static_cast<float>(fp8_max));
+  size_t scratch = 0u;
+  check_grt(grt_op_fp8_mlp_sram(
+                ctx, xa, ga, wgua, wgusa, wda, wdsa, ra, oa,
+                rows, H, I, static_cast<float>(eps), static_cast<float>(weight_offset),
+                static_cast<float>(fp8_max), &scratch),
+            "grt_op_fp8_mlp_sram");
 
   std::vector<TensorSpan> reads = {
       {xa, tensor_nbytes(x)}, {ga, tensor_nbytes(gamma)},
@@ -3327,34 +3207,33 @@ at::Tensor& row_gather_out_impl(const at::Tensor& src,
               "gaudi::row_gather_out: strided gather exceeds src row stride (",
               out_row_elems64, " * ", src_col_stride, " vs ", src_row_stride64, ")");
 
-  gaudirt::DType dt = gaudirt::DType::BF16;
+  uint32_t dt = GRT_DTYPE_BF16;
   uint32_t eff_row_elems = static_cast<uint32_t>(out_row_elems64);
   uint32_t eff_src_stride = static_cast<uint32_t>(src_row_stride64);
   if (src.scalar_type() == at::kLong) {
     TORCH_CHECK(src_col_stride == 1 && rshift_i32 == 0,
                 "gaudi::row_gather_out: strided/shifted gather requires int32");
-    dt = gaudirt::DType::INT32;
+    dt = GRT_DTYPE_INT32;
     eff_row_elems *= 2u;
     eff_src_stride *= 2u;
   } else {
-    dt = to_gaudirt_dtype(src.scalar_type(), "gaudi::row_gather_out");
+    dt = to_grt_dtype(src.scalar_type(), "gaudi::row_gather_out");
   }
 
   ScopedContext ctx(dev);
   const grt_addr_t sa = resolve_tensor_addr(dev, src);
   const grt_addr_t ia = resolve_tensor_addr(dev, indices);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  gaudirt::ops::row_gather(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(sa),
-      gaudirt::capi::to_addr_ref(ia),
-      gaudirt::capi::to_addr_ref(oa),
-      num_out_rows, num_src_rows, eff_row_elems, dt,
-      indices.scalar_type() == at::kLong,
-      skip_negative,
-      static_cast<uint32_t>(src_col_stride),
-      eff_src_stride,
-      static_cast<uint32_t>(rshift_i32));
+  check_grt(grt_op_row_gather(
+                ctx, sa, ia, oa,
+                num_out_rows, num_src_rows, eff_row_elems, dt,
+                (indices.scalar_type() == at::kLong) ? 1u : 0u,
+                skip_negative ? 1u : 0u,
+                static_cast<uint32_t>(src_col_stride),
+                eff_src_stride,
+                static_cast<uint32_t>(rshift_i32),
+                /*check_oob=*/0u),
+            "grt_op_row_gather");
   track_op(ctx,
            {{sa, tensor_nbytes(src)}, {ia, tensor_nbytes(indices)}},
            {{oa, tensor_nbytes(out)}});
@@ -3384,12 +3263,15 @@ at::Tensor& row_span_scatter_impl(const at::Tensor& src, const at::Tensor& rows,
   const auto ba = resolve_tensor_addr(dev, starts);
   const auto ea = resolve_tensor_addr(dev, ends);
   const auto da = resolve_tensor_addr(dev, dst);
-  using gaudirt::capi::to_addr_ref;
-  const auto scratch = gaudirt::ops::row_span_scatter_i32(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx), gaudirt::capi::sram_arena(ctx),
-      to_addr_ref(sa), to_addr_ref(ra), to_addr_ref(ba), to_addr_ref(ea), to_addr_ref(da),
-      src.numel(), rows.numel(), dst.size(0), dst.size(1),
-      src.scalar_type() == at::kLong, rows.scalar_type() == at::kLong);
+  size_t scratch = 0u;
+  check_grt(grt_op_row_span_scatter_i32(
+                ctx, sa, ra, ba, ea, da,
+                static_cast<uint32_t>(src.numel()), static_cast<uint32_t>(rows.numel()),
+                static_cast<uint32_t>(dst.size(0)), static_cast<uint32_t>(dst.size(1)),
+                (src.scalar_type() == at::kLong) ? 1u : 0u,
+                (rows.scalar_type() == at::kLong) ? 1u : 0u,
+                &scratch),
+            "grt_op_row_span_scatter_i32");
   track_op(ctx, {{sa, tensor_nbytes(src)}, {ra, tensor_nbytes(rows)},
                  {ba, tensor_nbytes(starts)}, {ea, tensor_nbytes(ends)}},
            {{da, tensor_nbytes(dst)}}, scratch);
@@ -3446,13 +3328,13 @@ at::Tensor& row_scatter_inplace_impl(const std::optional<at::Tensor>& src_opt,
     s_nb = tensor_nbytes(src);
   }
 
-  gaudirt::DType dt = gaudirt::DType::BF16;
+  uint32_t dt = GRT_DTYPE_BF16;
   int64_t scale = 1;
   if (dst.scalar_type() == at::kLong) {
-    dt = gaudirt::DType::INT32;
+    dt = GRT_DTYPE_INT32;
     scale = 2;
   } else {
-    dt = to_gaudirt_dtype(dst.scalar_type(), "gaudi::row_scatter_");
+    dt = to_grt_dtype(dst.scalar_type(), "gaudi::row_scatter_");
   }
   const int64_t eff_elems64 = row_elems64 * scale;
   const int64_t eff_stride64 = dst_row_stride64 * scale;
@@ -3462,19 +3344,19 @@ at::Tensor& row_scatter_inplace_impl(const std::optional<at::Tensor>& src_opt,
   const uint32_t eff_dst_stride = static_cast<uint32_t>(eff_stride64);
   const size_t dst_span_bytes = static_cast<size_t>(
       (static_cast<uint64_t>(num_dst_rows - 1u) * eff_dst_stride + eff_row_elems) *
-      static_cast<uint64_t>(gaudirt::dtype_size(dt)));
+      static_cast<uint64_t>(grt_dtype_size(dt)));
 
   ScopedContext ctx(dev);
   const grt_addr_t ia = resolve_tensor_addr(dev, indices);
   const grt_addr_t da = resolve_tensor_addr(dev, dst);
-  gaudirt::ops::row_scatter(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      fill_zero ? gaudirt::AddrRef{} : gaudirt::capi::to_addr_ref(sa),
-      gaudirt::capi::to_addr_ref(ia),
-      gaudirt::capi::to_addr_ref(da),
-      num_in_rows, num_dst_rows, eff_row_elems, dt,
-      indices.scalar_type() == at::kLong, fill_zero,
-      (eff_dst_stride == eff_row_elems) ? 0u : eff_dst_stride);
+  check_grt(grt_op_row_scatter(
+                ctx, fill_zero ? kNullGrtAddr : sa, ia, da,
+                num_in_rows, num_dst_rows, eff_row_elems, dt,
+                (indices.scalar_type() == at::kLong) ? 1u : 0u,
+                fill_zero ? 1u : 0u,
+                (eff_dst_stride == eff_row_elems) ? 0u : eff_dst_stride,
+                /*check_oob=*/0u),
+            "grt_op_row_scatter");
 
   std::vector<TensorSpan> reads = {{ia, tensor_nbytes(indices)}};
   if (!fill_zero && s_nb > 0u) reads.push_back({sa, s_nb});
@@ -3540,13 +3422,13 @@ std::tuple<at::Tensor, at::Tensor> repack_mxfp4_nk_to_kn_out_impl(
     reads.push_back({snka, tensor_nbytes(s_nk)});
     writes.push_back({skna, tensor_nbytes(s_kn)});
   }
-  gaudirt::ops::repack_mxfp4_nk_to_kn(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(wnka), gaudirt::capi::to_addr_ref(wkna),
-      static_cast<uint32_t>(batch), static_cast<uint32_t>(N), static_cast<uint32_t>(K),
-      has_scales ? gaudirt::capi::to_addr_ref(snka) : gaudirt::AddrRef{},
-      has_scales ? gaudirt::capi::to_addr_ref(skna) : gaudirt::AddrRef{},
-      static_cast<uint32_t>(block_k));
+  check_grt(grt_op_repack_mxfp4_nk_to_kn(
+                ctx, wnka, wkna,
+                static_cast<uint32_t>(batch), static_cast<uint32_t>(N), static_cast<uint32_t>(K),
+                has_scales ? snka : kNullGrtAddr,
+                has_scales ? skna : kNullGrtAddr,
+                static_cast<uint32_t>(block_k)),
+            "grt_op_repack_mxfp4_nk_to_kn");
   track_op(ctx, reads, writes);
   return {w_kn, s_kn};
 }
@@ -3555,17 +3437,17 @@ void release_external_cpu_tensor(void* p) {
   delete static_cast<at::Tensor*>(p);
 }
 
-gaudirt::ops::TableQuantMode parse_table_quant_mode(const std::string& s) {
+uint32_t parse_table_quant_mode(const std::string& s) {
   const std::string k = lower_str(s);
-  if (k == "bf16" || k == "bfloat16") return gaudirt::ops::TableQuantMode::BF16;
+  if (k == "bf16" || k == "bfloat16") return GRT_TABLE_QUANT_BF16;
   if (k == "fp8_e4m3_ue8m0" || k == "fp8_ue8m0" || k == "fp8") {
-    return gaudirt::ops::TableQuantMode::FP8_E4M3_UE8M0;
+    return GRT_TABLE_QUANT_FP8_E4M3_UE8M0;
   }
   if (k == "fp8_e4m3fn_ue8m0" || k == "fp8fn_ue8m0" || k == "fp8fn") {
-    return gaudirt::ops::TableQuantMode::FP8_E4M3FN_UE8M0;
+    return GRT_TABLE_QUANT_FP8_E4M3FN_UE8M0;
   }
   if (k == "mxfp4_ue8m0" || k == "mxfp4") {
-    return gaudirt::ops::TableQuantMode::MXFP4_UE8M0;
+    return GRT_TABLE_QUANT_MXFP4_UE8M0;
   }
   TORCH_CHECK(false, "gaudi::quantized_embedding_gather_out: invalid quant_mode '", s, "'");
 }
@@ -3606,15 +3488,15 @@ at::Tensor& quantized_embedding_gather_out_impl(
   TORCH_CHECK(out.dim() >= 1 && out.size(-1) == dim && out.numel() == num_idx64 * dim,
               "gaudi::quantized_embedding_gather_out: out shape mismatch");
 
-  const gaudirt::ops::TableQuantMode mode = parse_table_quant_mode(quant_mode_str);
-  const bool need_scale = (mode != gaudirt::ops::TableQuantMode::BF16);
+  const uint32_t mode = parse_table_quant_mode(quant_mode_str);
+  const bool need_scale = (mode != GRT_TABLE_QUANT_BF16);
 
   uint64_t row_bytes_w = 0ull;
   uint64_t row_bytes_s = 0ull;
-  if (mode == gaudirt::ops::TableQuantMode::BF16) {
+  if (mode == GRT_TABLE_QUANT_BF16) {
     row_bytes_w = static_cast<uint64_t>(dim) * 2ull;
-  } else if (mode == gaudirt::ops::TableQuantMode::FP8_E4M3_UE8M0 ||
-             mode == gaudirt::ops::TableQuantMode::FP8_E4M3FN_UE8M0) {
+  } else if (mode == GRT_TABLE_QUANT_FP8_E4M3_UE8M0 ||
+             mode == GRT_TABLE_QUANT_FP8_E4M3FN_UE8M0) {
     TORCH_CHECK(block_size == 32 && (dim % 32) == 0,
                 "gaudi::quantized_embedding_gather_out: FP8_E4M3*_UE8M0 requires block_size=32 and dim%32==0");
     row_bytes_w = static_cast<uint64_t>(dim);
@@ -3679,7 +3561,7 @@ at::Tensor& quantized_embedding_gather_out_impl(
   const grt_addr_t ia = resolve_tensor_addr(dev, indices);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
 
-  gaudirt::ops::QuantizedGatherConfig cfg{};
+  grt_quantized_gather_cfg_t cfg{};
   cfg.num_rows = nr_u64;
   cfg.row_lo = static_cast<uint64_t>(row_lo);
   cfg.num_indices = static_cast<uint32_t>(num_idx64);
@@ -3688,13 +3570,9 @@ at::Tensor& quantized_embedding_gather_out_impl(
   cfg.mode = mode;
   cfg.indices_are_i64 = (indices.scalar_type() == at::kLong);
 
-  gaudirt::ops::quantized_embedding_gather(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(wa),
-      need_scale ? gaudirt::capi::to_addr_ref(sa) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(ia),
-      gaudirt::capi::to_addr_ref(oa),
-      cfg);
+  check_grt(grt_op_quantized_embedding_gather(
+                ctx, wa, need_scale ? sa : kNullGrtAddr, ia, oa, &cfg),
+            "grt_op_quantized_embedding_gather");
 
   std::vector<TensorSpan> reads;
   reads.reserve(3u);
@@ -3762,13 +3640,13 @@ at::Tensor& slice_copy_dynamic_impl(at::Tensor& dst,
   const grt_addr_t da = resolve_tensor_addr(dev, dst);
   const grt_addr_t oa = resolve_tensor_addr(dev, off_c);
   const grt_addr_t za = resolve_tensor_addr(dev, sz_c);
-  gaudirt::ops::slice_copy_dynamic(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(da),
-      gaudirt::capi::to_addr_ref(oa), gaudirt::capi::to_addr_ref(za),
-      static_cast<uint32_t>(src_rows), static_cast<uint32_t>(dst_rows),
-      static_cast<uint32_t>(row_bytes), offset_src,
-      off_c.scalar_type() == at::kLong, sz_c.scalar_type() == at::kLong);
+  check_grt(grt_op_slice_copy_dynamic(
+                ctx, sa, da, oa, za,
+                static_cast<uint32_t>(src_rows), static_cast<uint32_t>(dst_rows),
+                static_cast<uint32_t>(row_bytes), offset_src ? 1u : 0u,
+                (off_c.scalar_type() == at::kLong) ? 1u : 0u,
+                (sz_c.scalar_type() == at::kLong) ? 1u : 0u),
+            "grt_op_slice_copy_dynamic");
   track_op(ctx,
            {{sa, tensor_nbytes(src)}, {oa, tensor_nbytes(off_c)}, {za, tensor_nbytes(sz_c)}},
            {{da, tensor_nbytes(dst)}});
@@ -3792,12 +3670,12 @@ at::Tensor& scan_last_dim_out_impl(const at::Tensor& input,
 
   const at::ScalarType st = input.scalar_type();
   const bool is_i64 = (st == at::kLong);
-  gaudirt::DType dt = gaudirt::DType::FP32;
-  if (is_i64) dt = gaudirt::DType::INT32;
-  else if (st == at::kBool || st == at::kByte) dt = gaudirt::DType::UINT8;
-  else if (st == at::kInt) dt = gaudirt::DType::INT32;
-  else if (st == at::kBFloat16) dt = gaudirt::DType::BF16;
-  else if (st == at::kFloat) dt = gaudirt::DType::FP32;
+  uint32_t dt = GRT_DTYPE_FP32;
+  if (is_i64) dt = GRT_DTYPE_INT32;
+  else if (st == at::kBool || st == at::kByte) dt = GRT_DTYPE_UINT8;
+  else if (st == at::kInt) dt = GRT_DTYPE_INT32;
+  else if (st == at::kBFloat16) dt = GRT_DTYPE_BF16;
+  else if (st == at::kFloat) dt = GRT_DTYPE_FP32;
   else TORCH_CHECK(false, "gaudi::scan_last_dim_out: unsupported dtype ", st);
 
   const int64_t cols = input.size(-1);
@@ -3809,12 +3687,13 @@ at::Tensor& scan_last_dim_out_impl(const at::Tensor& input,
   ScopedContext ctx(dev);
   const grt_addr_t sa = resolve_tensor_addr(dev, input);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  const size_t sram_bytes = gaudirt::ops::scan_last_dim(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      &gaudirt::capi::sram_arena(ctx),
-      gaudirt::capi::to_addr_ref(sa), gaudirt::capi::to_addr_ref(oa),
-      static_cast<uint32_t>(rows), static_cast<uint32_t>(cols),
-      dt, is_i64, static_cast<gaudirt::ops::ScanOp>(op), exclusive);
+  size_t sram_bytes = 0u;
+  check_grt(grt_op_scan_last_dim(
+                ctx, sa, oa,
+                static_cast<uint32_t>(rows), static_cast<uint32_t>(cols),
+                dt, is_i64 ? 1u : 0u, static_cast<uint32_t>(op),
+                exclusive ? 1u : 0u, &sram_bytes),
+            "grt_op_scan_last_dim");
   track_op(ctx, {{sa, tensor_nbytes(input)}}, {{oa, tensor_nbytes(out)}}, sram_bytes);
   return out;
 }
@@ -3828,7 +3707,7 @@ at::Tensor& reduce_axis_out_impl(const at::Tensor& input,
   TORCH_CHECK(op >= 0 && op <= 4,
               "gaudi::reduce_axis_out: op must be 0(Sum), 1(Min), 2(Max), 3(Prod), or 4(Mean)");
   launch_reduce_axis_tensor(
-      dev, input, out, dim, static_cast<gaudirt::ops::ReduceAxisOp>(op));
+      dev, input, out, dim, static_cast<uint32_t>(op));
   return out;
 }
 
@@ -3877,15 +3756,12 @@ at::Tensor& gather_strided_2d_out_impl(const at::Tensor& table,
   grt_addr_t la{};
   if (has_lens) la = resolve_tensor_addr(dev, *row_lens_opt);
 
-  gaudirt::ops::gather_strided_2d(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::to_addr_ref(ta), gaudirt::capi::to_addr_ref(ra),
-      gaudirt::capi::to_addr_ref(ca),
-      has_lens ? gaudirt::capi::to_addr_ref(la) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(oa),
-      static_cast<uint32_t>(batch), static_cast<uint32_t>(out_cols),
-      static_cast<uint32_t>(table.size(0)), static_cast<uint32_t>(table.size(1)),
-      static_cast<uint32_t>(col_stride), static_cast<uint32_t>(val_shift));
+  check_grt(grt_op_gather_strided_2d(
+                ctx, ta, ra, ca, has_lens ? la : kNullGrtAddr, oa,
+                static_cast<uint32_t>(batch), static_cast<uint32_t>(out_cols),
+                static_cast<uint32_t>(table.size(0)), static_cast<uint32_t>(table.size(1)),
+                static_cast<uint32_t>(col_stride), static_cast<uint32_t>(val_shift)),
+            "grt_op_gather_strided_2d");
 
   std::vector<TensorSpan> reads = {
       {ta, tensor_nbytes(table)},
@@ -3934,15 +3810,14 @@ std::tuple<at::Tensor, at::Tensor> row_topk_dynamic_out_impl(
   const grt_addr_t rla = resolve_tensor_addr(dev, row_lens);
   const grt_addr_t ova = resolve_tensor_addr(dev, out_values);
   const grt_addr_t oia = resolve_tensor_addr(dev, out_indices);
-  const gaudirt::DType dt =
-      (input.scalar_type() == at::kBFloat16) ? gaudirt::DType::BF16 : gaudirt::DType::FP32;
-  const size_t sram_bytes = gaudirt::ops::row_topk_dynamic(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      &gaudirt::capi::sram_arena(ctx),
-      gaudirt::capi::to_addr_ref(ina), gaudirt::capi::to_addr_ref(rla),
-      gaudirt::capi::to_addr_ref(ova), gaudirt::capi::to_addr_ref(oia),
-      static_cast<uint32_t>(rows), static_cast<uint32_t>(max_cols),
-      static_cast<uint32_t>(k), dt, sorted);
+  const uint32_t dt =
+      (input.scalar_type() == at::kBFloat16) ? GRT_DTYPE_BF16 : GRT_DTYPE_FP32;
+  size_t sram_bytes = 0u;
+  check_grt(grt_op_row_topk_dynamic(
+                ctx, ina, rla, ova, oia,
+                static_cast<uint32_t>(rows), static_cast<uint32_t>(max_cols),
+                static_cast<uint32_t>(k), dt, sorted ? 1u : 0u, &sram_bytes),
+            "grt_op_row_topk_dynamic");
   track_op(ctx, {{ina, tensor_nbytes(input)}, {rla, tensor_nbytes(row_lens)}},
            {{ova, tensor_nbytes(out_values)}, {oia, tensor_nbytes(out_indices)}},
            sram_bytes);
@@ -4053,33 +3928,32 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
   const grt_addr_t sa = resolve_tensor_addr(dev, slot_table);
   const grt_addr_t ia = resolve_tensor_addr(dev, out_topk_idx);
   grt_addr_t va{}, rra{}, rla{}, bma{}, ksca{};
-  const bool has_sc = (fmt != gaudirt::ops::KvFormat::BF16);
+  const bool has_sc = (fmt != GRT_KV_FORMAT_BF16);
   if (emit_vals) va = resolve_tensor_addr(dev, *out_topk_vals_opt);
   if (indirect) rra = resolve_tensor_addr(dev, *req_rows_opt);
   if (has_lens) rla = resolve_tensor_addr(dev, *row_lens_opt);
   if (emit_bmax) bma = resolve_tensor_addr(dev, *out_block_max_opt);
   if (has_sc) ksca = resolve_tensor_addr(dev, *k_scale_pool_opt);
 
-  const gaudirt::DType w_dt =
-      (weights.scalar_type() == at::kBFloat16) ? gaudirt::DType::BF16 : gaudirt::DType::FP32;
-  const size_t sram_bytes = gaudirt::ops::paged_weighted_score_topk(
-      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
-      gaudirt::capi::sram_arena(ctx),
-      gaudirt::capi::to_addr_ref(qa), gaudirt::capi::to_addr_ref(wa),
-      gaudirt::capi::to_addr_ref(ka), gaudirt::capi::to_addr_ref(sa),
-      indirect ? gaudirt::capi::to_addr_ref(rra) : gaudirt::AddrRef{},
-      has_lens ? gaudirt::capi::to_addr_ref(rla) : gaudirt::AddrRef{},
-      emit_vals ? gaudirt::capi::to_addr_ref(va) : gaudirt::AddrRef{},
-      gaudirt::capi::to_addr_ref(ia),
-      emit_bmax ? gaudirt::capi::to_addr_ref(bma) : gaudirt::AddrRef{},
-      static_cast<uint32_t>(batch), static_cast<uint32_t>(num_heads),
-      static_cast<uint32_t>(head_dim), static_cast<uint32_t>(k_pool.size(0)),
-      static_cast<uint32_t>(max_cols), static_cast<uint32_t>(k),
-      w_dt, static_cast<uint32_t>(slot_table.size(0)),
-      static_cast<uint32_t>(slot_table.size(1)),
-      static_cast<uint32_t>(slot_stride), static_cast<uint32_t>(slot_shift),
-      static_cast<uint32_t>(block_size),
-      fmt, has_sc ? gaudirt::capi::to_addr_ref(ksca) : gaudirt::AddrRef{});
+  const uint32_t w_dt =
+      (weights.scalar_type() == at::kBFloat16) ? GRT_DTYPE_BF16 : GRT_DTYPE_FP32;
+  size_t sram_bytes = 0u;
+  check_grt(grt_op_paged_weighted_score_topk(
+                ctx, qa, wa, ka, sa,
+                indirect ? rra : kNullGrtAddr,
+                has_lens ? rla : kNullGrtAddr,
+                emit_vals ? va : kNullGrtAddr,
+                ia,
+                emit_bmax ? bma : kNullGrtAddr,
+                static_cast<uint32_t>(batch), static_cast<uint32_t>(num_heads),
+                static_cast<uint32_t>(head_dim), static_cast<uint32_t>(k_pool.size(0)),
+                static_cast<uint32_t>(max_cols), static_cast<uint32_t>(k),
+                w_dt, static_cast<uint32_t>(slot_table.size(0)),
+                static_cast<uint32_t>(slot_table.size(1)),
+                static_cast<uint32_t>(slot_stride), static_cast<uint32_t>(slot_shift),
+                static_cast<uint32_t>(block_size),
+                fmt, has_sc ? ksca : kNullGrtAddr, &sram_bytes),
+            "grt_op_paged_weighted_score_topk");
 
   std::vector<TensorSpan> reads = {
       {qa, tensor_nbytes(q)},

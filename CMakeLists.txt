@@ -41,8 +41,6 @@ find_library(C10_LIB NAMES c10 PATHS "${TORCH_LIB_DIR}" NO_DEFAULT_PATH REQUIRED
 enable_testing()
 
 if(TORCH_GAUDIRT_BUILD_DEVICE)
-  find_library(GAUDIRT_CORE_LIB NAMES gaudirt PATHS "${GAUDIRT_BUILD_DIR}" NO_DEFAULT_PATH REQUIRED)
-  find_library(GAUDIRT_OPS_LIB NAMES gaudirt_ops PATHS "${GAUDIRT_BUILD_DIR}" NO_DEFAULT_PATH REQUIRED)
   find_library(GAUDIRT_C_LIB NAMES gaudirt_c PATHS "${GAUDIRT_BUILD_DIR}" NO_DEFAULT_PATH REQUIRED)
 
   add_library(_C MODULE
@@ -69,37 +67,41 @@ if(TORCH_GAUDIRT_BUILD_DEVICE)
   )
   target_link_libraries(_C PRIVATE
     "${GAUDIRT_C_LIB}"
-    "${GAUDIRT_OPS_LIB}"
-    "${GAUDIRT_CORE_LIB}"
     "${TORCH_PYTHON_LIB}"
     "${TORCH_LIB}"
     "${TORCH_CPU_LIB}"
     "${C10_LIB}"
   )
 
-  # Strict peer-frontend boundary guard:
+  # Strict peer-frontend C11 ABI boundary guards:
   #   - ZERO Synapse, HCL, TPCFuser, ComplexGuid
   #   - ZERO FlashInferGaudi dependency (true sibling peer over libgaudirt_c.so!)
-  #   - ZERO direct SCAL or hl-thunk linkage
-  #   - Direct linkage ONLY to libgaudirt_c.so + libgaudirt_ops.so + libgaudirt.so (+ libtorch)
+  #   - ZERO direct SCAL, hl-thunk, libgaudirt.so, or libgaudirt_ops.so DT_NEEDED linkage
+  #   - Direct linkage ONLY to libgaudirt_c.so (+ libtorch)
+  #   - ZERO imported C++ symbols from namespace gaudirt (`nm -u` closure)
   add_test(
     NAME test_00_ldd_peer_boundary
     COMMAND sh "${GAUDIRT_SOURCE_DIR}/tests/check_elf_deps.sh"
       $<TARGET_FILE:_C>
       --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libflashinfer_gaudi"
-      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libflashinfer_gaudi|libscal|libhl-thunk"
+      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libflashinfer_gaudi|libscal|libhl-thunk|libgaudirt_ops\\.so|libgaudirt\\.so"
       --require-needed "libgaudirt_c\\.so"
-      --require-needed "libgaudirt_ops\\.so"
-      --require-needed "libgaudirt\\.so"
+  )
+  add_test(
+    NAME test_00_c_abi_symbol_closure
+    COMMAND sh -c "! nm -u $<TARGET_FILE:_C> | grep -E '_ZN7gaudirt|gaudirt::'"
   )
 else()
   # Pure-host build (zero Gaudi2 SDK / SCAL / hl-thunk): compiles Meta/FakeTensor custom ops
-  # and the exact GaudiRT C++ MoE planner for CPU-only CI verification.
+  # and the exact GaudiRT C11 MoE planner wrapper for CPU-only CI verification.
   add_library(_C MODULE
     csrc/gaudi_custom_ops.cpp
     csrc/gaudi_codegen_bridge.cpp
     csrc/gaudi_pybind.cpp
+    "${GAUDIRT_SOURCE_DIR}/src/mme_desc.cpp"
+    "${GAUDIRT_SOURCE_DIR}/src/ops/attention_plan.cpp"
     "${GAUDIRT_SOURCE_DIR}/src/ops/moe_plan.cpp"
+    "${GAUDIRT_SOURCE_DIR}/src/c_api/gaudirt_moe_plan_c.cpp"
   )
   set_target_properties(_C PROPERTIES
     PREFIX ""
@@ -109,6 +111,7 @@ else()
   )
   target_compile_definitions(_C PRIVATE
     TORCH_GAUDIRT_WITH_DEVICE=0
+    GAUDIRT_HOST_ONLY_C_PLANNER=1
     _GLIBCXX_USE_CXX11_ABI=${TORCH_CXX11_ABI}
   )
   target_include_directories(_C PRIVATE
@@ -123,6 +126,11 @@ else()
     "${C10_LIB}"
   )
 endif()
+
+add_test(
+  NAME test_00_pure_c_abi_sources
+  COMMAND sh -c "! grep -rnE '(^|[^a-zA-Z0-9_])gaudirt::|#include[[:space:]]+\"gaudirt/(ops/|c_interop)' ${CMAKE_CURRENT_SOURCE_DIR}/csrc/"
+)
 
 target_include_directories(_C SYSTEM PRIVATE
   "${TORCH_INC_DIR}"

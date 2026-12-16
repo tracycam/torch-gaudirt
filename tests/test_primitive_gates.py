@@ -1577,6 +1577,177 @@ def test_d3_scatter_add_gate(module):
         buf_d.scatter_add_(0, torch.zeros((4,), dtype=torch.int64, device=dev), torch.ones((4,), dtype=torch.float32, device=dev))
 
 
+def test_e3_indexing_sticky_oob_gate(module):
+    """Verify zero-sync sticky OOB IndexError across all 8 public ATen indexing ops, INT64 high-word OOB, graph replay, and clean recovery."""
+    dev = f"gaudi:{module}"
+    hi_oob = (1 << 40) + 1  # low 32 bits == 1 (in bounds), high 32 bits != 0 (strictly OOB!)
+
+    def _expect_sticky_oob(label, fn):
+        with torch.gaudi.forbid_sync():
+            fn()
+        with pytest.raises(IndexError):
+            torch.gaudi.check_device_errors(module)
+        # Sticky flag must be cleared on check; subsequent check must succeed cleanly.
+        torch.gaudi.check_device_errors(module)
+
+    # 1. embedding: negative (-1), >= num_embeddings, and INT64 high-word OOB; valid path stays clean.
+    emb_w = torch.randn((8, 128), dtype=torch.bfloat16).to(dev)
+    for bad_idx in (
+        torch.tensor([0, -1, 2], dtype=torch.int64, device=dev),
+        torch.tensor([0, 8, 2], dtype=torch.int64, device=dev),
+        torch.tensor([0, hi_oob, 2], dtype=torch.int64, device=dev),
+        torch.tensor([0, -2, 2], dtype=torch.int32, device=dev),
+    ):
+        _expect_sticky_oob(f"embedding {bad_idx.dtype}", lambda bi=bad_idx: torch.nn.functional.embedding(bi, emb_w))
+    ok_emb = torch.nn.functional.embedding(torch.tensor([1, 7], dtype=torch.int64, device=dev), emb_w)
+    torch.testing.assert_close(ok_emb.cpu(), emb_w.cpu()[[1, 7]])
+
+    # 2. index_select: dim=0 & middle dim>0, negative (-1), >= dim, INT64 high-word OOB.
+    x_2d = torch.arange(6 * 128, dtype=torch.float32).reshape(6, 128).to(dev)
+    x_3d = torch.arange(3 * 5 * 16, dtype=torch.float32).reshape(3, 5, 16).to(dev)
+    for bad_idx in (
+        torch.tensor([-1, 0], dtype=torch.int64, device=dev),
+        torch.tensor([0, 6], dtype=torch.int64, device=dev),
+        torch.tensor([hi_oob], dtype=torch.int64, device=dev),
+    ):
+        _expect_sticky_oob("index_select dim0", lambda bi=bad_idx: torch.index_select(x_2d, 0, bi))
+    for bad_idx in (
+        torch.tensor([-1], dtype=torch.int64, device=dev),
+        torch.tensor([5], dtype=torch.int64, device=dev),
+        torch.tensor([hi_oob], dtype=torch.int64, device=dev),
+    ):
+        _expect_sticky_oob("index_select dim1", lambda bi=bad_idx: torch.index_select(x_3d, 1, bi))
+    assert torch.equal(
+        torch.index_select(x_3d, 1, torch.tensor([4, 0, 2], dtype=torch.int64, device=dev)).cpu(),
+        torch.index_select(x_3d.cpu(), 1, torch.tensor([4, 0, 2], dtype=torch.int64)),
+    )
+
+    # 3. index.Tensor (1D, dim>0, and 2D): negative [-dim, -1] wraps cleanly; < -dim, >= dim, high-word OOB raise IndexError.
+    assert torch.equal(
+        x_2d[torch.tensor([-1, -6, 2], dtype=torch.int64, device=dev)].cpu(),
+        x_2d.cpu()[torch.tensor([-1, -6, 2], dtype=torch.int64)],
+    )
+    for bad_idx in (
+        torch.tensor([-7], dtype=torch.int64, device=dev),
+        torch.tensor([6], dtype=torch.int64, device=dev),
+        torch.tensor([hi_oob], dtype=torch.int64, device=dev),
+    ):
+        _expect_sticky_oob("index.Tensor 1D", lambda bi=bad_idx: x_2d[bi])
+    # 2D per-axis OOB (must NOT alias col=128 into row+1, col=0!)
+    x_2d_small = torch.arange(4 * 8, dtype=torch.float32).reshape(4, 8).to(dev)
+    _expect_sticky_oob(
+        "index.Tensor 2D col OOB",
+        lambda: x_2d_small[
+            torch.tensor([0, 1], dtype=torch.int64, device=dev),
+            torch.tensor([0, 8], dtype=torch.int64, device=dev),
+        ],
+    )
+    _expect_sticky_oob(
+        "index.Tensor 2D row neg OOB",
+        lambda: x_2d_small[
+            torch.tensor([-5, 1], dtype=torch.int64, device=dev),
+            torch.tensor([0, 1], dtype=torch.int64, device=dev),
+        ],
+    )
+    _expect_sticky_oob(
+        "index.Tensor 2D hi_oob",
+        lambda: x_2d_small[
+            torch.tensor([0, 1], dtype=torch.int64, device=dev),
+            torch.tensor([0, hi_oob], dtype=torch.int64, device=dev),
+        ],
+    )
+
+    # 4. index_put_ (1D & 2D): wraps [-dim, -1], rejects < -dim / >= dim / hi_oob without mutating valid rows.
+    dst_put = torch.zeros((4, 8), dtype=torch.float32, device=dev)
+    val_put = torch.ones((2, 8), dtype=torch.float32, device=dev)
+    dst_put.index_put_((torch.tensor([-1, -4], dtype=torch.int64, device=dev),), val_put)
+    assert torch.equal(dst_put.cpu()[[0, 3]], torch.ones((2, 8), dtype=torch.float32))
+    for bad_idx in (
+        torch.tensor([0, -5], dtype=torch.int64, device=dev),
+        torch.tensor([0, 4], dtype=torch.int64, device=dev),
+        torch.tensor([0, hi_oob], dtype=torch.int64, device=dev),
+    ):
+        _expect_sticky_oob("index_put_ 1D", lambda bi=bad_idx: dst_put.index_put_((bi,), val_put))
+    _expect_sticky_oob(
+        "index_put_ 2D col OOB",
+        lambda: dst_put.index_put_(
+            (
+                torch.tensor([0, 1], dtype=torch.int64, device=dev),
+                torch.tensor([0, 8], dtype=torch.int64, device=dev),
+            ),
+            torch.ones((2,), dtype=torch.float32, device=dev),
+        ),
+    )
+
+    # 5. gather (1D, 2D dim=1, and 3D block dim=1): NO negative wrap (-1 is OOB!).
+    g_1d = torch.arange(8, dtype=torch.float32, device=dev)
+    for bad_idx in (
+        torch.tensor([0, -1], dtype=torch.int64, device=dev),
+        torch.tensor([0, 8], dtype=torch.int64, device=dev),
+        torch.tensor([0, hi_oob], dtype=torch.int64, device=dev),
+    ):
+        _expect_sticky_oob("gather 1D", lambda bi=bad_idx: torch.gather(g_1d, 0, bi))
+    g_src = torch.arange(4 * 8, dtype=torch.float32).reshape(4, 8).to(dev)
+    for bad_idx in (
+        torch.tensor([[0, -1], [1, 2], [0, 0], [0, 0]], dtype=torch.int64, device=dev),
+        torch.tensor([[0, 8], [1, 2], [0, 0], [0, 0]], dtype=torch.int64, device=dev),
+        torch.tensor([[0, hi_oob], [1, 2], [0, 0], [0, 0]], dtype=torch.int64, device=dev),
+    ):
+        _expect_sticky_oob("gather 2D", lambda bi=bad_idx: torch.gather(g_src, 1, bi))
+    g_3d = torch.arange(2 * 6 * 4, dtype=torch.float32).reshape(2, 6, 4).to(dev)
+    for bad_val in (-1, 6, hi_oob):
+        idx_3d = torch.zeros((2, 2, 4), dtype=torch.int64, device=dev)
+        idx_3d[1, 1, 2] = bad_val
+        _expect_sticky_oob("gather 3D", lambda bi=idx_3d: torch.gather(g_3d, 1, bi))
+
+    # 6. index_copy_: immediate IndexError in eager (no forbid_sync) AND sticky zero-sync under forbid_sync!
+    ic_dst = torch.zeros((4, 16), dtype=torch.float32, device=dev)
+    ic_src = torch.ones((2, 16), dtype=torch.float32, device=dev)
+    with pytest.raises(IndexError):
+        ic_dst.index_copy_(0, torch.tensor([0, -1], dtype=torch.int64, device=dev), ic_src)
+    with pytest.raises(IndexError):
+        ic_dst.index_copy_(0, torch.tensor([0, 4], dtype=torch.int64, device=dev), ic_src)
+    _expect_sticky_oob(
+        "index_copy_ forbid_sync hi_oob",
+        lambda: ic_dst.index_copy_(0, torch.tensor([0, hi_oob], dtype=torch.int64, device=dev), ic_src),
+    )
+
+    # 7. scatter_ (tensor & scalar) and scatter_add_: NO negative wrap (-1, >= dim, hi_oob all trip IndexError).
+    sc_dst = torch.zeros((4, 8), dtype=torch.float32, device=dev)
+    sc_src = torch.ones((4, 2), dtype=torch.float32, device=dev)
+    for bad_idx in (
+        torch.tensor([[0, -1], [0, 1], [0, 1], [0, 1]], dtype=torch.int64, device=dev),
+        torch.tensor([[0, 8], [0, 1], [0, 1], [0, 1]], dtype=torch.int64, device=dev),
+        torch.tensor([[0, hi_oob], [0, 1], [0, 1], [0, 1]], dtype=torch.int64, device=dev),
+    ):
+        _expect_sticky_oob("scatter_ tensor", lambda bi=bad_idx: sc_dst.scatter_(1, bi, sc_src))
+        _expect_sticky_oob("scatter_ scalar", lambda bi=bad_idx: sc_dst.scatter_(1, bi, 2.0))
+        _expect_sticky_oob("scatter_add_", lambda bi=bad_idx: sc_dst.scatter_add_(1, bi, sc_src))
+
+    # 8. D2H (.cpu()) surfaces sticky OOB + GraphExec live-mutated OOB replay surfaces IndexError + clean recovery!
+    idx_g = torch.tensor([0, 1], dtype=torch.int64, device=dev)
+    out_g = torch.empty((2, 128), dtype=torch.bfloat16, device=dev)
+    with torch.gaudi.graph(module) as g_oob:
+        torch.index_select(emb_w, 0, idx_g, out=out_g)
+    # Valid replay first
+    with torch.gaudi.forbid_sync():
+        g_oob.replay()
+    torch.testing.assert_close(out_g.cpu(), emb_w.cpu()[[0, 1]])
+    # Mutate index to OOB and replay -> D2H `.cpu()` must raise IndexError!
+    idx_g.copy_(torch.tensor([0, 99], dtype=torch.int64, device=dev))
+    with torch.gaudi.forbid_sync():
+        g_oob.replay()
+    with pytest.raises(IndexError):
+        _ = out_g.cpu()
+    # Recover cleanly: fix index back to valid and replay again -> succeeds with exact values!
+    idx_g.copy_(torch.tensor([3, 5], dtype=torch.int64, device=dev))
+    with torch.gaudi.forbid_sync():
+        g_oob.replay()
+    torch.testing.assert_close(out_g.cpu(), emb_w.cpu()[[3, 5]])
+    g_oob.close()
+
+
+
 
 
 

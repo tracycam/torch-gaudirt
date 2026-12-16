@@ -4,7 +4,7 @@
 #if TORCH_GAUDIRT_WITH_DEVICE
 #include "gaudi_runtime.hpp"
 #else
-#include "gaudirt/ops/ops.hpp"
+#include "gaudirt/c_ops.h"
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #endif
 
@@ -306,8 +306,22 @@ PYBIND11_MODULE(_C, m) {
   m.def("synchronize", [](int dev) {
     const int d = resolve_dev(dev);
     check_sync_allowed("synchronize");
-    py::gil_scoped_release nogil;
-    synchronize_device(d);
+    try {
+      py::gil_scoped_release nogil;
+      synchronize_device(d);
+    } catch (const c10::IndexError& e) {
+      throw py::index_error(e.what());
+    }
+  }, py::arg("device") = -1);
+  m.def("check_device_errors", [](int dev) {
+    const int d = resolve_dev(dev);
+    check_sync_allowed("check_device_errors");
+    try {
+      py::gil_scoped_release nogil;
+      check_device_errors(d);
+    } catch (const c10::IndexError& e) {
+      throw py::index_error(e.what());
+    }
   }, py::arg("device") = -1);
   m.def("_push_forbid_sync", &push_forbid_sync);
   m.def("_pop_forbid_sync", &pop_forbid_sync);
@@ -462,6 +476,7 @@ PYBIND11_MODULE(_C, m) {
   }, py::arg("device"));
   m.def("init_device", [](int) { throw_no_device("init_device"); }, py::arg("device") = -1);
   m.def("synchronize", [](int) { host_check_sync_allowed("synchronize"); }, py::arg("device") = -1);
+  m.def("check_device_errors", [](int) { host_check_sync_allowed("check_device_errors"); }, py::arg("device") = -1);
   m.def("_push_forbid_sync", []() { ++g_host_forbid_sync_depth; });
   m.def("_pop_forbid_sync", []() { if (g_host_forbid_sync_depth > 0) --g_host_forbid_sync_depth; });
   m.def("is_sync_forbidden", []() -> bool { return g_host_forbid_sync_depth > 0; });
@@ -512,7 +527,7 @@ PYBIND11_MODULE(_C, m) {
     if (sram_cap.has_value() && *sram_cap < 0) {
       throw std::invalid_argument("moe_plan: sram_capacity_bytes must be >= 0 or None");
     }
-    gaudirt::ops::MoeConfig cfg{};
+    grt_moe_config_t cfg{};
     cfg.num_tokens = static_cast<uint32_t>(num_tokens);
     cfg.hidden_dim = static_cast<uint32_t>(hidden_dim);
     cfg.inter_dim = static_cast<uint32_t>(inter_dim);
@@ -521,38 +536,47 @@ PYBIND11_MODULE(_C, m) {
     cfg.local_begin = static_cast<uint32_t>(local_begin);
     cfg.local_experts = static_cast<uint32_t>(local_experts);
     const std::string qk = lower_str(quant_mode);
-    cfg.quant_mode = (qk == "mxfp4") ? gaudirt::ops::MoeQuantMode::MXFP4
+    cfg.quant_mode = (qk == "mxfp4") ? GRT_MOE_QUANT_MXFP4
                                      : ((qk == "bf16" || qk == "bfloat16")
-                                            ? gaudirt::ops::MoeQuantMode::BF16
-                                            : gaudirt::ops::MoeQuantMode::BlockFP8_128);
+                                            ? GRT_MOE_QUANT_BF16
+                                            : GRT_MOE_QUANT_BLOCKFP8_128);
     const std::string sk = lower_str(scoring_mode);
-    cfg.scoring_mode = (sk == "sigmoid") ? gaudirt::ops::MoeScoringMode::Sigmoid
+    cfg.scoring_mode = (sk == "sigmoid") ? GRT_MOE_SCORE_SIGMOID
                                          : ((sk == "sqrt_softplus" || sk == "sqrtsoftplus")
-                                                ? gaudirt::ops::MoeScoringMode::SqrtSoftplus
-                                                : gaudirt::ops::MoeScoringMode::Softmax);
+                                                ? GRT_MOE_SCORE_SQRT_SOFTPLUS
+                                                : GRT_MOE_SCORE_SOFTMAX);
     const std::string ak = lower_str(act_mode);
-    cfg.act_mode = (ak == "silu_oai") ? gaudirt::ops::MoeActMode::SiLU_OAI
-                                      : ((ak == "gelu_tanh") ? gaudirt::ops::MoeActMode::GeLU_Tanh
-                                                             : gaudirt::ops::MoeActMode::SiLU);
+    cfg.act_mode = (ak == "silu_oai") ? GRT_MOE_ACT_SILU_OAI
+                                      : ((ak == "gelu_tanh") ? GRT_MOE_ACT_GELU_TANH
+                                                             : GRT_MOE_ACT_SILU);
     const std::string ek = lower_str(exec_mode);
     cfg.exec_mode = (ek == "vpu" || ek == "vpu_streaming")
-                        ? gaudirt::ops::MoeExecMode::VpuStreaming
+                        ? GRT_MOE_EXEC_VPU_STREAMING
                         : ((ek == "hybrid_mme" || ek == "mme")
-                               ? gaudirt::ops::MoeExecMode::HybridMme
-                               : gaudirt::ops::MoeExecMode::Auto);
+                               ? GRT_MOE_EXEC_HYBRID_MME
+                               : GRT_MOE_EXEC_AUTO);
     cfg.mme_capacity = static_cast<uint32_t>(mme_capacity);
-    cfg.renormalize = renormalize;
+    cfg.renormalize = renormalize ? 1u : 0u;
     cfg.routed_scale = static_cast<float>(routed_scale);
     cfg.clamp_limit = static_cast<float>(clamp_limit);
+    cfg.out_dtype = GRT_DTYPE_BF16;
     const size_t cap = sram_cap.has_value()
                            ? static_cast<size_t>(*sram_cap)
                            : (48ull * 1024ull * 1024ull);
-    const auto plan = gaudirt::ops::MoePlan::plan(cfg, cap);
+    grt_moe_plan_info_t plan{};
+    const int32_t rc = grt_moe_plan_compute(&cfg, cap, &plan);
+    if (rc != GRT_OK) {
+      const char* msg = grt_last_error();
+      if (rc == GRT_ERR_INVALID_ARG) {
+        throw std::invalid_argument(msg && msg[0] ? msg : "grt_moe_plan_compute: invalid arg");
+      }
+      throw std::runtime_error(msg && msg[0] ? msg : "grt_moe_plan_compute failed");
+    }
     py::dict d;
-    d["resolved_mode"] = (plan.resolved_mode == gaudirt::ops::MoeExecMode::HybridMme)
+    d["resolved_mode"] = (plan.resolved_mode == GRT_MOE_EXEC_HYBRID_MME)
                              ? "hybrid_mme" : "vpu_streaming";
-    d["fits_in_sram"] = plan.fits_in_sram;
-    d["uses_split_sram"] = plan.uses_split_sram;
+    d["fits_in_sram"] = (plan.fits_in_sram != 0u);
+    d["uses_split_sram"] = (plan.uses_split_sram != 0u);
     d["workspace_bytes"] = static_cast<uint64_t>(plan.workspace_bytes);
     d["sram_workspace_bytes"] = static_cast<uint64_t>(plan.sram_workspace_bytes);
     return d;
@@ -694,13 +718,13 @@ PYBIND11_MODULE(_C, m) {
     void* pin_opaque = nullptr;
     grt_release_fn_t pin_release = nullptr;
     acquire_patch_pin(dev, addr, &pin_opaque, &pin_release);
-    const int32_t rc = grt_graph_set_addr_checked(
-        reinterpret_cast<grt_graph_t*>(g_ptr), p, addr,
+    const int32_t rc = grt_graph_set_addr_checked_ctx(
+        reinterpret_cast<grt_graph_t*>(g_ptr), get_context(dev), p, addr,
         tensor_nbytes(tensor), pin_opaque, pin_release);
     if (rc != GRT_OK && pin_release != nullptr) {
       pin_release(pin_opaque);
     }
-    check_grt(rc, "grt_graph_set_addr_checked");
+    check_grt(rc, "grt_graph_set_addr_checked_ctx");
   });
 
   m.def("graph_set_srf", [](uint64_t g_ptr, std::tuple<uint64_t, uint32_t> slot_tup, uint32_t val) {

@@ -73,7 +73,7 @@ c10d::ReduceOp parse_reduce_op_str(const std::string& s, const char* where) {
 }
 
 // Single-dispatch 24-core 256B-SIMD rank reduction along dim=0 of `gathered [world_size, n] -> out [n]`
-// via `gaudirt::ops::reduce_axis` (zero host loops, zero extra clone/copy for native dtypes).
+// via `grt_op_reduce_axis` (zero host loops, zero extra clone/copy for native dtypes).
 void reduce_ranks_dim0(int dev,
                        const at::Tensor& gathered,
                        at::Tensor& out,
@@ -89,23 +89,23 @@ void reduce_ranks_dim0(int dev,
   TORCH_CHECK(native_dt || upcast_i32 || upcast_f32,
               where, ": unsupported collective reduction dtype ", st);
 
-  gaudirt::ops::ReduceAxisOp op = gaudirt::ops::ReduceAxisOp::Sum;
+  uint32_t op = GRT_REDUCE_SUM;
   bool post_int_div = false;
   if (red_op == c10d::ReduceOp::SUM) {
-    op = gaudirt::ops::ReduceAxisOp::Sum;
+    op = GRT_REDUCE_SUM;
   } else if (red_op == c10d::ReduceOp::AVG) {
     if (is_float) {
-      op = gaudirt::ops::ReduceAxisOp::Mean;
+      op = GRT_REDUCE_MEAN;
     } else {
-      op = gaudirt::ops::ReduceAxisOp::Sum;
+      op = GRT_REDUCE_SUM;
       post_int_div = true;
     }
   } else if (red_op == c10d::ReduceOp::MIN) {
-    op = gaudirt::ops::ReduceAxisOp::Min;
+    op = GRT_REDUCE_MIN;
   } else if (red_op == c10d::ReduceOp::MAX) {
-    op = gaudirt::ops::ReduceAxisOp::Max;
+    op = GRT_REDUCE_MAX;
   } else if (red_op == c10d::ReduceOp::PRODUCT) {
-    op = gaudirt::ops::ReduceAxisOp::Prod;
+    op = GRT_REDUCE_PROD;
   } else {
     TORCH_CHECK(false, where, ": unsupported ReduceOp");
   }
