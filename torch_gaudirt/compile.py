@@ -631,18 +631,69 @@ def _safe_dce(gm: fx.GraphModule) -> None:
                 changed = True
 
 
+def _is_provably_fresh_storage_node(node: fx.Node) -> bool:
+    """Return True ONLY when `node` is provably non-mutating AND allocates independent fresh storage.
+
+    Sound-by-default alias rule: any node for which fresh storage is NOT proven (including
+    `getattr(y, "T")`, `getattr(y, "real")`, `operator.getitem`, views, `split`/`unbind`,
+    `to(copy=False)`, `contiguous()`, and unknown callables) is conservatively assumed to
+    alias its tensor arguments.
+    """
+    if node.op in ("placeholder", "get_attr", "output"):
+        return True
+    if _is_mutating_node(node):
+        return False
+    if node.op == "call_module":
+        return str(node.target).startswith("_gaudi_codegen_")
+    if node.op == "call_function":
+        if node.target in (torch.clone, torch.ops.aten.clone.default, torch.ops.aten._to_copy.default):
+            return True
+        if _to_copy_flag(node) is True:
+            return True
+        # PyTorch OpOverload with explicit schema: trust empty return alias_info.
+        schema_aliases = _schema_aliasing_arg_nodes(node)
+        if schema_aliases is not None:
+            return len(schema_aliases) == 0
+        # Pure value-producing math/reduction ops recognized by our codegen frontend.
+        op_name, _, _ = _resolve_method_or_func(node)
+        if op_name:
+            return True
+        return False
+    if node.op == "call_method":
+        if node.target == "clone" or _to_copy_flag(node) is True:
+            return True
+        op_name = _CANON_OP_ALIAS.get(str(node.target), str(node.target))
+        if op_name in _UNARY_OPS or op_name in _BINARY_OPS or op_name in (
+            "gelu",
+            "softplus",
+            "pow",
+            "clamp",
+            "clip",
+            "where",
+            "sum",
+            "mean",
+            "amax",
+            "amin",
+            "softmax",
+        ):
+            return True
+        return False
+    return False
+
+
 class _EffectAnalysis:
-    """Unified alias-equivalence, write-effect, and output-escape analysis over an FX graph.
+    """Sound-by-default alias-equivalence, write-effect, and output-escape analysis over an FX graph.
 
     Tracks storage alias equivalence classes via Union-Find:
-      - View ops, conditional-copy ops (`contiguous()`, `to(copy=False)`), and in-place / `out=`
-        return values alias their target operand's equivalence class.
-      - Any mutating op (`*_`, `out=`, `inplace=True`, `schema.is_mutable`, unknown `call_module`)
-        marks the equivalence class(es) of its written target(s) as mutated and records the
-        mutating node for exact RAW/WAR placement checks.
-      - Every tensor returned by the graph `output` node marks its entire alias equivalence class
-        as escaped, preventing fresh-storage allocations from silently aliasing callers' inputs
-        or other escaped outputs.
+      - Only ops provably allocating fresh storage (verified via PyTorch OpOverload schema
+        empty return `alias_info`, `clone()`, forced-copy `to()`, or pure value-producing
+        math/codegen ops) start a new equivalence class.
+      - Every other op (`getattr` properties like `.T`/`.real`, `getitem`, views, `split`,
+        `contiguous`, `to(copy=False)`, in-place/`out=` ops, unknown callables) unions its
+        output with its schema-aliased or all tensor input arguments.
+      - Any mutating op marks the equivalence class(es) of its written target(s) as mutated
+        and records the mutating node for exact RAW/WAR placement checks.
+      - Every tensor returned by `output` marks its entire equivalence class as escaped.
     """
 
     def __init__(self, gm: fx.GraphModule) -> None:
@@ -655,19 +706,19 @@ class _EffectAnalysis:
         for node in gm.graph.nodes:
             self._parent[node] = node
 
-        # 1. Build alias equivalence classes in topological order.
+        # 1. Build sound-by-default alias equivalence classes in topological order.
         for node in gm.graph.nodes:
+            if node.op in ("placeholder", "get_attr", "output"):
+                continue
             schema_aliases = _schema_aliasing_arg_nodes(node)
             if schema_aliases is not None:
                 for a in schema_aliases:
                     self.union(node, a)
-                if _is_mutating_node(node):
+                if _is_mutating_node(node) and (_has_out_kwarg(node) or _is_inplace_kwarg(node)):
                     for w in _written_arg_nodes(node):
-                        if _has_out_kwarg(node) or _is_inplace_kwarg(node):
-                            self.union(node, w)
-            elif _is_view_node(node) or _is_maybe_aliasing_copy_op(node):
-                if node.args and isinstance(node.args[0], fx.Node):
-                    self.union(node, node.args[0])
+                        self.union(node, w)
+            elif _is_provably_fresh_storage_node(node):
+                continue
             elif _is_mutating_node(node):
                 written = _written_arg_nodes(node)
                 if _has_out_kwarg(node):
@@ -684,7 +735,10 @@ class _EffectAnalysis:
                 else:
                     for arg in _collect_tensor_args(node):
                         self.union(node, arg)
-            elif node.op == "call_module" and not str(node.target).startswith("_gaudi_codegen_"):
+            else:
+                # Non-fresh, non-schema op (e.g. `getattr(y, "T")`, `y.real`, `y[0]`,
+                # views, `split`/`chunk`/`unbind`, `to(copy=False)`, unknown callables):
+                # conservatively union output with all tensor arguments.
                 for arg in _collect_tensor_args(node):
                     self.union(node, arg)
 

@@ -561,3 +561,52 @@ def test_positional_copy_inplace_and_ieee754_signed_zero():
         assert torch.all(torch.isposinf(got_nz)), f"expected +inf, got {got_nz}"
 
 
+def test_sound_by_default_alias_properties_and_indexing():
+    """Verify getattr properties (.T, .real), getitem, and split preserve clone() isolation."""
+    dev = _need_device()
+
+    def fn_prop_T(x):
+        y = x.clone()
+        y.T.add_(2.0)
+        return y - x
+
+    def fn_getitem(x):
+        y = x.clone()
+        y[0].add_(5.0)
+        return y - x
+
+    def fn_split(x):
+        y = x.clone()
+        parts = torch.split(y, 2, dim=0)
+        parts[0].add_(3.0)
+        return y - x
+
+    for target_dev in ("cpu", dev):
+        for fn, shape in (
+            (fn_prop_T, (4, 3) if target_dev == "cpu" else (1, 6)),
+            (fn_getitem, (4, 3)),
+            (fn_split, (4, 3)),
+        ):
+            torch._dynamo.reset()
+            cfn = torch.compile(fn, backend="gaudi", fullgraph=True)
+            x0 = torch.arange(shape[0] * shape[1], dtype=torch.float32).reshape(shape)
+            x = x0.clone().to(target_dev)
+            ref = fn(x0.clone())
+            torch.testing.assert_close(cfn(x).cpu(), ref)
+            torch.testing.assert_close(x.cpu(), x0)
+
+    # Complex `.real` property mutation on CPU (sound-by-default getattr aliasing)
+    def fn_real(x):
+        y = x.clone()
+        y.real.add_(2.0)
+        return y - x
+
+    torch._dynamo.reset()
+    c_real = torch.compile(fn_real, backend="gaudi", fullgraph=True)
+    xc0 = torch.tensor([1.0 + 2.0j, 3.0 + 4.0j], dtype=torch.complex64)
+    xc = xc0.clone()
+    torch.testing.assert_close(c_real(xc), torch.tensor([2.0 + 0.0j, 2.0 + 0.0j], dtype=torch.complex64))
+    torch.testing.assert_close(xc, xc0)
+
+
+
