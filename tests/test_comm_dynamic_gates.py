@@ -547,6 +547,55 @@ def _worker_dynamic_comm_gate(rank: int, mods: List[int], port: int) -> None:
     assert torch.equal(pf_y_grp.cpu(), pf_y_ref.cpu()), "Graph AR||SRAM-prefetch GEMM mismatch"
     g_pf.close()
 
+    # 9. D3: Standard PyTorch c10d P2P send/recv & coalesced batch_isend_irecv
+    #    (bidirectional multi-dtype uint8/bf16/fp32/int64, large >2 MiB multi-WQE,
+    #     zero-len, self-copy, independent hardware is_completed(), zero host sync!)
+    peer = 1 - rank
+    # 9a. Standalone dist.send / dist.recv (rank 0 -> rank 1, then rank 1 -> rank 0)
+    p2p_s0 = _make_pattern(rank, 4096, torch.bfloat16, salt=101).to(dev)
+    p2p_r0 = torch.zeros((4096,), dtype=torch.bfloat16, device=dev)
+    if rank == 0:
+        dist.send(p2p_s0, dst=1)
+        dist.recv(p2p_r0, src=1)
+    else:
+        dist.recv(p2p_r0, src=0)
+        dist.send(p2p_s0, dst=0)
+    torch.gaudi.synchronize(mod_id)
+    assert torch.equal(p2p_r0.cpu(), _make_pattern(peer, 4096, torch.bfloat16, salt=101))
+
+    # 9b. Coalesced dist.batch_isend_irecv: bidirectional multi-dtype (including uint8
+    #     MXFP4 weight-like 3 MiB buffers + zero-len + self-copy) under forbid_sync()
+    u8_n = 3 * 1024 * 1024 + 333  # > 2 MiB WQE + unaligned tail
+    s_u8 = (torch.arange(u8_n, dtype=torch.int64) * (rank + 3) + 17).remainder(251).to(torch.uint8).to(dev)
+    r_u8 = torch.zeros((u8_n,), dtype=torch.uint8, device=dev)
+    exp_u8 = (torch.arange(u8_n, dtype=torch.int64) * (peer + 3) + 17).remainder(251).to(torch.uint8)
+    s_i64 = _make_pattern(rank, 1024, torch.int64, salt=202).to(dev)
+    r_i64 = torch.zeros((1024,), dtype=torch.int64, device=dev)
+    s_z = torch.empty((0,), dtype=torch.float32, device=dev)
+    r_z = torch.empty((0,), dtype=torch.float32, device=dev)
+    self_src = _make_pattern(rank, 512, torch.float32, salt=303).to(dev)
+    self_dst = torch.zeros((512,), dtype=torch.float32, device=dev)
+
+    ops = [
+        dist.P2POp(dist.isend, s_u8, peer),
+        dist.P2POp(dist.irecv, r_u8, peer),
+        dist.P2POp(dist.isend, s_i64, peer),
+        dist.P2POp(dist.irecv, r_i64, peer),
+        dist.P2POp(dist.isend, s_z, peer),
+        dist.P2POp(dist.irecv, r_z, peer),
+        dist.P2POp(dist.isend, self_src, rank),
+        dist.P2POp(dist.irecv, self_dst, rank),
+    ]
+    with torch.gaudi.forbid_sync():
+        reqs = dist.batch_isend_irecv(ops)
+        for req in reqs:
+            req.wait()
+    torch.gaudi.synchronize(mod_id)
+    assert all(req.is_completed() for req in reqs)
+    assert torch.equal(r_u8.cpu(), exp_u8), "batch_isend_irecv uint8 3 MiB mismatch"
+    assert torch.equal(r_i64.cpu(), _make_pattern(peer, 1024, torch.int64, salt=202))
+    assert torch.equal(self_dst.cpu(), _make_pattern(rank, 512, torch.float32, salt=303))
+
     # Clean hardware barrier before process exit (avoids TCPStore teardown race).
     be.all_reduce_bf16(torch.ones(16, dtype=torch.bfloat16, device=dev), None, False)
     torch.gaudi.synchronize(mod_id)

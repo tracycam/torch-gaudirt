@@ -1537,6 +1537,65 @@ class ProcessGroupGaudi final : public c10d::Backend {
         "ProcessGroupGaudi.reduce_scatter_deterministic");
   }
 
+  bool supportsCoalescing() const override { return true; }
+
+  void startCoalescing() override {
+    TORCH_CHECK(!coalescing_, "ProcessGroupGaudi::startCoalescing: nested coalescing not supported");
+    coalescing_ = true;
+    coalesced_p2p_.clear();
+  }
+
+  c10::intrusive_ptr<c10d::Work> endCoalescing() override {
+    TORCH_CHECK(coalescing_, "ProcessGroupGaudi::endCoalescing: not inside coalescing scope");
+    coalescing_ = false;
+    std::vector<PendingP2pOp> ops = std::move(coalesced_p2p_);
+    coalesced_p2p_.clear();
+    if (ops.empty()) {
+      grt_context_t* ctx = get_context(state_->device_idx);
+      const bool capturing = (grt_context_is_capturing(ctx) == 1);
+      return make_work(ctx, capturing, {}, c10d::OpType::COALESCED);
+    }
+    return execute_p2p_batch(std::move(ops), c10d::OpType::COALESCED);
+  }
+
+  c10::intrusive_ptr<c10d::Work> send(
+      std::vector<at::Tensor>& tensors,
+      int dstRank,
+      int /*tag*/) override {
+    const char* where = "ProcessGroupGaudi::send";
+    TORCH_CHECK(tensors.size() == 1, where, ": single tensor required");
+    TORCH_CHECK(dstRank >= 0 && dstRank < size_, where, ": dstRank out of range");
+    require_gaudi_device(tensors[0], where, state_->device_idx);
+    at::Tensor t = tensors[0].is_contiguous() ? tensors[0] : tensors[0].contiguous();
+    if (coalescing_) {
+      coalesced_p2p_.push_back(PendingP2pOp{/*is_recv=*/false, dstRank, std::move(t)});
+      return c10::make_intrusive<GaudiWork>(nullptr, std::vector<at::Tensor>{},
+                                            rank_, c10d::OpType::SEND);
+    }
+    std::vector<PendingP2pOp> ops;
+    ops.push_back(PendingP2pOp{/*is_recv=*/false, dstRank, std::move(t)});
+    return execute_p2p_batch(std::move(ops), c10d::OpType::SEND);
+  }
+
+  c10::intrusive_ptr<c10d::Work> recv(
+      std::vector<at::Tensor>& tensors,
+      int srcRank,
+      int /*tag*/) override {
+    const char* where = "ProcessGroupGaudi::recv";
+    TORCH_CHECK(tensors.size() == 1, where, ": single tensor required");
+    TORCH_CHECK(srcRank >= 0 && srcRank < size_, where, ": srcRank out of range");
+    require_gaudi_device(tensors[0], where, state_->device_idx);
+    TORCH_CHECK(tensors[0].is_contiguous(), where, ": contiguous output tensor required");
+    if (coalescing_) {
+      coalesced_p2p_.push_back(PendingP2pOp{/*is_recv=*/true, srcRank, tensors[0]});
+      return c10::make_intrusive<GaudiWork>(nullptr, std::vector<at::Tensor>{tensors[0]},
+                                            rank_, c10d::OpType::RECV);
+    }
+    std::vector<PendingP2pOp> ops;
+    ops.push_back(PendingP2pOp{/*is_recv=*/true, srcRank, tensors[0]});
+    return execute_p2p_batch(std::move(ops), c10d::OpType::RECV);
+  }
+
   c10::intrusive_ptr<c10d::Work> barrier(
       const c10d::BarrierOptions& /*opts*/ = c10d::BarrierOptions()) override {
     synchronize_device(state_->device_idx);
@@ -1584,8 +1643,84 @@ class ProcessGroupGaudi final : public c10d::Backend {
         std::move(keep_tensors));
   }
 
+  struct PendingP2pOp {
+    bool is_recv = false;
+    int peer = 0;
+    at::Tensor tensor;
+  };
+
+  c10::intrusive_ptr<c10d::Work> execute_p2p_batch(std::vector<PendingP2pOp> ops,
+                                                   c10d::OpType op_type) {
+    const char* where = "ProcessGroupGaudi::p2p";
+    grt_context_t* ctx = get_context(state_->device_idx);
+    const bool capturing = (grt_context_is_capturing(ctx) == 1);
+    TORCH_CHECK(!capturing, where, ": P2P send/recv is not supported during graph capture");
+    if (size_ < 2) {
+      std::vector<at::Tensor> self_sends;
+      std::vector<at::Tensor> self_recvs;
+      for (const auto& op : ops) {
+        TORCH_CHECK(op.peer == 0, where, ": peer out of range for world_size=1");
+        if (op.is_recv) {
+          self_recvs.push_back(op.tensor);
+        } else {
+          self_sends.push_back(op.tensor);
+        }
+      }
+      TORCH_CHECK(self_sends.size() == self_recvs.size(),
+                  where, ": unmatched self-send/self-recv count");
+      for (size_t i = 0; i < self_sends.size(); ++i) {
+        const size_t sb = tensor_nbytes(self_sends[i]);
+        const size_t rb = tensor_nbytes(self_recvs[i]);
+        TORCH_CHECK(sb == rb, where, ": self-copy byte size mismatch");
+        if (sb > 0 && self_sends[i].data_ptr() != self_recvs[i].data_ptr()) {
+          self_recvs[i].view(at::kByte).copy_(self_sends[i].view(at::kByte));
+        }
+      }
+      return make_work(ctx, /*capturing=*/false, self_recvs, op_type);
+    }
+
+    grt_comm_t* comm = require_comm();
+    std::vector<grt_p2p_op_t> grt_ops;
+    std::vector<at::Tensor> outputs;
+    std::vector<at::Tensor> keep;
+    grt_ops.reserve(ops.size());
+    keep.reserve(ops.size());
+    uint64_t tx_bytes = 0ull;
+    for (const auto& op : ops) {
+      const size_t nb = tensor_nbytes(op.tensor);
+      grt_addr_t addr{};
+      if (nb > 0u) {
+        addr = resolve_tensor_addr(state_->device_idx, op.tensor);
+        pin_or_defer_addr(state_->device_idx, /*capturing=*/false,
+                          /*on_comm_stream=*/(op.peer != rank_), addr);
+      }
+      grt_ops.push_back(grt_p2p_op_t{
+          op.is_recv ? 1u : 0u,
+          static_cast<uint32_t>(op.peer),
+          addr,
+          nb,
+      });
+      if (op.is_recv) {
+        outputs.push_back(op.tensor);
+      } else {
+        tx_bytes += nb;
+      }
+      keep.push_back(op.tensor);
+    }
+    ScopedProfScope prof_guard(ctx, "comm::p2p_batch", GRT_PROF_COMM, 0u, 0u, tx_bytes);
+    grt_event_t* ev_join = nullptr;
+    check_grt(grt_comm_p2p_batch_async(comm, ctx, grt_ops.data(), grt_ops.size(), &ev_join), where);
+    if (ev_join != nullptr) {
+      return make_work_from_join(ev_join, /*capturing=*/false, std::move(outputs),
+                                 std::move(keep), op_type);
+    }
+    return make_work(ctx, /*capturing=*/false, std::move(outputs), op_type, std::move(keep));
+  }
+
   std::shared_ptr<PgCommState> state_;
   std::shared_ptr<GaudiCommAllocator> mem_allocator_;
+  bool coalescing_ = false;
+  std::vector<PendingP2pOp> coalesced_p2p_;
 };
 
 }  // namespace
