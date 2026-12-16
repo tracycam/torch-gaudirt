@@ -436,3 +436,42 @@ def test_compiled_fusion_silicon_speedup_abba():
     speedup = eager_us / max(comp_us, 1e-6)
     print(f"[ABBA Resid+RMSNorm 1024x5120 BF16] eager={eager_us:.1f}us compiled={comp_us:.1f}us speedup={speedup:.2f}x")
     assert speedup >= 2.0, f"expected >=2.0x speedup from fused VLIW RowReduce, got {speedup:.2f}x"
+
+
+def test_detach_preserves_metadata_isolation():
+    """Verify compiled detach()/alias() never aliases metadata on escaping or mutated wrappers."""
+    dev = _need_device()
+
+    def escaped_detach(x):
+        return x.detach()
+
+    def mutated_detach(x):
+        y = x.detach()
+        y.transpose_(0, 1)
+        return y.contiguous()
+
+    def pure_detach_compute(x):
+        return x.detach() + 1.0
+
+    for target_dev in ("cpu", dev):
+        torch._dynamo.reset()
+        c_esc = torch.compile(escaped_detach, backend="gaudi", fullgraph=True)
+        x = torch.arange(6, dtype=torch.float32).reshape(2, 3).to(target_dev)
+        y = c_esc(x)
+        assert y is not x, f"compiled detach() must return distinct wrapper on {target_dev}"
+        y.transpose_(0, 1)
+        assert tuple(x.shape) == (2, 3), f"detach().transpose_() mutated input shape on {target_dev}"
+        assert tuple(y.shape) == (3, 2)
+
+        torch._dynamo.reset()
+        c_mut = torch.compile(mutated_detach, backend="gaudi", fullgraph=True)
+        x2 = torch.arange(6, dtype=torch.float32).reshape(2, 3).to(target_dev)
+        y2 = c_mut(x2)
+        assert tuple(x2.shape) == (2, 3), f"in-graph detach().transpose_() mutated input on {target_dev}"
+        assert tuple(y2.shape) == (3, 2)
+
+    # Non-escaping pure consumer still folds detach and produces exact output.
+    torch._dynamo.reset()
+    c_pure = torch.compile(pure_detach_compute, backend="gaudi", fullgraph=True)
+    xp = torch.arange(6, dtype=torch.float32).reshape(2, 3).to(dev)
+    torch.testing.assert_close(c_pure(xp).cpu(), xp.cpu() + 1.0)

@@ -503,8 +503,9 @@ class _EffectAnalysis:
     def mutations_of(self, node: fx.Node) -> List[fx.Node]:
         return self._mutations_by_root.get(self.find(node), [])
 
-    def can_fold_fresh_storage(self, node: fx.Node, src: fx.Node) -> bool:
-        """True iff replacing fresh-storage `node` with `src` cannot expose a new alias."""
+    def can_fold_distinct_wrapper(self, node: fx.Node, src: fx.Node) -> bool:
+        """True iff replacing a distinct-TensorImpl alias op (`detach`/`alias`) with `src`
+        cannot change object identity or metadata mutation semantics (e.g. `y.transpose_(0, 1)`)."""
         if _is_mutating_node(node):
             return False
         if self.is_mutated(src) or self.is_mutated(node):
@@ -512,6 +513,10 @@ class _EffectAnalysis:
         if self.is_escaped_output(node):
             return False
         return True
+
+    def can_fold_fresh_storage(self, node: fx.Node, src: fx.Node) -> bool:
+        """True iff replacing fresh-storage `node` with `src` cannot expose a new alias."""
+        return self.can_fold_distinct_wrapper(node, src)
 
 
 # ---------------------------------------------------------------------------
@@ -561,7 +566,9 @@ def _canonicalize_and_dce(gm: fx.GraphModule) -> int:
         replacement: Optional[fx.Node] = None
         is_fresh_fold = False
 
-        # 1. detach / alias -> identity in inference (alias-preserving)
+        # 1. detach / alias -> return distinct TensorImpl wrappers sharing storage; only fold
+        #    when non-escaping, non-mutated (preserving metadata isolation like `y.transpose_()`),
+        #    and not requiring grad.
         if (node.op == "call_method" and node.target in ("detach", "alias")) or (
             node.op == "call_function"
             and node.target
@@ -574,7 +581,10 @@ def _canonicalize_and_dce(gm: fx.GraphModule) -> int:
             if node.args and isinstance(node.args[0], fx.Node):
                 src = node.args[0]
                 src_v = _node_val(src)
-                if not getattr(src_v, "requires_grad", False):
+                if (
+                    not getattr(src_v, "requires_grad", False)
+                    and effects.can_fold_distinct_wrapper(node, src)
+                ):
                     replacement = src
 
         # 2. contiguous() on an already-contiguous tensor (alias-preserving in PyTorch)
