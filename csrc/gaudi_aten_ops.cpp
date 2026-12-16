@@ -1173,6 +1173,19 @@ at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st)
       track_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
       return out;
     }
+    if (is_float_codegen_dtype(dst_st)) {
+      // Exact IEEE-754 RNE full 64-bit signed int64 -> float32 (0-LUT 256B-SIMD).
+      TORCH_CHECK(src.numel() <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+                  "gaudi::_to_copy(i64->float): numel exceeds INT32_MAX");
+      at::Tensor f32 = at::empty(src.sizes(), src.options().dtype(at::kFloat));
+      const uint32_t n = static_cast<uint32_t>(src.numel());
+      ScopedContext ctx(dev);
+      const grt_addr_t sa = resolve_tensor_addr(dev, src);
+      const grt_addr_t oa = resolve_tensor_addr(dev, f32);
+      check_grt(grt_op_i64_to_f32(ctx, sa, oa, n), "grt_op_i64_to_f32");
+      track_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(f32)}});
+      return (dst_st == at::kFloat) ? f32 : gaudi_cast_same_device(f32, dst_st);
+    }
     return gaudi_cast_same_device(cast_i64_to_i32_device(src), dst_st);
   }
   if (dst_st == at::kLong) {

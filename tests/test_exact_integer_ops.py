@@ -192,3 +192,40 @@ def test_i32_i64_capture_replay_and_unaligned_slice() -> None:
     ref32 = (x32.cpu() * 3 + 16777217) // 2
     _assert_exact(out32, ref32, "i32_graph_replay")
     _assert_exact(out64, torch.full((4,), (1 << 50) + 77, dtype=torch.int64), "i64_graph_fill_replay")
+
+
+def test_i64_to_float_ieee754_bit_exact() -> None:
+    """Verify full 64-bit signed int64 -> float32/bf16/fp16 bit-exact IEEE-754 RNE parity."""
+    dev = _gaudi_dev()
+    edge_vals = [
+        0, 1, -1, 2, -2,
+        (1 << 24) - 1, 1 << 24, (1 << 24) + 1, (1 << 24) + 2, (1 << 24) + 3,
+        -((1 << 24) + 1), -((1 << 24) + 3),
+        (1 << 31) - 1, 1 << 31, (1 << 31) + 1, -(1 << 31), -(1 << 31) - 1,
+        0xD0E266A9, 0xFEE4F8FF, 0xFFFFFFFF,  # unsigned 32-bit Philox words > INT32_MAX
+        (1 << 32) - 1, 1 << 32, (1 << 32) + 1,
+        (1 << 32) + 255, (1 << 32) + 256, (1 << 32) + 257,  # tie-to-even (even LSB)
+        (1 << 32) + 767, (1 << 32) + 768, (1 << 32) + 769,  # tie-to-even (odd LSB)
+        -((1 << 32) + 256), -((1 << 32) + 257), -((1 << 32) + 768),
+        (1 << 40) + (1 << 16), (1 << 40) + (1 << 16) + 1,
+        (1 << 53) - 1, 1 << 53, (1 << 53) + 1,
+        (1 << 62) - 1, 1 << 62, -(1 << 62),
+        (1 << 63) - 1, -(1 << 63),  # INT64_MAX and INT64_MIN
+    ]
+    g = torch.Generator().manual_seed(2026)
+    rand_full = torch.randint(-(1 << 62), 1 << 62, (517,), dtype=torch.int64, generator=g)
+    rand_u32 = torch.randint(0, 1 << 32, (513,), dtype=torch.int64, generator=g)
+    x_cpu = torch.cat([torch.tensor(edge_vals, dtype=torch.int64), rand_full, rand_u32])
+    x_dev = x_cpu.to(dev)
+
+    # Bit-exact FP32 IEEE-754 RNE comparison (comparing raw uint32 bit patterns, incl. +0.0 vs -0.0)
+    got_f32 = x_dev.float().cpu()
+    ref_f32 = x_cpu.float()
+    assert torch.equal(got_f32.view(torch.int32), ref_f32.view(torch.int32)), (
+        "int64 -> float32 IEEE-754 bit mismatch"
+    )
+
+    # Also verify BF16 and FP16 paths preserve sign/magnitude above INT32_MAX
+    u32_cpu = torch.tensor([0, 1 << 31, 0xD0E266A9, 0xFFFFFFFF, -(1 << 31) - 5], dtype=torch.int64)
+    assert torch.equal(u32_cpu.to(dev).bfloat16().cpu(), u32_cpu.bfloat16())
+    assert torch.equal(u32_cpu.to(dev).half().cpu(), u32_cpu.half())
