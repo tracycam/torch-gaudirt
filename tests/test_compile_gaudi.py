@@ -78,6 +78,133 @@ def test_clone_elimination_respects_mutation_safety():
     torch.testing.assert_close(x_test, torch.tensor([1.0, 2.0, 3.0]))
 
 
+def test_identity_folding_respects_mutation_and_escape_safety():
+    # Audit P0-1: `y = x + 0; y.add_(...)` MUST NOT alias `x` or corrupt `x`.
+    def id_mutate_y(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        y = x + 0.0
+        y.add_(5.0)
+        return x, y
+
+    def id_mutate_view(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        y = x * 1.0
+        v = y.view(-1)
+        v.mul_(3.0)
+        return x, y
+
+    def id_mutate_x(x: torch.Tensor) -> torch.Tensor:
+        y = x - 0.0
+        x.fill_(9.0)
+        return y + 1.0
+
+    def id_escaped_output(x: torch.Tensor) -> torch.Tensor:
+        return x + 0.0
+
+    for fn in (id_mutate_y, id_mutate_view):
+        torch._dynamo.reset()
+        cf = torch.compile(fn, backend="gaudi")
+        x_ref = torch.tensor([1.0, 2.0, 3.0])
+        x_tst = x_ref.clone()
+        r0, r1 = fn(x_ref)
+        t0, t1 = cf(x_tst)
+        torch.testing.assert_close(t0, r0)
+        torch.testing.assert_close(t1, r1)
+        torch.testing.assert_close(x_tst, torch.tensor([1.0, 2.0, 3.0]))
+
+    torch._dynamo.reset()
+    cf_mx = torch.compile(id_mutate_x, backend="gaudi")
+    xr = torch.tensor([1.0, 2.0, 3.0])
+    xt = xr.clone()
+    torch.testing.assert_close(cf_mx(xt), id_mutate_x(xr))
+    torch.testing.assert_close(xt, xr)
+
+    # Caller mutating the returned fresh tensor from `x + 0.0` must not corrupt `x`.
+    torch._dynamo.reset()
+    cf_esc = torch.compile(id_escaped_output, backend="gaudi")
+    x_orig = torch.tensor([1.0, 2.0, 3.0])
+    y_out = cf_esc(x_orig)
+    y_out.add_(10.0)
+    torch.testing.assert_close(x_orig, torch.tensor([1.0, 2.0, 3.0]))
+    torch.testing.assert_close(y_out, torch.tensor([11.0, 12.0, 13.0]))
+
+
+def test_out_kwarg_mutation_preserved_by_dce_and_alias_analysis():
+    # Audit P0-2: `torch.add(a, b, out=dst)` with unused return value MUST NOT be erased!
+    def out_write_only(a: torch.Tensor, b: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+        torch.add(a, b, out=dst)
+        return dst
+
+    def out_write_no_return(a: torch.Tensor, b: torch.Tensor, dst: torch.Tensor) -> None:
+        torch.add(a, b, out=dst)
+
+    def out_write_into_identity_target(x: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        y = x + 0.0
+        torch.add(x, b, out=y)
+        return x, y
+
+    a = torch.tensor([1.0, 3.0])
+    b = torch.tensor([3.0, 3.0])
+
+    torch._dynamo.reset()
+    cf1 = torch.compile(out_write_only, backend="gaudi")
+    dst1 = torch.tensor([1.0, 3.0])
+    res1 = cf1(a, b, dst1)
+    torch.testing.assert_close(res1, torch.tensor([4.0, 6.0]))
+    torch.testing.assert_close(dst1, torch.tensor([4.0, 6.0]))
+
+    torch._dynamo.reset()
+    cf2 = torch.compile(out_write_no_return, backend="gaudi")
+    dst2 = torch.tensor([1.0, 3.0])
+    cf2(a, b, dst2)
+    torch.testing.assert_close(dst2, torch.tensor([4.0, 6.0]))
+
+    torch._dynamo.reset()
+    cf3 = torch.compile(out_write_into_identity_target, backend="gaudi")
+    x3 = torch.tensor([1.0, 3.0])
+    rx, ry = cf3(x3, b)
+    torch.testing.assert_close(rx, torch.tensor([1.0, 3.0]))
+    torch.testing.assert_close(ry, torch.tensor([4.0, 6.0]))
+
+
+def test_war_hazard_fusion_placement_before_mutation():
+    # Fused cluster reading `x` BEFORE `x.zero_()` must be placed BEFORE `x.zero_()`,
+    # never sunk past `x.zero_()` to `min_out_topo`!
+    dev = _need_device()
+
+    def fn(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        a = x + 1.0
+        b = a * 2.0
+        x.zero_()
+        return b + y
+
+    torch._dynamo.reset()
+    cfn = torch.compile(fn, backend="gaudi")
+
+    x_ref = _randn((8, 64), torch.float32, dev)
+    x_tst = x_ref.clone()
+    y = _randn((8, 64), torch.float32, dev)
+    ref = fn(x_ref, y)
+    out = cfn(x_tst, y)
+    torch.testing.assert_close(out.cpu(), ref.cpu(), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(x_tst.cpu(), torch.zeros_like(x_tst.cpu()))
+
+    # Also verify `out=` and identity-alias safety on real Gaudi device.
+    def dev_out_and_id(a: torch.Tensor, b: torch.Tensor, dst: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        y0 = a + 0.0
+        y0.add_(2.0)
+        torch.add(a, b, out=dst)
+        return a, y0
+
+    torch._dynamo.reset()
+    c_dev = torch.compile(dev_out_and_id, backend="gaudi")
+    a_d = torch.tensor([1.0, 3.0], dtype=torch.float32, device=dev)
+    b_d = torch.tensor([3.0, 3.0], dtype=torch.float32, device=dev)
+    dst_d = torch.tensor([1.0, 3.0], dtype=torch.float32, device=dev)
+    ra, ry0 = c_dev(a_d, b_d, dst_d)
+    torch.testing.assert_close(ra.cpu(), torch.tensor([1.0, 3.0]))
+    torch.testing.assert_close(ry0.cpu(), torch.tensor([3.0, 5.0]))
+    torch.testing.assert_close(dst_d.cpu(), torch.tensor([4.0, 6.0]))
+
+
 def test_pointwise_fusion_and_op_reduction():
     dev = _need_device()
 

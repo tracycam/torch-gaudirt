@@ -93,7 +93,6 @@ _VIEW_FUNCS: Set[Any] = {
     torch.permute,
     torch.narrow,
     torch.select,
-    torch.slice_copy,
     torch.as_strided,
     torch.detach,
     torch.chunk,
@@ -206,12 +205,72 @@ def _is_view_node(node: fx.Node) -> bool:
     return False
 
 
+def _extract_nodes(obj: Any) -> List[fx.Node]:
+    out: List[fx.Node] = []
+
+    def visit(x: Any) -> None:
+        if isinstance(x, fx.Node):
+            out.append(x)
+        elif isinstance(x, (list, tuple)):
+            for item in x:
+                visit(item)
+        elif isinstance(x, dict):
+            for item in x.values():
+                visit(item)
+
+    visit(obj)
+    return out
+
+
+def _collect_tensor_args(node: fx.Node) -> List[fx.Node]:
+    return _extract_nodes(node.args) + _extract_nodes(node.kwargs)
+
+
+def _out_kwarg_nodes(node: fx.Node) -> List[fx.Node]:
+    if "out" not in node.kwargs or node.kwargs["out"] is None:
+        return []
+    return _extract_nodes(node.kwargs["out"])
+
+
+def _has_out_kwarg(node: fx.Node) -> bool:
+    return "out" in node.kwargs and node.kwargs["out"] is not None
+
+
+def _is_inplace_kwarg(node: fx.Node) -> bool:
+    return bool(node.kwargs.get("inplace", False))
+
+
+def _is_maybe_aliasing_copy_op(node: fx.Node) -> bool:
+    """Ops like `contiguous()` or `to(copy=False)` that MAY return `self` without allocating."""
+    if node.op == "call_method" and node.target in (
+        "contiguous",
+        "to",
+        "float",
+        "bfloat16",
+        "half",
+        "bool",
+        "type_as",
+    ):
+        return not bool(node.kwargs.get("copy", False))
+    if node.op == "call_function" and node.target in (
+        torch.ops.aten.contiguous.default,
+        torch.ops.aten.to.dtype,
+        torch.ops.aten.to.device,
+        torch.ops.aten.to.dtype_layout,
+        torch.ops.aten.to.other,
+    ):
+        return not bool(node.kwargs.get("copy", False))
+    return False
+
+
 def _is_mutating_node(node: fx.Node) -> bool:
+    if _has_out_kwarg(node) or _is_inplace_kwarg(node):
+        return True
     if node.op == "call_method":
         name = str(node.target)
         return name.endswith("_") and not (name.startswith("__") and name.endswith("__"))
     if node.op == "call_function":
-        if node.target in (operator.setitem, setattr):
+        if node.target in (operator.setitem, operator.delitem, setattr, delattr):
             return True
         schema = getattr(node.target, "_schema", None)
         if schema is not None:
@@ -221,11 +280,15 @@ def _is_mutating_node(node: fx.Node) -> bool:
             except Exception:
                 pass
         name = getattr(node.target, "__name__", None) or str(node.target)
-        base_name = name.split(".")[-2] if name.count(".") >= 2 else name.split(".")[0]
+        parts = name.split(".")
+        base_name = parts[-2] if len(parts) >= 2 else parts[0]
+        overload = parts[-1] if len(parts) >= 2 else ""
         if (
             name.endswith("_")
             or base_name.endswith("_")
             or name.endswith("_out")
+            or overload == "out"
+            or overload.startswith("out_")
             or "._out" in name
             or "_out." in name
             or "all_reduce" in name
@@ -235,12 +298,50 @@ def _is_mutating_node(node: fx.Node) -> bool:
             or "copy_" in name
             or "index_put" in name
             or "scatter_" in name
+            or "scatter_add" in name
         ):
             return True
     if node.op == "call_module":
         # Unknown nn.Module calls may mutate buffers or issue collectives.
         return not str(node.target).startswith("_gaudi_codegen_")
     return False
+
+
+def _written_arg_nodes(node: fx.Node) -> List[fx.Node]:
+    """Return all FX tensor argument nodes potentially mutated by `node`."""
+    if not _is_mutating_node(node):
+        return []
+    written: List[fx.Node] = []
+    if _has_out_kwarg(node):
+        written.extend(_out_kwarg_nodes(node))
+    if _is_inplace_kwarg(node) and node.args and isinstance(node.args[0], fx.Node):
+        written.append(node.args[0])
+    if node.op == "call_method":
+        if node.args and isinstance(node.args[0], fx.Node):
+            written.append(node.args[0])
+        return written
+    if node.op == "call_function":
+        if node.target is operator.setitem and node.args and isinstance(node.args[0], fx.Node):
+            written.append(node.args[0])
+            return written
+        schema = getattr(node.target, "_schema", None)
+        if schema is not None and not written:
+            try:
+                for idx, arg_spec in enumerate(schema.arguments):
+                    ai = getattr(arg_spec, "alias_info", None)
+                    if ai is not None and getattr(ai, "is_write", False):
+                        if idx < len(node.args):
+                            written.extend(_extract_nodes(node.args[idx]))
+                        elif arg_spec.name in node.kwargs:
+                            written.extend(_extract_nodes(node.kwargs[arg_spec.name]))
+            except Exception:
+                pass
+        if not written:
+            written.extend(_collect_tensor_args(node))
+        return written
+    if node.op == "call_module":
+        return _collect_tensor_args(node)
+    return written
 
 
 def _is_provably_pure_dead_node(node: fx.Node) -> bool:
@@ -250,7 +351,12 @@ def _is_provably_pure_dead_node(node: fx.Node) -> bool:
     if node.op == "call_function":
         if node.target in _VIEW_FUNCS:
             return True
-        if node.target in (torch.clone, torch.ops.aten.clone.default, torch.ops.aten.contiguous.default):
+        if node.target in (
+            torch.clone,
+            torch.ops.aten.clone.default,
+            torch.ops.aten.contiguous.default,
+            torch.ops.aten._to_copy.default,
+        ):
             return True
         op_name, _, _ = _resolve_method_or_func(node)
         return bool(op_name)
@@ -284,7 +390,7 @@ def _is_provably_pure_dead_node(node: fx.Node) -> bool:
 
 
 def _safe_dce(gm: fx.GraphModule) -> None:
-    """Eliminate unused provably-pure nodes without EVER erasing in-place or side-effecting ops."""
+    """Eliminate unused provably-pure nodes without EVER erasing in-place or out= ops."""
     changed = True
     while changed:
         changed = False
@@ -294,66 +400,128 @@ def _safe_dce(gm: fx.GraphModule) -> None:
                 changed = True
 
 
-def _collect_tensor_args(node: fx.Node) -> List[fx.Node]:
-    out: List[fx.Node] = []
+class _EffectAnalysis:
+    """Unified alias-equivalence, write-effect, and output-escape analysis over an FX graph.
 
-    def visit(x: Any) -> None:
-        if isinstance(x, fx.Node):
-            out.append(x)
-        elif isinstance(x, (list, tuple)):
-            for item in x:
-                visit(item)
-        elif isinstance(x, dict):
-            for item in x.values():
-                visit(item)
+    Tracks storage alias equivalence classes via Union-Find:
+      - View ops, conditional-copy ops (`contiguous()`, `to(copy=False)`), and in-place / `out=`
+        return values alias their target operand's equivalence class.
+      - Any mutating op (`*_`, `out=`, `inplace=True`, `schema.is_mutable`, unknown `call_module`)
+        marks the equivalence class(es) of its written target(s) as mutated and records the
+        mutating node for exact RAW/WAR placement checks.
+      - Every tensor returned by the graph `output` node marks its entire alias equivalence class
+        as escaped, preventing fresh-storage allocations from silently aliasing callers' inputs
+        or other escaped outputs.
+    """
 
-    visit(node.args)
-    visit(node.kwargs)
-    return out
+    def __init__(self, gm: fx.GraphModule) -> None:
+        self._parent: Dict[fx.Node, fx.Node] = {}
+        self.mutated_roots: Set[fx.Node] = set()
+        self.output_roots: Set[fx.Node] = set()
+        self.mutating_nodes: List[fx.Node] = []
+        self._mutations_by_root: Dict[fx.Node, List[fx.Node]] = {}
 
-
-def _trace_alias_roots(node: fx.Node) -> Set[fx.Node]:
-    roots: Set[fx.Node] = {node}
-    stack = [node]
-    while stack:
-        cur = stack.pop()
-        if _is_view_node(cur) and cur.args and isinstance(cur.args[0], fx.Node):
-            parent = cur.args[0]
-            if parent not in roots:
-                roots.add(parent)
-                stack.append(parent)
-    return roots
-
-
-def _collect_mutated_and_output_nodes(gm: fx.GraphModule) -> Tuple[Set[fx.Node], Set[fx.Node]]:
-    mutated: Set[fx.Node] = set()
-    outputs: Set[fx.Node] = set()
-    for node in gm.graph.nodes:
-        if node.op == "output":
-            for arg in _collect_tensor_args(node):
-                outputs.add(arg)
-                outputs.update(_trace_alias_roots(arg))
-        elif _is_mutating_node(node):
-            mutated.add(node)
-            for arg in _collect_tensor_args(node):
-                mutated.update(_trace_alias_roots(arg))
-    # Propagate forward through views so any view of a mutated root is also marked.
-    changed = True
-    while changed:
-        changed = False
         for node in gm.graph.nodes:
-            if node not in mutated and _is_view_node(node):
-                if node.args and isinstance(node.args[0], fx.Node) and node.args[0] in mutated:
-                    mutated.add(node)
-                    changed = True
-    return mutated, outputs
+            self._parent[node] = node
+
+        # 1. Build alias equivalence classes in topological order.
+        for node in gm.graph.nodes:
+            if _is_view_node(node) or _is_maybe_aliasing_copy_op(node):
+                if node.args and isinstance(node.args[0], fx.Node):
+                    self.union(node, node.args[0])
+            elif _is_mutating_node(node):
+                written = _written_arg_nodes(node)
+                if _has_out_kwarg(node):
+                    for w in _out_kwarg_nodes(node):
+                        self.union(node, w)
+                elif node.args and isinstance(node.args[0], fx.Node) and (
+                    node.op == "call_method" or _is_inplace_kwarg(node)
+                ):
+                    self.union(node, node.args[0])
+                elif len(written) == 1:
+                    self.union(node, written[0])
+            elif node.op == "call_module" and not str(node.target).startswith("_gaudi_codegen_"):
+                for arg in _collect_tensor_args(node):
+                    self.union(node, arg)
+
+        # 2. Record mutated equivalence classes & per-class mutating nodes, plus escaped outputs.
+        for node in gm.graph.nodes:
+            if node.op == "output":
+                for arg in _collect_tensor_args(node):
+                    self.output_roots.add(self.find(arg))
+            elif _is_mutating_node(node):
+                self.mutating_nodes.append(node)
+                targets = _written_arg_nodes(node)
+                targets.append(node)
+                seen_r: Set[fx.Node] = set()
+                for t in targets:
+                    r = self.find(t)
+                    if r not in seen_r:
+                        seen_r.add(r)
+                        self.mutated_roots.add(r)
+                        self._mutations_by_root.setdefault(r, []).append(node)
+
+    def find(self, x: fx.Node) -> fx.Node:
+        if x not in self._parent:
+            self._parent[x] = x
+            return x
+        root = x
+        while self._parent[root] is not root:
+            root = self._parent[root]
+        cur = x
+        while self._parent[cur] is not root:
+            nxt = self._parent[cur]
+            self._parent[cur] = root
+            cur = nxt
+        return root
+
+    def union(self, a: fx.Node, b: fx.Node) -> fx.Node:
+        ra = self.find(a)
+        rb = self.find(b)
+        if ra is rb:
+            return ra
+        self._parent[ra] = rb
+        if ra in self.mutated_roots:
+            self.mutated_roots.discard(ra)
+            self.mutated_roots.add(rb)
+        if ra in self.output_roots:
+            self.output_roots.discard(ra)
+            self.output_roots.add(rb)
+        if ra in self._mutations_by_root:
+            dst_list = self._mutations_by_root.setdefault(rb, [])
+            for m in self._mutations_by_root.pop(ra):
+                if m not in dst_list:
+                    dst_list.append(m)
+        return rb
+
+    def is_mutated(self, node: fx.Node) -> bool:
+        return self.find(node) in self.mutated_roots
+
+    def is_escaped_output(self, node: fx.Node) -> bool:
+        return self.find(node) in self.output_roots
+
+    def mutations_of(self, node: fx.Node) -> List[fx.Node]:
+        return self._mutations_by_root.get(self.find(node), [])
+
+    def can_fold_fresh_storage(self, node: fx.Node, src: fx.Node) -> bool:
+        """True iff replacing fresh-storage `node` with `src` cannot expose a new alias."""
+        if _is_mutating_node(node):
+            return False
+        if self.is_mutated(src) or self.is_mutated(node):
+            return False
+        if self.is_escaped_output(node):
+            return False
+        return True
 
 
 # ---------------------------------------------------------------------------
 # Pass 1: Canonicalization & mutation-safe dead-copy / no-op elimination
 # ---------------------------------------------------------------------------
 
-def _is_noop_to(node: fx.Node) -> Optional[fx.Node]:
+def _is_noop_to(node: fx.Node) -> Optional[Tuple[fx.Node, bool]]:
+    """Return `(src, is_fresh_alloc)` if `node` is a no-op dtype/device copy/cast."""
+    if _is_mutating_node(node):
+        return None
     if not node.args or not isinstance(node.args[0], fx.Node):
         return None
     src = node.args[0]
@@ -365,8 +533,6 @@ def _is_noop_to(node: fx.Node) -> Optional[fx.Node]:
         return None
     if not _shape_eq(src_val.shape, dst_val.shape):
         return None
-    if bool(node.kwargs.get("copy", False)):
-        return None
     mem_fmt = node.kwargs.get("memory_format", None)
     if mem_fmt is not None and mem_fmt not in (torch.preserve_format, torch.contiguous_format):
         return None
@@ -375,19 +541,27 @@ def _is_noop_to(node: fx.Node) -> Optional[fx.Node]:
             return None
     except Exception:
         return None
-    return src
+    # `aten._to_copy.default` and `to(..., copy=True)` ALWAYS allocate fresh storage.
+    is_fresh_alloc = (
+        (node.op == "call_function" and node.target is torch.ops.aten._to_copy.default)
+        or bool(node.kwargs.get("copy", False))
+    )
+    return (src, is_fresh_alloc)
 
 
 def _canonicalize_and_dce(gm: fx.GraphModule) -> int:
-    mutated, outputs = _collect_mutated_and_output_nodes(gm)
+    effects = _EffectAnalysis(gm)
     eliminated = 0
 
     for node in list(gm.graph.nodes):
         if node.op not in ("call_function", "call_method"):
             continue
+        if _is_mutating_node(node):
+            continue
         replacement: Optional[fx.Node] = None
+        is_fresh_fold = False
 
-        # 1. detach / alias -> identity in inference
+        # 1. detach / alias -> identity in inference (alias-preserving)
         if (node.op == "call_method" and node.target in ("detach", "alias")) or (
             node.op == "call_function"
             and node.target
@@ -398,9 +572,12 @@ def _canonicalize_and_dce(gm: fx.GraphModule) -> int:
             )
         ):
             if node.args and isinstance(node.args[0], fx.Node):
-                replacement = node.args[0]
+                src = node.args[0]
+                src_v = _node_val(src)
+                if not getattr(src_v, "requires_grad", False):
+                    replacement = src
 
-        # 2. contiguous() on an already-contiguous tensor
+        # 2. contiguous() on an already-contiguous tensor (alias-preserving in PyTorch)
         elif (node.op == "call_method" and node.target == "contiguous") or (
             node.op == "call_function" and node.target is torch.ops.aten.contiguous.default
         ):
@@ -427,9 +604,14 @@ def _canonicalize_and_dce(gm: fx.GraphModule) -> int:
             node.op == "call_function"
             and node.target in (torch.ops.aten._to_copy.default, torch.ops.aten.to.dtype)
         ):
-            replacement = _is_noop_to(node)
+            res = _is_noop_to(node)
+            if res is not None:
+                src, is_fresh_alloc = res
+                if not is_fresh_alloc or effects.can_fold_fresh_storage(node, src):
+                    replacement = src
+                    is_fresh_fold = is_fresh_alloc
 
-        # 4. Mutation-safe dead clone() elimination
+        # 4. Mutation- and escape-safe dead clone() elimination (fresh storage)
         elif (node.op == "call_method" and node.target == "clone") or (
             node.op == "call_function"
             and node.target in (torch.clone, torch.ops.aten.clone.default)
@@ -442,69 +624,67 @@ def _canonicalize_and_dce(gm: fx.GraphModule) -> int:
             ):
                 src = node.args[0]
                 src_val = _node_val(src)
-                if (
-                    isinstance(src_val, torch.Tensor)
-                    and src not in mutated
-                    and node not in mutated
-                    and node not in outputs
-                ):
+                if isinstance(src_val, torch.Tensor) and effects.can_fold_fresh_storage(node, src):
                     try:
                         if src_val.is_contiguous():
                             replacement = src
+                            is_fresh_fold = True
                     except Exception:
                         pass
 
-        # 5. Algebraic identity elimination (x + 0, x - 0, x * 1, x / 1)
+        # 5. Algebraic identity elimination (x + 0, x - 0, x * 1, x / 1) — fresh storage!
         elif node.op == "call_function" and node.target in (
             operator.add,
             torch.add,
             torch.ops.aten.add.Tensor,
+            torch.ops.aten.add.Scalar,
             operator.sub,
             torch.sub,
             torch.ops.aten.sub.Tensor,
+            torch.ops.aten.sub.Scalar,
             operator.mul,
             torch.mul,
             torch.ops.aten.mul.Tensor,
+            torch.ops.aten.mul.Scalar,
             operator.truediv,
             torch.div,
             torch.ops.aten.div.Tensor,
+            torch.ops.aten.div.Scalar,
         ):
             if len(node.args) == 2 and not node.kwargs:
                 a0, a1 = node.args
                 out_v = _node_val(node)
+                cand_src: Optional[fx.Node] = None
                 if isinstance(a0, fx.Node) and _is_const_scalar(a1):
-                    v0 = _node_val(a0)
                     c = float(a1)
                     if (
-                        isinstance(v0, torch.Tensor)
-                        and isinstance(out_v, torch.Tensor)
-                        and v0.dtype == out_v.dtype
-                        and _shape_eq(v0.shape, out_v.shape)
+                        node.target
+                        in (
+                            operator.add,
+                            torch.add,
+                            torch.ops.aten.add.Tensor,
+                            torch.ops.aten.add.Scalar,
+                            operator.sub,
+                            torch.sub,
+                            torch.ops.aten.sub.Tensor,
+                            torch.ops.aten.sub.Scalar,
+                        )
+                        and c == 0.0
+                    ) or (
+                        node.target
+                        in (
+                            operator.mul,
+                            torch.mul,
+                            torch.ops.aten.mul.Tensor,
+                            torch.ops.aten.mul.Scalar,
+                            operator.truediv,
+                            torch.div,
+                            torch.ops.aten.div.Tensor,
+                            torch.ops.aten.div.Scalar,
+                        )
+                        and c == 1.0
                     ):
-                        if (
-                            node.target
-                            in (
-                                operator.add,
-                                torch.add,
-                                torch.ops.aten.add.Tensor,
-                                operator.sub,
-                                torch.sub,
-                                torch.ops.aten.sub.Tensor,
-                            )
-                            and c == 0.0
-                        ) or (
-                            node.target
-                            in (
-                                operator.mul,
-                                torch.mul,
-                                torch.ops.aten.mul.Tensor,
-                                operator.truediv,
-                                torch.div,
-                                torch.ops.aten.div.Tensor,
-                            )
-                            and c == 1.0
-                        ):
-                            replacement = a0
+                        cand_src = a0
                 elif (
                     isinstance(a1, fx.Node)
                     and _is_const_scalar(a0)
@@ -513,29 +693,54 @@ def _canonicalize_and_dce(gm: fx.GraphModule) -> int:
                         operator.add,
                         torch.add,
                         torch.ops.aten.add.Tensor,
+                        torch.ops.aten.add.Scalar,
                         operator.mul,
                         torch.mul,
                         torch.ops.aten.mul.Tensor,
+                        torch.ops.aten.mul.Scalar,
                     )
                 ):
-                    v1 = _node_val(a1)
                     c = float(a0)
                     if (
-                        isinstance(v1, torch.Tensor)
-                        and isinstance(out_v, torch.Tensor)
-                        and v1.dtype == out_v.dtype
-                        and _shape_eq(v1.shape, out_v.shape)
+                        node.target
+                        in (
+                            operator.add,
+                            torch.add,
+                            torch.ops.aten.add.Tensor,
+                            torch.ops.aten.add.Scalar,
+                        )
+                        and c == 0.0
+                    ) or (
+                        node.target
+                        in (
+                            operator.mul,
+                            torch.mul,
+                            torch.ops.aten.mul.Tensor,
+                            torch.ops.aten.mul.Scalar,
+                        )
+                        and c == 1.0
                     ):
-                        if (
-                            node.target in (operator.add, torch.add, torch.ops.aten.add.Tensor)
-                            and c == 0.0
-                        ) or (
-                            node.target in (operator.mul, torch.mul, torch.ops.aten.mul.Tensor)
-                            and c == 1.0
-                        ):
-                            replacement = a1
+                        cand_src = a1
+
+                if cand_src is not None and effects.can_fold_fresh_storage(node, cand_src):
+                    v_src = _node_val(cand_src)
+                    if (
+                        isinstance(v_src, torch.Tensor)
+                        and isinstance(out_v, torch.Tensor)
+                        and v_src.dtype == out_v.dtype
+                        and v_src.device == out_v.device
+                        and _shape_eq(v_src.shape, out_v.shape)
+                    ):
+                        try:
+                            if v_src.is_contiguous():
+                                replacement = cand_src
+                                is_fresh_fold = True
+                        except Exception:
+                            pass
 
         if replacement is not None and replacement is not node:
+            if is_fresh_fold:
+                effects.union(node, replacement)
             node.replace_all_uses_with(replacement)
             gm.graph.erase_node(node)
             eliminated += 1
@@ -864,6 +1069,8 @@ def _classify_node(
     prev_specs: Dict[fx.Node, _NodeSpec],
 ) -> Optional[_NodeSpec]:
     if node.op not in ("call_function", "call_method"):
+        return None
+    if _is_mutating_node(node):
         return None
 
     # Special zero-copy SplitPair getitem wrapper (not emitted as a standalone kernel).
@@ -1301,18 +1508,19 @@ def _cluster_io_and_limits(
     specs: Dict[fx.Node, _NodeSpec],
     anchor_shape: Tuple[Any, ...],
     topo: Dict[fx.Node, int],
-    mutated_nodes: Set[fx.Node],
+    effects: _EffectAnalysis,
 ) -> Optional[Tuple[int, int, int, int, int, bool]]:
-    """Validate cluster convexity, placement window, reduce stage depth, and HW tensor/SRF limits.
+    """Validate cluster convexity, RAW/WAR placement window, reduce stage depth, and HW limits.
 
-    Returns (max_in_topo, min_out_topo, n_in, n_out, n_srfs, is_row_reduce) or None if invalid.
+    Returns `(place_lo, place_hi, n_in, n_out, n_srfs, is_row_reduce)` where inserting the
+    fused kernel right before `cur_nodes[place_hi]` (with `place_lo <= place_hi`) strictly
+    preserves all data dependencies AND alias-aware RAW/WAR mutation ordering.
     """
     max_in_topo = -1
     min_out_topo = 1 << 30
-    min_c_topo = 1 << 30
-    max_c_topo = -1
 
     ext_tensor_keys: Set[Tuple[fx.Node, str]] = set()
+    ext_input_read_span: Dict[fx.Node, Tuple[int, int]] = {}  # dep -> (first_read_topo, last_read_topo)
     ext_srf_nodes: Set[fx.Node] = set()
     ext_out_nodes: List[fx.Node] = []
     has_2d_anchor_in = False
@@ -1321,13 +1529,15 @@ def _cluster_io_and_limits(
     node_stage: Dict[fx.Node, int] = {}
     max_stage = 0
 
+    def record_ext_read(dep: fx.Node, reader_topo: int) -> None:
+        if dep in ext_input_read_span:
+            lo, hi = ext_input_read_span[dep]
+            ext_input_read_span[dep] = (min(lo, reader_topo), max(hi, reader_topo))
+        else:
+            ext_input_read_span[dep] = (reader_topo, reader_topo)
+
     for n in cluster_nodes:
         t_idx = topo[n]
-        if t_idx < min_c_topo:
-            min_c_topo = t_idx
-        if t_idx > max_c_topo:
-            max_c_topo = t_idx
-
         sp = specs[n]
         in_stage = 0
         for op in sp.operands:
@@ -1349,6 +1559,7 @@ def _cluster_io_and_limits(
                     if bcast == "full":
                         has_2d_anchor_in = True
                     ext_tensor_keys.add((dep, bcast))
+                    record_ext_read(dep, t_idx)
             elif kind == "split":
                 src = op[1]
                 if src in node_set:
@@ -1358,6 +1569,7 @@ def _cluster_io_and_limits(
                     max_in_topo = topo[src]
                 has_2d_anchor_in = True
                 ext_tensor_keys.add((src, "split"))
+                record_ext_read(src, t_idx)
             elif kind == "srf":
                 snode = op[1]
                 if topo[snode] > max_in_topo:
@@ -1386,15 +1598,32 @@ def _cluster_io_and_limits(
 
     if not ext_out_nodes or not has_2d_anchor_in:
         return None
-    # Strict topological placement window: guarantees zero cycles and zero reordering!
-    if max_in_topo >= min_out_topo:
-        return None
 
-    # No mutated external input may be touched inside the cluster's topological span.
-    for m in mutated_nodes:
-        mt = topo.get(m, -1)
-        if min_c_topo < mt < max_c_topo:
-            return None
+    # Exact valid insertion window [place_lo, place_hi] for `inserting_before(nodes[pos])`:
+    #   - strictly after every external input definition (`pos > max_in_topo`)
+    #   - strictly at or before every external user (`pos <= min_out_topo`)
+    place_lo = max_in_topo + 1
+    place_hi = min_out_topo
+
+    # Enforce alias-aware RAW / WAR ordering against EVERY mutation on any external input's
+    # alias equivalence class!
+    for dep, (first_r, last_r) in ext_input_read_span.items():
+        for m in effects.mutations_of(dep):
+            mt = topo.get(m, -1)
+            if mt < 0:
+                continue
+            if first_r < mt < last_r:
+                # Cluster reads both pre-mutation and post-mutation versions of `dep`.
+                return None
+            if mt < first_r:
+                # RAW: cluster must execute strictly AFTER `m`.
+                place_lo = max(place_lo, mt + 1)
+            elif mt > last_r:
+                # WAR: cluster must execute strictly BEFORE `m`.
+                place_hi = min(place_hi, mt)
+
+    if place_lo > place_hi:
+        return None
 
     # Deduplicate physical input tensors: if a tensor is read in multiple broadcast modes
     # (unlikely), each physical (node, bcast) is an input; enforce HW 16-tensor & 20-SRF caps.
@@ -1411,7 +1640,7 @@ def _cluster_io_and_limits(
             if specs[o].is_row_scalar_out:
                 return None
 
-    return (max_in_topo, min_out_topo, n_in, n_out, n_srfs, is_row_reduce)
+    return (place_lo, place_hi, n_in, n_out, n_srfs, is_row_reduce)
 
 
 def _lower_cluster_to_kernel(
@@ -1672,7 +1901,7 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[int, int]:
     """Greedily partition fusible Gaudi FX ops into convex VLIW `CodegenKernel` clusters."""
     nodes = list(gm.graph.nodes)
     topo: Dict[fx.Node, int] = {n: i for i, n in enumerate(nodes)}
-    mutated_nodes, _ = _collect_mutated_and_output_nodes(gm)
+    effects = _EffectAnalysis(gm)
 
     # Pre-detect zero-copy chunk(2, dim=-1) split halves.
     split_half_map: Dict[fx.Node, Tuple[fx.Node, int, Tuple[Any, ...], str]] = {}
@@ -1741,7 +1970,7 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[int, int]:
                     combined_set.update(cl.node_set)
                 combined_nodes = sorted(combined_set, key=lambda x: topo[x])
                 chk = _cluster_io_and_limits(
-                    combined_nodes, combined_set, specs, sp.anchor_shape, topo, mutated_nodes
+                    combined_nodes, combined_set, specs, sp.anchor_shape, topo, effects
                 )
                 if chk is not None:
                     new_cl = _Cluster(
@@ -1794,19 +2023,20 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[int, int]:
         if not (real_ops >= 2 or (has_split and real_ops >= 1) or self_prof):
             continue
 
-        # Re-validate after any earlier graph mutations (refresh topo indices & replaced operands).
+        # Re-validate after any earlier graph mutations (refresh topo indices, alias effects & operands).
         cur_nodes = list(gm.graph.nodes)
         cur_topo = {nd: i for i, nd in enumerate(cur_nodes)}
         if any(nd not in cur_topo for nd in cl.nodes):
             continue
         ordered = sorted(cl.nodes, key=lambda x: cur_topo[x])
         refresh_cluster_operands(ordered)
+        cur_effects = _EffectAnalysis(gm)
         chk = _cluster_io_and_limits(
-            ordered, cl.node_set, specs, cl.anchor_shape, cur_topo, mutated_nodes
+            ordered, cl.node_set, specs, cl.anchor_shape, cur_topo, cur_effects
         )
         if chk is None:
             continue
-        _max_in_topo, min_out_topo, _ni, _no, _ns, is_row_reduce = chk
+        _place_lo, place_hi, _ni, _no, _ns, is_row_reduce = chk
 
         kname = f"{'rr' if is_row_reduce else 'pw'}_{kernel_idx}_{real_ops}ops"
         try:
@@ -1826,7 +2056,7 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[int, int]:
         gm.add_submodule(attr_name, _CodegenRunner(kernel))
         kernel_idx += 1
 
-        insert_before = cur_nodes[min_out_topo]
+        insert_before = cur_nodes[place_hi]
         with gm.graph.inserting_before(insert_before):
             srf_exprs = [
                 gm.graph.call_function(float, args=(sn,)) for sn in srf_nodes
