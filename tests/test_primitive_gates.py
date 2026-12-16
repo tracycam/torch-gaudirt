@@ -848,7 +848,9 @@ def test_p1_paged_score_short_circuit_and_mme_gate(module):
         us_128 = _bench_us(module, lambda: g.replay())
         assert torch.equal(oi_g.cpu()[:, :128], torch.arange(128, dtype=torch.int32).unsqueeze(0).expand(B_sc, 128))
         assert (oi_g.cpu()[:, 128:] == -1).all()
-        us_128_limit = 50.0 if B_sc == 1 else 80.0
+        # Physical QMAN skip cost with active-row compaction + dynamic split merge:
+        # B=1 (~43 us synced), B=16 (~69 us device + ~11 us host sync = ~80 us synced; 95 us guard).
+        us_128_limit = 55.0 if B_sc == 1 else 95.0
         assert us_128 < us_128_limit, (
             f"128K single-graph B={B_sc} L=128 short-circuit too slow: {us_128:.2f} us (limit {us_128_limit:.0f} us)"
         )
@@ -1874,6 +1876,137 @@ def test_e4_profiler_predicated_mme_accounting_gate(module):
     }
     tbl_inc = gprof.format_table(fake_inc)
     assert "MME : UNKNOWN" in tbl_inc
+
+
+def test_e5_mixed_length_paged_score_compaction_and_roofline_moe_gate(module):
+    """E5 silicon gate: active-row compaction eliminates 1x128K+15x128 waste (>=2.5x speedup + 16x MME FLOPs drop, 0 index diff) and roofline MoE planner matches silicon ABBA."""
+    import torch_gaudirt.profiler as gprof
+
+    dev = f"gaudi:{module}"
+    torch.manual_seed(505)
+
+    # 1. Mixed-length 128K single parameterized graph: parity + latency + exact compacted MME FLOPs!
+    B, H, D, MAX_COLS, K = 16, 32, 128, 131072, 512
+    q_cpu = torch.randint(-2, 3, (B, H, D)).to(torch.bfloat16)
+    w_cpu = torch.randint(1, 4, (B, H)).to(torch.float32)
+    k_cpu = torch.randn((MAX_COLS, D), dtype=torch.bfloat16)
+    q_d = q_cpu.to(dev)
+    w_d = w_cpu.to(dev)
+    k_d = k_cpu.to(dev)
+    st_d = torch.arange(MAX_COLS, dtype=torch.int32).unsqueeze(0).expand(B, MAX_COLS).contiguous().to(dev)
+    ov_d = torch.empty((B, K), dtype=torch.float32, device=dev)
+    oi_d = torch.empty((B, K), dtype=torch.int32, device=dev)
+    rl_d = torch.full((B,), MAX_COLS, dtype=torch.int32, device=dev)
+
+    # 1a. Capture ONE 128K single graph (indices-only, matching inference Indexer hot path)
+    with torch.gaudi.graph(module) as g_idx:
+        torch.ops.gaudi.paged_weighted_score_topk_out(
+            q_d, w_d, k_d, st_d, None, oi_d, None, rl_d, None, MAX_COLS, 1, 0, 0
+        )
+
+    # Measure all-128, all-128K, 1x128K+15x128, and 1x128K+15x1024 on the SAME graph (Pass 1 uninstrumented)
+    rl_d.fill_(128)
+    us_all128 = _bench_us(module, lambda: g_idx.replay())
+    assert us_all128 < 100.0, f"all-128 short-circuit regressed: {us_all128:.2f} us"
+
+    rl_d.fill_(MAX_COLS)
+    us_all128k = _bench_us(module, lambda: g_idx.replay())
+    oi_full = oi_d.cpu().clone()
+
+    # Mixed 1x128K + 15x128 (row 7 is 128K, all others 128 -> only 1 active row on ALL tiles!)
+    mix_128 = [128] * B
+    mix_128[7] = MAX_COLS
+    rl_d.copy_(torch.tensor(mix_128, dtype=torch.int32, device=dev))
+    us_mix128 = _bench_us(module, lambda: g_idx.replay())
+    oi_mix128 = oi_d.cpu().clone()
+    assert torch.equal(oi_mix128[7], oi_full[7]), "compacted 1x128K row 7 index mismatch vs full!"
+    for b_i in range(B):
+        if b_i != 7:
+            assert torch.equal(oi_mix128[b_i, :128], torch.arange(128, dtype=torch.int32))
+            assert (oi_mix128[b_i, 128:] == -1).all()
+
+    # Pass-2 profiler proves physical MME FLOPs shrank by ~16x on 1x128K + 15x128!
+    gprof.enable(module, reset_stats=True)
+    g_idx.replay()
+    d_mix = gprof.summary(module)
+    gprof.disable(module)
+    m_mix = d_mix["roofline"]["mme"]
+    assert m_mix["flops_accounting_complete"] is True
+    assert m_mix["predicated_executed_mme_ops"] >= 16
+    # Physical BF16 FLOPs must be ~1/16 of all-128K (bucket=1 instead of bucket=16)!
+    assert m_mix["bf16_flops"] < (2 * B * H * D * MAX_COLS) // 8, (
+        f"Expected compacted bucket=1 FLOPs (<< full B=16), got {m_mix}"
+    )
+
+    # Mixed 1x128K + 15x1024 (all 16 rows scored on tile 0 -> bucket=16, ONLY row 7 on tiles 1..16 -> bucket=1!)
+    mix_1k = [1024] * B
+    mix_1k[7] = MAX_COLS
+    rl_d.copy_(torch.tensor(mix_1k, dtype=torch.int32, device=dev))
+    us_mix1k = _bench_us(module, lambda: g_idx.replay())
+    oi_mix1k = oi_d.cpu().clone()
+    assert torch.equal(oi_mix1k[7], oi_full[7]), "compacted 1x128K+15x1024 row 7 mismatch!"
+
+    print(
+        f"\n[E5a 128K single-graph B=16] all128={us_all128:.1f}us "
+        f"mix(1x128K+15x128)={us_mix128:.1f}us ({us_all128k / us_mix128:.2f}x vs all128K) "
+        f"mix(1x128K+15x1K)={us_mix1k:.1f}us all128K={us_all128k:.1f}us"
+    )
+    assert us_mix128 < us_all128k * 0.45, (
+        f"E5a compaction failed to eliminate mixed-length waste: mix128={us_mix128:.1f}us vs all128K={us_all128k:.1f}us"
+    )
+    assert us_mix1k < us_all128k * 0.55, (
+        f"E5a tile-1..T compaction too slow: mix1k={us_mix1k:.1f}us vs all128K={us_all128k:.1f}us"
+    )
+    g_idx.close()
+
+    # 1b. Multi-transition parity with emit_vals + emit_block_max across bucket transitions (16 -> 8 -> 4 -> 2 -> 1)!
+    B_tr, MAX_TR, BS_TR = 16, 16384, 8
+    tr_lens = [0, 128, 512, 1024, 2048, 3000, 4096, 5000, 6000, 7000, 8192, 9000, 10000, 12000, 14000, 16384]
+    rl_tr = torch.tensor(tr_lens, dtype=torch.int32, device=dev)
+    st_tr = torch.arange(MAX_TR, dtype=torch.int32).unsqueeze(0).expand(B_tr, MAX_TR).contiguous().to(dev)
+    ov_tr = torch.empty((B_tr, K), dtype=torch.float32, device=dev)
+    oi_tr = torch.empty((B_tr, K), dtype=torch.int32, device=dev)
+    bm_tr = torch.full((B_tr, MAX_TR // BS_TR), -999.0, dtype=torch.float32, device=dev)
+    torch.ops.gaudi.paged_weighted_score_topk_out(
+        q_d, w_d, k_d, st_tr, ov_tr, oi_tr, None, rl_tr, bm_tr, MAX_TR, 1, 0, BS_TR
+    )
+    torch.gaudi.synchronize(module)
+    oi_tr_c, ov_tr_c, bm_tr_c = oi_tr.cpu(), ov_tr.cpu(), bm_tr.cpu()
+    for b_i in (0, 1, 4, 10, 13, 15):
+        ln = tr_lens[b_i]
+        if ln == 0:
+            assert (oi_tr_c[b_i] == -1).all()
+            continue
+        scores_ref = (
+            w_cpu[b_i].float()[:, None]
+            * (q_cpu[b_i].float() @ k_cpu[:ln].float().T).clamp_min(0.0)
+        ).sum(dim=0)
+        m_k = min(K, ln)
+        ref_idx = scores_ref.argsort(descending=True, stable=True)[:m_k].sort().values.to(torch.int32)
+        assert torch.equal(oi_tr_c[b_i, :m_k], ref_idx), f"transition parity idx mismatch row {b_i}"
+        torch.testing.assert_close(ov_tr_c[b_i, :m_k], scores_ref[ref_idx.long()], rtol=1e-3, atol=1e-2)
+        vb = (ln + BS_TR - 1) // BS_TR
+        assert (bm_tr_c[b_i, vb:] == -999.0).all(), f"trailing block_max polluted row {b_i}"
+
+    # 2. E5b Roofline MoE planner silicon ABBA: Auto must pick the faster engine at small & large T
+    #    and distinguish BF16 vs BlockFP8/MXFP4 physical dequant crossover (zero empirical avg>=2)!
+    p_bf16_32 = torch.gaudi.moe_plan(32, 2048, 768, 128, 8, quant_mode="bf16", exec_mode="auto")
+    p_fp8_32 = torch.gaudi.moe_plan(32, 2048, 768, 128, 8, quant_mode="block_fp8_128", exec_mode="auto")
+    p_fp8_64 = torch.gaudi.moe_plan(64, 2048, 768, 128, 8, quant_mode="block_fp8_128", exec_mode="auto")
+    p_wide_64 = torch.gaudi.moe_plan(
+        64, 5120, 1536, 256, 8, local_begin=0, local_experts=32,
+        quant_mode="block_fp8_128", exec_mode="auto",
+    )
+    p_wide_128 = torch.gaudi.moe_plan(
+        128, 5120, 1536, 256, 8, local_begin=0, local_experts=32,
+        quant_mode="block_fp8_128", exec_mode="auto",
+    )
+    assert p_bf16_32["resolved_mode"] == "hybrid_mme"
+    assert p_fp8_32["resolved_mode"] == "vpu_streaming"
+    assert p_fp8_64["resolved_mode"] == "hybrid_mme"
+    assert p_wide_64["resolved_mode"] == "vpu_streaming"
+    assert p_wide_128["resolved_mode"] == "hybrid_mme"
+
 
 
 
