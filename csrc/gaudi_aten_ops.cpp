@@ -5137,6 +5137,127 @@ at::Tensor gaudi_scatter_value(const at::Tensor& self, int64_t dim,
   return gaudi_scatter_value_inplace(out, dim, index, value);
 }
 
+at::Tensor& gaudi_scatter_add_inplace(at::Tensor& self, int64_t dim,
+                                      const at::Tensor& index, const at::Tensor& src) {
+  const int dev = require_gaudi_device(self, "gaudi::scatter_add_");
+  require_gaudi_device(index, "gaudi::scatter_add_ index", dev);
+  require_gaudi_device(src, "gaudi::scatter_add_ src", dev);
+  TORCH_CHECK(index.scalar_type() == at::kLong,
+              "scatter_add_(): Expected dtype int64 for index, got ", index.scalar_type());
+  TORCH_CHECK(self.scalar_type() == src.scalar_type(),
+              "scatter_add_(): Expected self.dtype to be equal to src.dtype (",
+              self.scalar_type(), " vs ", src.scalar_type(), ")");
+  const int64_t ndim = self.dim();
+  TORCH_CHECK(index.dim() == ndim && src.dim() == ndim,
+              "scatter_add_(): self, index, and src must have the same number of dimensions (",
+              ndim, ", ", index.dim(), ", ", src.dim(), ")");
+  if (ndim == 0) {
+    TORCH_CHECK(dim == 0 || dim == -1, "scatter_add_(): dim out of range for 0D tensor");
+    return gaudi_add_inplace(self, src, at::Scalar(1));
+  }
+  const int64_t d = (dim < 0) ? (dim + ndim) : dim;
+  TORCH_CHECK(d >= 0 && d < ndim, "scatter_add_(): dim ", dim, " out of range for ", ndim, "D tensor");
+  for (int64_t k = 0; k < ndim; ++k) {
+    TORCH_CHECK(index.size(k) <= src.size(k),
+                "scatter_add_(): index.size(", k, ")=", index.size(k),
+                " must be <= src.size(", k, ")=", src.size(k));
+    if (k != d) {
+      TORCH_CHECK(index.size(k) <= self.size(k),
+                  "scatter_add_(): index.size(", k, ")=", index.size(k),
+                  " must be <= self.size(", k, ")=", self.size(k));
+    }
+  }
+  if (index.numel() == 0 || self.numel() == 0) return self;
+
+  const at::ScalarType st = self.scalar_type();
+  const bool data_is_i64 = (st == at::kLong);
+  gaudirt::DType data_dt = gaudirt::DType::FP32;
+  if (data_is_i64) {
+    data_dt = gaudirt::DType::INT32;
+  } else if (st == at::kFloat) {
+    data_dt = gaudirt::DType::FP32;
+  } else if (st == at::kBFloat16) {
+    data_dt = gaudirt::DType::BF16;
+  } else if (st == at::kInt) {
+    data_dt = gaudirt::DType::INT32;
+  } else {
+    TORCH_CHECK(false, "scatter_add_(): unsupported dtype ", st,
+                " (supported: float32, bfloat16, int32, int64)");
+  }
+
+  at::Tensor dst_sub = self;
+  at::Tensor src_sub = src;
+  for (int64_t k = 0; k < ndim; ++k) {
+    if (src_sub.size(k) > index.size(k)) {
+      src_sub = src_sub.narrow(k, 0, index.size(k));
+    }
+    if (k != d && dst_sub.size(k) > index.size(k)) {
+      dst_sub = dst_sub.narrow(k, 0, index.size(k));
+    }
+  }
+  if (!dst_sub.is_contiguous()) {
+    at::Tensor tmp = dst_sub.contiguous();
+    gaudi_scatter_add_inplace(tmp, d, index, src_sub);
+    gaudi_copy_from(tmp, dst_sub, false);
+    return self;
+  }
+
+  at::Tensor idx_c = (index.is_contiguous() && !index.storage().is_alias_of(dst_sub.storage()))
+      ? index
+      : index.contiguous().clone();
+  at::Tensor src_c = (src_sub.is_contiguous() && !src_sub.storage().is_alias_of(dst_sub.storage()))
+      ? src_sub
+      : src_sub.contiguous().clone();
+
+  int64_t outer = 1;
+  for (int64_t k = 0; k < d; ++k) outer *= dst_sub.size(k);
+  int64_t inner = 1;
+  for (int64_t k = d + 1; k < ndim; ++k) inner *= dst_sub.size(k);
+  const int64_t dst_dim = dst_sub.size(d);
+  const int64_t src_dim = idx_c.size(d);
+  TORCH_CHECK(outer <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+                  dst_dim <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+                  src_dim <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()) &&
+                  inner <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "scatter_add_(): tensor dimensions exceed INT32_MAX");
+
+  ScopedContext ctx(dev);
+  const grt_addr_t da = resolve_tensor_addr(dev, dst_sub);
+  const grt_addr_t ia = resolve_tensor_addr(dev, idx_c);
+  const grt_addr_t sa = resolve_tensor_addr(dev, src_c);
+  gaudirt::ops::scatter_add_axis(
+      gaudirt::capi::stream(ctx), gaudirt::capi::kernel_cache(ctx),
+      gaudirt::capi::to_addr_ref(da), gaudirt::capi::to_addr_ref(ia), gaudirt::capi::to_addr_ref(sa),
+      static_cast<uint32_t>(outer), static_cast<uint32_t>(dst_dim),
+      static_cast<uint32_t>(src_dim), static_cast<uint32_t>(inner),
+      data_dt, data_is_i64, /*idx_is_i64=*/true);
+  track_op(ctx, {{ia, tensor_nbytes(idx_c)}, {sa, tensor_nbytes(src_c)}},
+           {{da, tensor_nbytes(dst_sub)}});
+  return self;
+}
+
+at::Tensor& gaudi_scatter_add_out(const at::Tensor& self, int64_t dim,
+                                  const at::Tensor& index, const at::Tensor& src,
+                                  at::Tensor& out) {
+  const bool same_target =
+      out.storage().is_alias_of(self.storage()) &&
+      out.storage_offset() == self.storage_offset() &&
+      out.sizes() == self.sizes() &&
+      out.strides() == self.strides() &&
+      out.scalar_type() == self.scalar_type();
+  if (!same_target) {
+    if (out.sizes() != self.sizes()) out.resize_(self.sizes());
+    if (self.numel() > 0) gaudi_copy_from(self, out, false);
+  }
+  return gaudi_scatter_add_inplace(out, dim, index, src);
+}
+
+at::Tensor gaudi_scatter_add(const at::Tensor& self, int64_t dim,
+                             const at::Tensor& index, const at::Tensor& src) {
+  at::Tensor out = gaudi_clone(self, at::MemoryFormat::Contiguous);
+  return gaudi_scatter_add_inplace(out, dim, index, src);
+}
+
 void launch_scan_last_dim_tensor(int dev,
                                  const at::Tensor& src_contig,
                                  at::Tensor& out_contig,
@@ -6792,6 +6913,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("scatter_.value", TORCH_FN(gaudi_scatter_value_inplace));
   m.impl("scatter.src", TORCH_FN(gaudi_scatter_src));
   m.impl("scatter.value", TORCH_FN(gaudi_scatter_value));
+  m.impl("scatter_add_", TORCH_FN(gaudi_scatter_add_inplace));
+  m.impl("scatter_add", TORCH_FN(gaudi_scatter_add));
+  m.impl("scatter_add.out", TORCH_FN(gaudi_scatter_add_out));
   m.impl("cumsum", TORCH_FN(gaudi_cumsum));
   m.impl("cumsum.out", TORCH_FN(gaudi_cumsum_out));
   m.impl("cumprod", TORCH_FN(gaudi_cumprod));

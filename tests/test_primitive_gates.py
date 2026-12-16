@@ -1362,6 +1362,89 @@ def test_d3_kv_gather_rows_roundtrip_gate(module):
                         assert float(rel_l2) < rtol, f"{fmt} D={head_dim} rel_l2={float(rel_l2):.4f}"
 
 
+def test_d3_scatter_add_gate(module):
+    """Verify generic 256B-coherent device aten::scatter_add_ across dtypes, unaligned slices, ND shapes, zero-len, forbid_sync, and graph replay."""
+    dev = f"gaudi:{module}"
+    torch.manual_seed(123)
+
+    # 1. 1D histogram accumulation across all 4 dtypes with heavy bin collisions
+    for dt in (torch.float32, torch.bfloat16, torch.int32, torch.int64):
+        dst_cpu = torch.zeros((416,), dtype=dt)
+        idx_cpu = torch.randint(0, 416, (3072,), dtype=torch.int64)
+        src_cpu = (
+            torch.randint(-5, 10, (3072,), dtype=dt)
+            if dt in (torch.int32, torch.int64)
+            else (torch.randn((3072,), dtype=torch.float32) * 0.25).to(dt)
+        )
+        ref = dst_cpu.clone().scatter_add_(0, idx_cpu, src_cpu)
+        dst_d, idx_d, src_d = dst_cpu.to(dev), idx_cpu.to(dev), src_cpu.to(dev)
+        with torch.gaudi.forbid_sync():
+            dst_d.scatter_add_(0, idx_d, src_d)
+        torch.gaudi.synchronize(module)
+        if dt in (torch.int32, torch.int64):
+            assert torch.equal(dst_d.cpu(), ref), f"1D {dt} mismatch"
+        else:
+            atol = 5e-2 if dt == torch.bfloat16 else 1e-5
+            torch.testing.assert_close(dst_d.cpu(), ref, atol=atol, rtol=1e-3)
+
+    # 2. Unaligned 1D row slices in a 2D table (416 * 4 = 1664 B -> odd rows offset +128B inside 256B CL!)
+    table_cpu = torch.zeros((8, 416), dtype=torch.int32)
+    table_d = table_cpu.to(dev)
+    for row in range(8):
+        idx_cpu = torch.randint(0, 416, (1024,), dtype=torch.int64)
+        ones_cpu = torch.ones((1024,), dtype=torch.int32)
+        table_cpu[row, :].scatter_add_(0, idx_cpu, ones_cpu)
+        idx_d, ones_d = idx_cpu.to(dev), ones_cpu.to(dev)
+        with torch.gaudi.forbid_sync():
+            table_d[row, :].scatter_add_(0, idx_d, ones_d)
+    torch.gaudi.synchronize(module)
+    assert torch.equal(table_d.cpu(), table_cpu), "Unaligned slice cacheline clobbering detected!"
+
+    # 3. Multi-dimensional scatter_add (dim=0, 1, 2) including partial index sizes & out-of-place
+    for dim in (0, 1, 2):
+        dst_cpu = torch.arange(4 * 5 * 6, dtype=torch.int64).reshape(4, 5, 6)
+        idx_shape = [3, 4, 4]
+        idx_shape[dim] = 9
+        idx_cpu = torch.randint(0, dst_cpu.shape[dim], tuple(idx_shape), dtype=torch.int64)
+        src_shape = [s + 1 for s in idx_shape]
+        src_cpu = torch.randint(-3, 7, tuple(src_shape), dtype=torch.int64)
+        ref = torch.scatter_add(dst_cpu, dim, idx_cpu, src_cpu)
+        got = torch.scatter_add(dst_cpu.to(dev), dim, idx_cpu.to(dev), src_cpu.to(dev))
+        torch.gaudi.synchronize(module)
+        assert torch.equal(got.cpu(), ref), f"3D dim={dim} mismatch"
+
+    # 4. Zero-length, graph capture + live-mutated replay, and negative contract fail-fast
+    buf_d = torch.zeros((416,), dtype=torch.int32, device=dev)
+    idx_g = torch.zeros((256,), dtype=torch.int64, device=dev)
+    src_g = torch.ones((256,), dtype=torch.int32, device=dev)
+    empty_i = torch.empty((0,), dtype=torch.int64, device=dev)
+    empty_s = torch.empty((0,), dtype=torch.int32, device=dev)
+    with torch.gaudi.forbid_sync():
+        buf_d.scatter_add_(0, empty_i, empty_s)
+    with torch.gaudi.graph(module) as g:
+        buf_d.scatter_add_(0, idx_g, src_g)
+    idx1 = torch.randint(0, 416, (256,), dtype=torch.int64)
+    idx2 = torch.randint(0, 416, (256,), dtype=torch.int64)
+    idx_g.copy_(idx1.to(dev))
+    with torch.gaudi.forbid_sync():
+        g.replay()
+    idx_g.copy_(idx2.to(dev))
+    with torch.gaudi.forbid_sync():
+        g.replay()
+    torch.gaudi.synchronize(module)
+    g.close()
+    ref_g = torch.zeros((416,), dtype=torch.int32)
+    ref_g.scatter_add_(0, idx1, torch.ones((256,), dtype=torch.int32))
+    ref_g.scatter_add_(0, idx2, torch.ones((256,), dtype=torch.int32))
+    assert torch.equal(buf_d.cpu(), ref_g)
+
+    with pytest.raises(RuntimeError):
+        buf_d.scatter_add_(0, torch.zeros((4,), dtype=torch.int32, device=dev), torch.ones((4,), dtype=torch.int32, device=dev))
+    with pytest.raises(RuntimeError):
+        buf_d.scatter_add_(0, torch.zeros((4,), dtype=torch.int64, device=dev), torch.ones((4,), dtype=torch.float32, device=dev))
+
+
+
 
 
 
