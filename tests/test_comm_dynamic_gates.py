@@ -739,6 +739,26 @@ def _worker_dynamic_comm_gate(rank: int, mods: List[int], port: int) -> None:
     else:
         assert torch.equal(r83.cpu(), _make_pattern(0, 256, torch.int32, salt=883))
 
+    # 11e. High-fanout simultaneous bidirectional P2P stress (16 sends + 16 recvs per rank,
+    #      4x larger than kNumP2pSlots=4) verifying disjoint Send/Recv SOB pools never deadlock!
+    n_bi = 16
+    s_many = [_make_pattern(rank, 256, torch.int32, salt=1000 + i).to(dev) for i in range(n_bi)]
+    r_many = [torch.empty((256,), dtype=torch.int32, device=dev) for _ in range(n_bi)]
+    peer = 1 - rank
+    # Post ALL 16 recvs BEFORE ALL 16 sends on BOTH ranks simultaneously to maximize slot pressure!
+    ops_many = [
+        dist.P2POp(dist.irecv, r_many[i], peer, tag=200 + i) for i in range(n_bi)
+    ] + [
+        dist.P2POp(dist.isend, s_many[i], peer, tag=200 + i) for i in range(n_bi)
+    ]
+    reqs_many = dist.batch_isend_irecv(ops_many)
+    for req in reqs_many:
+        req.wait()
+        assert req.is_completed() and req.is_success()
+    torch.gaudi.synchronize(mod_id)
+    for i in range(n_bi):
+        assert torch.equal(r_many[i].cpu(), _make_pattern(peer, 256, torch.int32, salt=1000 + i))
+
     # Clean hardware barrier before process exit (avoids TCPStore teardown race).
     be.all_reduce_bf16(torch.ones(16, dtype=torch.bfloat16, device=dev), None, False)
     torch.gaudi.synchronize(mod_id)
