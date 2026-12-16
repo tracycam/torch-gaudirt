@@ -2210,7 +2210,8 @@ void verify_tree_sample_out_impl(const at::Tensor& candidates,
                   retrieve_next_token.scalar_type() == at::kInt &&
                   retrieve_next_sib.sizes() == k_shape && retrieve_next_sib.is_contiguous() &&
                   retrieve_next_sib.scalar_type() == at::kInt &&
-                  uniform_samples.sizes() == k_shape && uniform_samples.is_contiguous() &&
+                  uniform_samples.dim() == 2 && uniform_samples.size(0) == bs &&
+                  uniform_samples.is_contiguous() &&
                   uniform_samples.scalar_type() == at::kFloat &&
                   final_uniform.sizes() == at::IntArrayRef({bs}) && final_uniform.is_contiguous() &&
                   final_uniform.scalar_type() == at::kFloat &&
@@ -2225,6 +2226,13 @@ void verify_tree_sample_out_impl(const at::Tensor& candidates,
                   out_accept_num.sizes() == at::IntArrayRef({bs}) &&
                   out_accept_num.is_contiguous() && out_accept_num.scalar_type() == at::kInt,
               "gaudi::verify_tree_sample_out: invalid tensor shapes or dtypes");
+  const int64_t max_step = std::min<int64_t>(out_accept_index.size(1), k);
+  const int64_t req_uniform_cols = use_rejection ? std::max<int64_t>(max_step - 1, 0) : k;
+  const int64_t uniform_cols_i64 = uniform_samples.size(1);
+  TORCH_CHECK(uniform_cols_i64 >= req_uniform_cols,
+              "gaudi::verify_tree_sample_out: uniform_samples width ", uniform_cols_i64,
+              " < required ", req_uniform_cols);
+  const uint32_t uniform_cols = static_cast<uint32_t>(uniform_cols_i64);
   const int64_t vocab = target_probs.size(2);
   const bool has_draft = draft_probs.has_value() && draft_probs->defined();
   uint32_t draft_cols = 0u;
@@ -2247,7 +2255,7 @@ void verify_tree_sample_out_impl(const at::Tensor& candidates,
   const grt_addr_t ria = resolve_tensor_addr(dev, retrieve_index);
   const grt_addr_t rna = resolve_tensor_addr(dev, retrieve_next_token);
   const grt_addr_t rsa = resolve_tensor_addr(dev, retrieve_next_sib);
-  const grt_addr_t usa = resolve_tensor_addr(dev, uniform_samples);
+  const grt_addr_t usa = uniform_cols > 0u ? resolve_tensor_addr(dev, uniform_samples) : kNullGrtAddr;
   const grt_addr_t ufa = resolve_tensor_addr(dev, final_uniform);
   const grt_addr_t tpa = resolve_tensor_addr(dev, target_probs);
   const grt_addr_t dpa = has_draft ? resolve_tensor_addr(dev, *draft_probs) : grt_addr_t{};
@@ -2260,14 +2268,15 @@ void verify_tree_sample_out_impl(const at::Tensor& candidates,
                 opa, aia, ana,
                 static_cast<uint32_t>(bs), static_cast<uint32_t>(k),
                 static_cast<uint32_t>(out_accept_index.size(1)), static_cast<uint32_t>(vocab),
-                draft_cols, static_cast<float>(threshold_single), static_cast<float>(threshold_acc),
+                uniform_cols, draft_cols,
+                static_cast<float>(threshold_single), static_cast<float>(threshold_acc),
                 use_rejection ? 1u : 0u),
             "grt_op_verify_tree_sample");
   std::vector<TensorSpan> ins = {
       {ca, tensor_nbytes(candidates)}, {ria, tensor_nbytes(retrieve_index)},
       {rna, tensor_nbytes(retrieve_next_token)}, {rsa, tensor_nbytes(retrieve_next_sib)},
-      {usa, tensor_nbytes(uniform_samples)}, {ufa, tensor_nbytes(final_uniform)},
-      {tpa, tensor_nbytes(target_probs)}};
+      {ufa, tensor_nbytes(final_uniform)}, {tpa, tensor_nbytes(target_probs)}};
+  if (uniform_cols > 0u) ins.push_back({usa, tensor_nbytes(uniform_samples)});
   if (has_draft) ins.push_back({dpa, tensor_nbytes(*draft_probs)});
   track_op(ctx, ins,
            {{opa, tensor_nbytes(out_predicts)}, {aia, tensor_nbytes(out_accept_index)},

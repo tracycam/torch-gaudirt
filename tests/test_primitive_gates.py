@@ -1360,13 +1360,14 @@ def test_d23_device_sampling_renorm_and_verify_tree_gate(module):
                 slot = rai[b][s]
                 assert spred_d.cpu()[slot].item() == rp[slot], f"target_only pred mismatch b={b} s={s}"
 
-    # Classic chain rejection sampling parity (coin indexed by step-1, bonus ignores draft_probs)
+    # Classic chain rejection sampling parity (both compact [bs, gamma=k-1] and wide [bs, k])
     ck = 4
     c_cands = torch.tensor([[0, 10, 20, 30], [0, 40, 50, 60]], dtype=torch.int32, device=dev)
     c_ridx = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]], dtype=torch.int32, device=dev)
     c_rnxt = torch.tensor([[1, 2, 3, -1], [1, 2, 3, -1]], dtype=torch.int32, device=dev)
     c_rsib = torch.full((bs, ck), -1, dtype=torch.int32, device=dev)
-    c_us = torch.tensor([[0.5, 0.6, 0.1, 0.99], [0.1, 0.1, 0.1, 0.99]], dtype=torch.float32, device=dev)
+    c_us_gamma = torch.tensor([[0.5, 0.6, 0.1], [0.1, 0.1, 0.1]], dtype=torch.float32, device=dev)
+    c_us_wide = torch.tensor([[0.5, 0.6, 0.1, 0.99], [0.1, 0.1, 0.1, 0.99]], dtype=torch.float32, device=dev)
     c_uf = torch.tensor([0.0, 0.5], dtype=torch.float32, device=dev)
     c_tp = torch.zeros((bs, ck, v_small), dtype=torch.float32)
     c_dp = torch.zeros((bs, ck - 1, v_small), dtype=torch.float32)
@@ -1380,13 +1381,26 @@ def test_d23_device_sampling_renorm_and_verify_tree_gate(module):
     cp_out = torch.empty((bs * ck,), dtype=torch.int32, device=dev)
     ca_out = torch.empty((bs, ck), dtype=torch.int32, device=dev)
     cn_out = torch.empty((bs,), dtype=torch.int32, device=dev)
-    torch.ops.gaudi.verify_tree_sample_out(
-        c_cands, c_ridx, c_rnxt, c_rsib, c_us, c_uf, c_tp.to(dev), c_dp.to(dev),
-        1.0, 1.0, True, cp_out, ca_out, cn_out,
-    )
-    torch.gaudi.synchronize(module)
-    assert cn_out.cpu().tolist() == [1, 3]
-    assert cp_out.cpu()[[0, 1, 4, 5, 6, 7]].tolist() == [10, 250, 40, 50, 60, 258]
+    c_tp_d, c_dp_d = c_tp.to(dev), c_dp.to(dev)
+    for c_us in (c_us_gamma, c_us_wide):
+        torch.ops.gaudi.verify_tree_sample_out(
+            c_cands, c_ridx, c_rnxt, c_rsib, c_us, c_uf, c_tp_d, c_dp_d,
+            1.0, 1.0, True, cp_out, ca_out, cn_out,
+        )
+        torch.gaudi.synchronize(module)
+        assert cn_out.cpu().tolist() == [1, 3]
+        assert cp_out.cpu()[[0, 1, 4, 5, 6, 7]].tolist() == [10, 250, 40, 50, 60, 258]
+    # Negative width contracts: uniform_cols < k-1 rejected for chain, < k rejected for target-only
+    with pytest.raises(RuntimeError):
+        torch.ops.gaudi.verify_tree_sample_out(
+            c_cands, c_ridx, c_rnxt, c_rsib, c_us_gamma[:, : ck - 2].contiguous(),
+            c_uf, c_tp_d, c_dp_d, 1.0, 1.0, True, cp_out, ca_out, cn_out,
+        )
+    with pytest.raises(RuntimeError):
+        torch.ops.gaudi.verify_tree_sample_out(
+            c_cands, c_ridx, c_rnxt, c_rsib, c_us_gamma,
+            c_uf, c_tp_d, None, 1.0, 1.0, False, cp_out, ca_out, cn_out,
+        )
 
     # 4. Fail-fast negative contract: unpaired out_chosen_logit/out_logsumexp rejected
     with pytest.raises(RuntimeError):
