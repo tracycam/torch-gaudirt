@@ -2250,6 +2250,7 @@ void verify_tree_sample_out_impl(const at::Tensor& candidates,
                                  const at::Tensor& target_probs,
                                  const std::optional<at::Tensor>& draft_probs,
                                  double threshold_single,
+                                 double threshold_acc,
                                  bool use_rejection,
                                  at::Tensor& out_predicts,
                                  at::Tensor& out_accept_index,
@@ -2293,10 +2294,13 @@ void verify_tree_sample_out_impl(const at::Tensor& candidates,
                   out_accept_num.is_contiguous() && out_accept_num.scalar_type() == at::kInt,
               "gaudi::verify_tree_sample_out: invalid tensor shapes or dtypes");
   const int64_t vocab = target_probs.size(2);
+  const bool has_draft = draft_probs.has_value() && draft_probs->defined();
   uint32_t draft_cols = 0u;
   if (use_rejection) {
-    TORCH_CHECK(draft_probs.has_value() && draft_probs->defined(),
+    TORCH_CHECK(has_draft,
                 "gaudi::verify_tree_sample_out: draft_probs required when use_rejection=True");
+  }
+  if (has_draft) {
     require_gaudi_device(*draft_probs, "verify_tree_sample draft_probs", dev);
     TORCH_CHECK(draft_probs->dim() == 3 && draft_probs->size(0) == bs &&
                     draft_probs->size(1) >= 1 && draft_probs->size(2) == vocab &&
@@ -2314,7 +2318,7 @@ void verify_tree_sample_out_impl(const at::Tensor& candidates,
   const grt_addr_t usa = resolve_tensor_addr(dev, uniform_samples);
   const grt_addr_t ufa = resolve_tensor_addr(dev, final_uniform);
   const grt_addr_t tpa = resolve_tensor_addr(dev, target_probs);
-  const grt_addr_t dpa = use_rejection ? resolve_tensor_addr(dev, *draft_probs) : grt_addr_t{};
+  const grt_addr_t dpa = has_draft ? resolve_tensor_addr(dev, *draft_probs) : grt_addr_t{};
   const grt_addr_t opa = resolve_tensor_addr(dev, out_predicts);
   const grt_addr_t aia = resolve_tensor_addr(dev, out_accept_index);
   const grt_addr_t ana = resolve_tensor_addr(dev, out_accept_num);
@@ -2324,18 +2328,19 @@ void verify_tree_sample_out_impl(const at::Tensor& candidates,
       gaudirt::capi::to_addr_ref(rna), gaudirt::capi::to_addr_ref(rsa),
       gaudirt::capi::to_addr_ref(usa), gaudirt::capi::to_addr_ref(ufa),
       gaudirt::capi::to_addr_ref(tpa),
-      use_rejection ? gaudirt::capi::to_addr_ref(dpa) : gaudirt::AddrRef{},
+      has_draft ? gaudirt::capi::to_addr_ref(dpa) : gaudirt::AddrRef{},
       gaudirt::capi::to_addr_ref(opa), gaudirt::capi::to_addr_ref(aia),
       gaudirt::capi::to_addr_ref(ana),
       static_cast<uint32_t>(bs), static_cast<uint32_t>(k),
       static_cast<uint32_t>(out_accept_index.size(1)), static_cast<uint32_t>(vocab),
-      draft_cols, static_cast<float>(threshold_single), use_rejection);
+      draft_cols, static_cast<float>(threshold_single), static_cast<float>(threshold_acc),
+      use_rejection);
   std::vector<TensorSpan> ins = {
       {ca, tensor_nbytes(candidates)}, {ria, tensor_nbytes(retrieve_index)},
       {rna, tensor_nbytes(retrieve_next_token)}, {rsa, tensor_nbytes(retrieve_next_sib)},
       {usa, tensor_nbytes(uniform_samples)}, {ufa, tensor_nbytes(final_uniform)},
       {tpa, tensor_nbytes(target_probs)}};
-  if (use_rejection) ins.push_back({dpa, tensor_nbytes(*draft_probs)});
+  if (has_draft) ins.push_back({dpa, tensor_nbytes(*draft_probs)});
   track_op(ctx, ins,
            {{opa, tensor_nbytes(out_predicts)}, {aia, tensor_nbytes(out_accept_index)},
             {ana, tensor_nbytes(out_accept_num)}});
@@ -4241,7 +4246,7 @@ void verify_tree_greedy_out_meta(const at::Tensor&, const at::Tensor&, const at:
 void verify_tree_sample_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                                  const at::Tensor&, const at::Tensor&, const at::Tensor&,
                                  const at::Tensor&, const std::optional<at::Tensor>&,
-                                 double, bool, at::Tensor&, at::Tensor&, at::Tensor&) {}
+                                 double, double, bool, at::Tensor&, at::Tensor&, at::Tensor&) {}
 std::tuple<at::Tensor, at::Tensor> fp8_row_quant_out_meta(const at::Tensor&,
                                                           at::Tensor& out_fp8,
                                                           at::Tensor& out_scale, double) {
@@ -4426,7 +4431,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("top_p_renorm_prob_out(Tensor probs, Tensor top_ps, Tensor(a!) out) -> Tensor(a!)");
   m.def("build_verify_tree_out(Tensor? top_scores_index, Tensor? parent_list, Tensor seq_lens, int topk, int spec_steps, int num_verify_tokens, Tensor(a!) out_positions, Tensor(b!) out_retrieve_index, Tensor(c!) out_retrieve_next, Tensor(d!) out_retrieve_sib, Tensor(e!)? out_tree_mask=None) -> ()");
   m.def("verify_tree_greedy_out(Tensor candidates, Tensor retrieve_index, Tensor retrieve_next_token, Tensor retrieve_next_sib, Tensor target_predict, Tensor(a!) out_predicts, Tensor(b!) out_accept_index, Tensor(c!) out_accept_num) -> ()");
-  m.def("verify_tree_sample_out(Tensor candidates, Tensor retrieve_index, Tensor retrieve_next_token, Tensor retrieve_next_sib, Tensor uniform_samples, Tensor final_uniform, Tensor target_probs, Tensor? draft_probs, float threshold_single, bool use_rejection, Tensor(a!) out_predicts, Tensor(b!) out_accept_index, Tensor(c!) out_accept_num) -> ()");
+  m.def("verify_tree_sample_out(Tensor candidates, Tensor retrieve_index, Tensor retrieve_next_token, Tensor retrieve_next_sib, Tensor uniform_samples, Tensor final_uniform, Tensor target_probs, Tensor? draft_probs, float threshold_single, float threshold_acc, bool use_rejection, Tensor(a!) out_predicts, Tensor(b!) out_accept_index, Tensor(c!) out_accept_num) -> ()");
   m.def("fp8_row_quant_out(Tensor x, Tensor(f!) out_fp8, Tensor(s!) out_scale, float fp8_max=240.0) -> (Tensor, Tensor)");
   m.def("fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, float fp8_max=240.0, Tensor? input_scale=None) -> Tensor(o!)");
   m.def("block_fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, int block_n=128, int block_k=128, float fp8_max=240.0) -> Tensor(o!)");

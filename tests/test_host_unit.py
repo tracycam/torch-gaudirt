@@ -186,7 +186,7 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     tp_m = torch.empty((4, 6, 32), dtype=torch.float32, device="meta")
     dp_m = torch.empty((4, 3, 32), dtype=torch.float32, device="meta")
     torch.ops.gaudi.verify_tree_sample_out(
-        k6_m, k6_m, k6_m, k6_m, u6_m, f4_m, tp_m, dp_m, 1.0, True, pred_m, acc_m, ids_m
+        k6_m, k6_m, k6_m, k6_m, u6_m, f4_m, tp_m, dp_m, 1.0, 1.0, True, pred_m, acc_m, ids_m
     )
 
     fp8_x = torch.empty((4, 256), dtype=torch.float8_e4m3fn, device="meta")

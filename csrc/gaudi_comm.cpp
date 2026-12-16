@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -31,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -643,16 +645,22 @@ class GaudiWork final : public c10d::Work {
             int rank = -1, c10d::OpType op = c10d::OpType::UNKNOWN,
             int device_idx = -1, bool needs_stream_join = false,
             bool is_capture_token = false,
-            std::vector<at::Tensor> keep_tensors = {})
+            std::vector<at::Tensor> keep_tensors = {},
+            grt_p2p_work_t* p2p_work = nullptr)
       : c10d::Work(rank, op),
         device_idx_(device_idx),
         ev_(ev),
+        p2p_work_(p2p_work),
         needs_stream_join_(needs_stream_join),
         is_capture_token_(is_capture_token),
         outputs_(std::move(outputs)),
         keep_tensors_(std::move(keep_tensors)) {}
 
   ~GaudiWork() override {
+    if (p2p_work_ != nullptr) {
+      grt_p2p_work_destroy(p2p_work_);
+      p2p_work_ = nullptr;
+    }
     if (ev_ != nullptr) {
       grt_event_destroy(ev_);
       ev_ = nullptr;
@@ -660,7 +668,17 @@ class GaudiWork final : public c10d::Work {
   }
 
   bool isCompleted() override {
-    if (ev_ == nullptr || completed_) return true;
+    if (completed_) return true;
+    if (p2p_work_ != nullptr) {
+      int32_t done = 0;
+      const int32_t rc = grt_p2p_work_is_completed(p2p_work_, &done);
+      if (rc == GRT_OK && done != 0) {
+        completed_ = true;
+        return true;
+      }
+      return false;
+    }
+    if (ev_ == nullptr) return true;
     if (is_capture_token_) return joined_;
     const int32_t rc = grt_event_query(ev_);
     if (rc > 0) {
@@ -678,6 +696,11 @@ class GaudiWork final : public c10d::Work {
   void synchronize() override {
     if (joined_) return;
     joined_ = true;
+    if (p2p_work_ != nullptr && device_idx_ >= 0) {
+      grt_context_t* ctx = get_context(device_idx_);
+      check_grt(grt_p2p_work_wait_compute(p2p_work_, ctx), "GaudiWork::synchronize");
+      return;
+    }
     if (needs_stream_join_ && ev_ != nullptr && device_idx_ >= 0) {
       grt_context_t* ctx = get_context(device_idx_);
       check_grt(grt_stream_wait_event(ctx, ev_), "GaudiWork::synchronize");
@@ -690,11 +713,20 @@ class GaudiWork final : public c10d::Work {
 
   bool wait(std::chrono::milliseconds /*timeout*/ = kNoTimeout) override {
     synchronize();
-    if (!is_capture_token_ && blocking_wait_enabled() && ev_ != nullptr && !completed_) {
-      check_sync_allowed("GaudiWork::wait");
-      check_grt(grt_event_sync(ev_), "GaudiWork::wait");
-      grt_event_destroy(std::exchange(ev_, nullptr));
-      completed_ = true;
+    if (!is_capture_token_ && blocking_wait_enabled() && !completed_) {
+      if (p2p_work_ != nullptr) {
+        check_sync_allowed("GaudiWork::wait");
+        check_grt(grt_p2p_work_wait_host(p2p_work_), "GaudiWork::wait");
+        grt_p2p_work_destroy(std::exchange(p2p_work_, nullptr));
+        completed_ = true;
+        return true;
+      }
+      if (ev_ != nullptr) {
+        check_sync_allowed("GaudiWork::wait");
+        check_grt(grt_event_sync(ev_), "GaudiWork::wait");
+        grt_event_destroy(std::exchange(ev_, nullptr));
+        completed_ = true;
+      }
     }
     return true;
   }
@@ -702,6 +734,7 @@ class GaudiWork final : public c10d::Work {
  private:
   int device_idx_ = -1;
   grt_event_t* ev_ = nullptr;
+  grt_p2p_work_t* p2p_work_ = nullptr;
   bool needs_stream_join_ = false;
   bool is_capture_token_ = false;
   bool joined_ = false;
@@ -1561,38 +1594,38 @@ class ProcessGroupGaudi final : public c10d::Backend {
   c10::intrusive_ptr<c10d::Work> send(
       std::vector<at::Tensor>& tensors,
       int dstRank,
-      int /*tag*/) override {
+      int tag) override {
     const char* where = "ProcessGroupGaudi::send";
     TORCH_CHECK(tensors.size() == 1, where, ": single tensor required");
     TORCH_CHECK(dstRank >= 0 && dstRank < size_, where, ": dstRank out of range");
     require_gaudi_device(tensors[0], where, state_->device_idx);
     at::Tensor t = tensors[0].is_contiguous() ? tensors[0] : tensors[0].contiguous();
     if (coalescing_) {
-      coalesced_p2p_.push_back(PendingP2pOp{/*is_recv=*/false, dstRank, std::move(t)});
+      coalesced_p2p_.push_back(PendingP2pOp{/*is_recv=*/false, dstRank, static_cast<int32_t>(tag), std::move(t)});
       return c10::make_intrusive<GaudiWork>(nullptr, std::vector<at::Tensor>{},
                                             rank_, c10d::OpType::SEND);
     }
     std::vector<PendingP2pOp> ops;
-    ops.push_back(PendingP2pOp{/*is_recv=*/false, dstRank, std::move(t)});
+    ops.push_back(PendingP2pOp{/*is_recv=*/false, dstRank, static_cast<int32_t>(tag), std::move(t)});
     return execute_p2p_batch(std::move(ops), c10d::OpType::SEND);
   }
 
   c10::intrusive_ptr<c10d::Work> recv(
       std::vector<at::Tensor>& tensors,
       int srcRank,
-      int /*tag*/) override {
+      int tag) override {
     const char* where = "ProcessGroupGaudi::recv";
     TORCH_CHECK(tensors.size() == 1, where, ": single tensor required");
     TORCH_CHECK(srcRank >= 0 && srcRank < size_, where, ": srcRank out of range");
     require_gaudi_device(tensors[0], where, state_->device_idx);
     TORCH_CHECK(tensors[0].is_contiguous(), where, ": contiguous output tensor required");
     if (coalescing_) {
-      coalesced_p2p_.push_back(PendingP2pOp{/*is_recv=*/true, srcRank, tensors[0]});
+      coalesced_p2p_.push_back(PendingP2pOp{/*is_recv=*/true, srcRank, static_cast<int32_t>(tag), tensors[0]});
       return c10::make_intrusive<GaudiWork>(nullptr, std::vector<at::Tensor>{tensors[0]},
                                             rank_, c10d::OpType::RECV);
     }
     std::vector<PendingP2pOp> ops;
-    ops.push_back(PendingP2pOp{/*is_recv=*/true, srcRank, tensors[0]});
+    ops.push_back(PendingP2pOp{/*is_recv=*/true, srcRank, static_cast<int32_t>(tag), tensors[0]});
     return execute_p2p_batch(std::move(ops), c10d::OpType::RECV);
   }
 
@@ -1646,6 +1679,7 @@ class ProcessGroupGaudi final : public c10d::Backend {
   struct PendingP2pOp {
     bool is_recv = false;
     int peer = 0;
+    int32_t tag = 0;
     at::Tensor tensor;
   };
 
@@ -1656,27 +1690,37 @@ class ProcessGroupGaudi final : public c10d::Backend {
     const bool capturing = (grt_context_is_capturing(ctx) == 1);
     TORCH_CHECK(!capturing, where, ": P2P send/recv is not supported during graph capture");
     if (size_ < 2) {
-      std::vector<at::Tensor> self_sends;
-      std::vector<at::Tensor> self_recvs;
+      std::unordered_map<int32_t, std::deque<at::Tensor>> self_sends_by_tag;
+      std::vector<std::pair<int32_t, at::Tensor>> self_recvs;
+      size_t num_sends = 0u;
       for (const auto& op : ops) {
         TORCH_CHECK(op.peer == 0, where, ": peer out of range for world_size=1");
         if (op.is_recv) {
-          self_recvs.push_back(op.tensor);
+          self_recvs.emplace_back(op.tag, op.tensor);
         } else {
-          self_sends.push_back(op.tensor);
+          self_sends_by_tag[op.tag].push_back(op.tensor);
+          ++num_sends;
         }
       }
-      TORCH_CHECK(self_sends.size() == self_recvs.size(),
+      TORCH_CHECK(num_sends == self_recvs.size(),
                   where, ": unmatched self-send/self-recv count");
-      for (size_t i = 0; i < self_sends.size(); ++i) {
-        const size_t sb = tensor_nbytes(self_sends[i]);
-        const size_t rb = tensor_nbytes(self_recvs[i]);
-        TORCH_CHECK(sb == rb, where, ": self-copy byte size mismatch");
-        if (sb > 0 && self_sends[i].data_ptr() != self_recvs[i].data_ptr()) {
-          self_recvs[i].view(at::kByte).copy_(self_sends[i].view(at::kByte));
+      std::vector<at::Tensor> outputs;
+      outputs.reserve(self_recvs.size());
+      for (const auto& rv : self_recvs) {
+        auto it = self_sends_by_tag.find(rv.first);
+        TORCH_CHECK(it != self_sends_by_tag.end() && !it->second.empty(),
+                    where, ": unmatched self-recv tag=", rv.first);
+        at::Tensor s_t = it->second.front();
+        it->second.pop_front();
+        const size_t sb = tensor_nbytes(s_t);
+        const size_t rb = tensor_nbytes(rv.second);
+        TORCH_CHECK(sb == rb, where, ": self-copy byte size mismatch for tag=", rv.first);
+        if (sb > 0 && s_t.data_ptr() != rv.second.data_ptr()) {
+          rv.second.view(at::kByte).copy_(s_t.view(at::kByte));
         }
+        outputs.push_back(rv.second);
       }
-      return make_work(ctx, /*capturing=*/false, self_recvs, op_type);
+      return make_work(ctx, /*capturing=*/false, std::move(outputs), op_type);
     }
 
     grt_comm_t* comm = require_comm();
@@ -1699,6 +1743,8 @@ class ProcessGroupGaudi final : public c10d::Backend {
           static_cast<uint32_t>(op.peer),
           addr,
           nb,
+          op.tag,
+          0u,
       });
       if (op.is_recv) {
         outputs.push_back(op.tensor);
@@ -1708,11 +1754,12 @@ class ProcessGroupGaudi final : public c10d::Backend {
       keep.push_back(op.tensor);
     }
     ScopedProfScope prof_guard(ctx, "comm::p2p_batch", GRT_PROF_COMM, 0u, 0u, tx_bytes);
-    grt_event_t* ev_join = nullptr;
-    check_grt(grt_comm_p2p_batch_async(comm, ctx, grt_ops.data(), grt_ops.size(), &ev_join), where);
-    if (ev_join != nullptr) {
-      return make_work_from_join(ev_join, /*capturing=*/false, std::move(outputs),
-                                 std::move(keep), op_type);
+    grt_p2p_work_t* p2p_work = nullptr;
+    check_grt(grt_comm_p2p_batch_submit(comm, ctx, grt_ops.data(), grt_ops.size(), &p2p_work), where);
+    if (p2p_work != nullptr) {
+      return c10::make_intrusive<GaudiWork>(
+          /*ev=*/nullptr, std::move(outputs), rank_, op_type, state_->device_idx,
+          /*needs_stream_join=*/true, /*is_capture_token=*/false, std::move(keep), p2p_work);
     }
     return make_work(ctx, /*capturing=*/false, std::move(outputs), op_type, std::move(keep));
   }

@@ -1224,13 +1224,18 @@ def test_d23_device_sampling_renorm_and_verify_tree_gate(module):
     tp_cpu[0, 0, [15, 20, 200]] = torch.tensor([0.1, 0.8, 0.1])
     tp_cpu[0, 2, [50, 250]] = torch.tensor([0.2, 0.8])
     tp_cpu[1, 0, [11, 22, 258]] = torch.tensor([0.1, 0.1, 0.8])
-    dp_cpu = torch.zeros((bs, max_acc - 1, v_small), dtype=torch.float32)
-    dp_cpu[0, 0, [15, 20]] = torch.tensor([0.5, 0.5])
-    dp_cpu[0, 1, [50, 250]] = torch.tensor([0.8, 0.2])
-    dp_cpu[1, 0, [11, 22, 258]] = torch.tensor([0.5, 0.4, 0.1])
-    us_d = torch.tensor([[0.0, 0.5, 0.5, 0.5, 0.5, 0.9], [0.0, 0.9, 0.9, 0.5, 0.5, 0.5]], dtype=torch.float32, device=dev)
-    uf_d = torch.tensor([0.5, 0.5], dtype=torch.float32, device=dev)
-    tp_d, dp_d = tp_cpu.to(dev), dp_cpu.to(dev)
+    tp_cpu[1, 2, [240]] = torch.tensor([1.0])
+    # Parent-indexed uniform_samples matching upstream sampling.cuh:
+    #   b=0: u[0,0]=0.5 -> child1 prob_acc=0.1 rej, child2 prob_acc=0.9 acc -> u[0,2]=0.9 -> child5 0.2 rej -> 250
+    #   b=1: u[1,0]=0.25 -> with thresh_acc=1.0: child1 0.1 rej, child2 0.2 rej -> 258
+    #                    -> with thresh_acc=0.5: child1 0.1<0.125 rej, child2 0.2>0.125 acc -> 240
+    us_d = torch.tensor(
+        [[0.5, 0.99, 0.9, 0.5, 0.5, 0.01], [0.25, 0.99, 0.5, 0.5, 0.5, 0.5]],
+        dtype=torch.float32,
+        device=dev,
+    )
+    uf_d = torch.tensor([0.0, 0.5], dtype=torch.float32, device=dev)
+    tp_d = tp_cpu.to(dev)
     spred_d = torch.empty((bs * k,), dtype=torch.int32, device=dev)
     saidx_d = torch.empty((bs, max_acc), dtype=torch.int32, device=dev)
     sanum_d = torch.empty((bs,), dtype=torch.int32, device=dev)
@@ -1243,7 +1248,7 @@ def test_d23_device_sampling_renorm_and_verify_tree_gate(module):
             cands_d, ridx_d, rnxt_d, rsib_d, tpred_d, opred_d, aidx_d, anum_d
         )
         torch.ops.gaudi.verify_tree_sample_out(
-            cands_d, ridx_d, rnxt_d, rsib_d, us_d, uf_d, tp_d, dp_d, 1.0, True,
+            cands_d, ridx_d, rnxt_d, rsib_d, us_d, uf_d, tp_d, None, 1.0, 1.0, False,
             spred_d, saidx_d, sanum_d,
         )
     torch.gaudi.synchronize(module)
@@ -1252,6 +1257,134 @@ def test_d23_device_sampling_renorm_and_verify_tree_gate(module):
     assert aidx_d.cpu().tolist() == [[0, 2, 5, -1], [6, 7, 9, 11]]
     assert sanum_d.cpu().tolist() == [1, 0]
     assert spred_d.cpu()[0].item() == 20 and spred_d.cpu()[2].item() == 250 and spred_d.cpu()[6].item() == 258
+
+    # 3b. Upstream golden-reference parity across 8 deterministic stochastic cases
+    #     (sibling prob_acc, threshold_acc, threshold_single, u=0 skipping 0-prob tokens,
+    #      all-accepted bonus, empty-residual vocab_size-1 fallback, and chain rejection).
+    def _ref_target_only(cands, ridx, rnxt, rsib, u_s, u_f, tp, dp, max_acc, t_s, t_a):
+        bs_, k_ = cands.shape
+        v_ = tp.shape[-1]
+        eff_ta = max(float(t_a), 1e-9)
+        out_p = [0] * (bs_ * k_)
+        out_ai = [[-1] * max_acc for _ in range(bs_)]
+        out_an = [0] * bs_
+        for b in range(bs_):
+            prob_acc = 0.0
+            coin = float(u_s[b, 0].item())
+            last_acc = int(ridx[b, 0].item())
+            out_ai[b][0] = last_acc
+            num_acc = 0
+            cur_row = 0
+            cur = 0
+            rej_set = set()
+            for _ in range(1, max_acc):
+                cur = int(rnxt[b, cur].item())
+                lvl_rej = set()
+                while cur != -1:
+                    di = int(ridx[b, cur].item())
+                    tok = int(cands[b, cur].item())
+                    p = float(tp[b, cur_row, tok].item())
+                    prob_acc += p
+                    if p > 0.0 and (coin < prob_acc / eff_ta or p >= t_s):
+                        prob_acc = 0.0
+                        cur_row = cur
+                        coin = float(u_s[b, cur].item())
+                        out_p[last_acc] = tok
+                        num_acc += 1
+                        out_ai[b][num_acc] = di
+                        last_acc = di
+                        rej_set = set()
+                        break
+                    lvl_rej.add(tok)
+                    rej_set = lvl_rej
+                    cur = int(rsib[b, cur].item())
+                if cur == -1:
+                    break
+            out_an[b] = num_acc
+            use_draft = num_acc != max_acc - 1
+            w = tp[b, cur_row].clone()
+            if use_draft and dp is not None:
+                w = torch.clamp(w - dp[b, cur_row], min=0.0)
+            if use_draft:
+                for rt in rej_set:
+                    w[rt] = 0.0
+            norm = float(w.sum().item())
+            u_val = float(u_f[b].item()) * norm
+            cum = 0.0
+            picked = v_
+            last_nz = -1
+            for tok in range(v_):
+                wv = float(w[tok].item())
+                if wv > 0.0:
+                    last_nz = tok
+                cum += wv
+                if picked == v_ and cum > u_val:
+                    picked = tok
+            if picked == v_:
+                picked = last_nz if last_nz != -1 else (v_ - 1)
+            out_p[last_acc] = picked
+        return out_p, out_ai, out_an
+
+    c_cpu = cands_d.cpu()
+    ri_cpu = ridx_d.cpu()
+    rn_cpu = rnxt_d.cpu()
+    rs_cpu = rsib_d.cpu()
+    # Test multiple (t_single, t_acc, u_s, u_f, tp_case) combinations on the branching tree
+    tp_empty_res = torch.zeros_like(tp_cpu)
+    tp_empty_res[0, 0, 15] = 0.4
+    tp_empty_res[0, 0, 20] = 0.6  # both children rejected -> residual all 0 -> fallback vocab-1!
+    tp_empty_res[1, 0, 11] = 0.0  # zero-mass candidate must NEVER be accepted even if t_single=0!
+    tp_empty_res[1, 0, 22] = 0.5
+    tp_empty_res[1, 0, 250] = 0.5
+    cases = [
+        (1.0, 1.0, us_d.cpu(), uf_d.cpu(), tp_cpu, None),
+        (1.0, 0.5, us_d.cpu(), uf_d.cpu(), tp_cpu, None),
+        (0.15, 1.0, torch.full((bs, k), 0.99), torch.tensor([0.0, 0.0]), tp_cpu, None),
+        (1.0, 1.0, torch.full((bs, k), 0.999), torch.tensor([0.5, 0.0]), tp_empty_res, None),
+        (0.0, 1.0, torch.full((bs, k), 0.999), torch.tensor([0.5, 0.0]), tp_empty_res, None),
+    ]
+    for t_s, t_a, u_sc, u_fc, tp_c, dp_c in cases:
+        rp, rai, ran = _ref_target_only(c_cpu, ri_cpu, rn_cpu, rs_cpu, u_sc, u_fc, tp_c, dp_c, max_acc, t_s, t_a)
+        torch.ops.gaudi.verify_tree_sample_out(
+            cands_d, ridx_d, rnxt_d, rsib_d, u_sc.to(dev), u_fc.to(dev),
+            tp_c.to(dev), None if dp_c is None else dp_c.to(dev),
+            float(t_s), float(t_a), False, spred_d, saidx_d, sanum_d,
+        )
+        torch.gaudi.synchronize(module)
+        assert sanum_d.cpu().tolist() == ran, f"target_only anum mismatch for ({t_s},{t_a})"
+        assert saidx_d.cpu().tolist() == rai, f"target_only aidx mismatch for ({t_s},{t_a})"
+        for b in range(bs):
+            for s in range(ran[b] + 1):
+                slot = rai[b][s]
+                assert spred_d.cpu()[slot].item() == rp[slot], f"target_only pred mismatch b={b} s={s}"
+
+    # Classic chain rejection sampling parity (coin indexed by step-1, bonus ignores draft_probs)
+    ck = 4
+    c_cands = torch.tensor([[0, 10, 20, 30], [0, 40, 50, 60]], dtype=torch.int32, device=dev)
+    c_ridx = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]], dtype=torch.int32, device=dev)
+    c_rnxt = torch.tensor([[1, 2, 3, -1], [1, 2, 3, -1]], dtype=torch.int32, device=dev)
+    c_rsib = torch.full((bs, ck), -1, dtype=torch.int32, device=dev)
+    c_us = torch.tensor([[0.5, 0.6, 0.1, 0.99], [0.1, 0.1, 0.1, 0.99]], dtype=torch.float32, device=dev)
+    c_uf = torch.tensor([0.0, 0.5], dtype=torch.float32, device=dev)
+    c_tp = torch.zeros((bs, ck, v_small), dtype=torch.float32)
+    c_dp = torch.zeros((bs, ck - 1, v_small), dtype=torch.float32)
+    c_tp[0, 0, 10], c_dp[0, 0, 10] = 0.8, 0.5
+    c_tp[0, 1, [20, 250]] = torch.tensor([0.2, 0.8])
+    c_dp[0, 1, [20, 250]] = torch.tensor([0.5, 0.1])
+    c_tp[1, 0, 40], c_dp[1, 0, 40] = 0.9, 0.5
+    c_tp[1, 1, 50], c_dp[1, 1, 50] = 0.9, 0.5
+    c_tp[1, 2, 60], c_dp[1, 2, 60] = 0.9, 0.5
+    c_tp[1, 3, 258] = 1.0
+    cp_out = torch.empty((bs * ck,), dtype=torch.int32, device=dev)
+    ca_out = torch.empty((bs, ck), dtype=torch.int32, device=dev)
+    cn_out = torch.empty((bs,), dtype=torch.int32, device=dev)
+    torch.ops.gaudi.verify_tree_sample_out(
+        c_cands, c_ridx, c_rnxt, c_rsib, c_us, c_uf, c_tp.to(dev), c_dp.to(dev),
+        1.0, 1.0, True, cp_out, ca_out, cn_out,
+    )
+    torch.gaudi.synchronize(module)
+    assert cn_out.cpu().tolist() == [1, 3]
+    assert cp_out.cpu()[[0, 1, 4, 5, 6, 7]].tolist() == [10, 250, 40, 50, 60, 258]
 
     # 4. Fail-fast negative contract: unpaired out_chosen_logit/out_logsumexp rejected
     with pytest.raises(RuntimeError):

@@ -596,6 +596,95 @@ def _worker_dynamic_comm_gate(rank: int, mods: List[int], port: int) -> None:
     assert torch.equal(r_i64.cpu(), _make_pattern(peer, 1024, torch.int64, salt=202))
     assert torch.equal(self_dst.cpu(), _make_pattern(rank, 512, torch.float32, salt=303))
 
+    # 9c. E2 P0-3 Gate: Reverse-order P2P `tag` matching for BOTH coalesced `batch_isend_irecv`
+    #     AND non-coalesced standalone `dist.isend` / `dist.irecv` + independent `is_completed()`
+    #     + same-tag FIFO + reverse-tag self-copy!
+    t11 = _make_pattern(0, 512, torch.int32, salt=111).to(dev)
+    t22 = _make_pattern(0, 512, torch.int32, salt=222).to(dev)
+    r11 = torch.zeros((512,), dtype=torch.int32, device=dev)
+    r22 = torch.zeros((512,), dtype=torch.int32, device=dev)
+    sf11 = _make_pattern(rank, 256, torch.int32, salt=311).to(dev)
+    sf22 = _make_pattern(rank, 256, torch.int32, salt=322).to(dev)
+    rf11 = torch.zeros((256,), dtype=torch.int32, device=dev)
+    rf22 = torch.zeros((256,), dtype=torch.int32, device=dev)
+    # Coalesced reverse-order tags: rank 0 sends [11, 22]; rank 1 receives [22, 11]!
+    if rank == 0:
+        bops = [
+            dist.P2POp(dist.isend, t11, 1, tag=11),
+            dist.P2POp(dist.isend, t22, 1, tag=22),
+            dist.P2POp(dist.isend, sf11, rank, tag=11),
+            dist.P2POp(dist.isend, sf22, rank, tag=22),
+            dist.P2POp(dist.irecv, rf22, rank, tag=22),
+            dist.P2POp(dist.irecv, rf11, rank, tag=11),
+        ]
+    else:
+        bops = [
+            dist.P2POp(dist.irecv, r22, 0, tag=22),
+            dist.P2POp(dist.irecv, r11, 0, tag=11),
+            dist.P2POp(dist.isend, sf11, rank, tag=11),
+            dist.P2POp(dist.isend, sf22, rank, tag=22),
+            dist.P2POp(dist.irecv, rf22, rank, tag=22),
+            dist.P2POp(dist.irecv, rf11, rank, tag=11),
+        ]
+    reqs_tag = dist.batch_isend_irecv(bops)
+    for req in reqs_tag:
+        req.wait()
+    torch.gaudi.synchronize(mod_id)
+    assert torch.equal(rf11.cpu(), _make_pattern(rank, 256, torch.int32, salt=311))
+    assert torch.equal(rf22.cpu(), _make_pattern(rank, 256, torch.int32, salt=322))
+    if rank == 1:
+        assert torch.equal(r11.cpu(), _make_pattern(0, 512, torch.int32, salt=111)), "batch tag 11 swapped!"
+        assert torch.equal(r22.cpu(), _make_pattern(0, 512, torch.int32, salt=222)), "batch tag 22 swapped!"
+
+    # Non-coalesced reverse-order standalone isend/irecv + independent forward progress!
+    r11.zero_()
+    r22.zero_()
+    t11_b = _make_pattern(0, 512, torch.int32, salt=411).to(dev)
+    t22_b = _make_pattern(0, 512, torch.int32, salt=422).to(dev)
+    if rank == 0:
+        w1 = dist.isend(t11_b, dst=1, tag=11)
+        w2 = dist.isend(t22_b, dst=1, tag=22)
+        t_dead = time.monotonic() + 5.0
+        while not (w1.is_completed() and w2.is_completed()):
+            assert time.monotonic() < t_dead, "non-coalesced reverse-tag isend failed independent progress"
+            time.sleep(0.001)
+        w1.wait()
+        w2.wait()
+    else:
+        w2 = dist.irecv(r22, src=0, tag=22)
+        w1 = dist.irecv(r11, src=0, tag=11)
+        t_dead = time.monotonic() + 5.0
+        while not (w1.is_completed() and w2.is_completed()):
+            assert time.monotonic() < t_dead, "non-coalesced reverse-tag irecv failed independent progress"
+            time.sleep(0.001)
+        w2.wait()
+        w1.wait()
+        torch.gaudi.synchronize(mod_id)
+        assert torch.equal(r11.cpu(), _make_pattern(0, 512, torch.int32, salt=411)), "standalone tag 11 swapped!"
+        assert torch.equal(r22.cpu(), _make_pattern(0, 512, torch.int32, salt=422)), "standalone tag 22 swapped!"
+
+    # Same-tag FIFO ordering: two messages both with tag=77 MUST arrive in FIFO order
+    s77_a = _make_pattern(0, 256, torch.int32, salt=771).to(dev)
+    s77_b = _make_pattern(0, 256, torch.int32, salt=772).to(dev)
+    r77_a = torch.zeros((256,), dtype=torch.int32, device=dev)
+    r77_b = torch.zeros((256,), dtype=torch.int32, device=dev)
+    if rank == 0:
+        reqs_fifo = dist.batch_isend_irecv([
+            dist.P2POp(dist.isend, s77_a, 1, tag=77),
+            dist.P2POp(dist.isend, s77_b, 1, tag=77),
+        ])
+    else:
+        reqs_fifo = dist.batch_isend_irecv([
+            dist.P2POp(dist.irecv, r77_a, 0, tag=77),
+            dist.P2POp(dist.irecv, r77_b, 0, tag=77),
+        ])
+    for req in reqs_fifo:
+        req.wait()
+    torch.gaudi.synchronize(mod_id)
+    if rank == 1:
+        assert torch.equal(r77_a.cpu(), _make_pattern(0, 256, torch.int32, salt=771))
+        assert torch.equal(r77_b.cpu(), _make_pattern(0, 256, torch.int32, salt=772))
+
     # Clean hardware barrier before process exit (avoids TCPStore teardown race).
     be.all_reduce_bf16(torch.ones(16, dtype=torch.bfloat16, device=dev), None, False)
     torch.gaudi.synchronize(mod_id)
