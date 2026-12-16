@@ -2113,3 +2113,40 @@ def test_e6_indexing_dtype_contracts_and_c_abi_version(module):
         ref_sa32 = x.cpu().clone().scatter_add_(1, idx_i32.cpu(), src.cpu())
         assert torch.equal(got_sa32, ref_sa32)
 
+    # Exact 64-bit int64 scatter_ (both src and scalar) + wider src stride & smaller outer index dims
+    assert torch_gaudirt._C.c_api_version() >= 20003
+    hi_vals = torch.tensor(
+        [
+            [(1 << 40) + 11, -(1 << 45) - 22, (1 << 50) + 33, -(1 << 38) - 44],
+            [(1 << 42) + 55, -(1 << 47) - 66, (1 << 52) + 77, -(1 << 39) - 88],
+            [(1 << 41) + 99, -(1 << 46) - 10, (1 << 51) + 20, -(1 << 37) - 30],
+        ],
+        dtype=torch.int64,
+    )
+    # 2D wider src (3x4) > index (2x2) <= self (3x5) along both outer and scatter dim
+    self_2d = torch.full((3, 5), -(1 << 41), dtype=torch.int64)
+    idx_2d = torch.tensor([[4, 1], [0, 3]], dtype=torch.int64)
+    got_2d = self_2d.to(dev).scatter_(1, idx_2d.to(dev), hi_vals.to(dev)).cpu()
+    ref_2d = self_2d.clone().scatter_(1, idx_2d, hi_vals)
+    assert torch.equal(got_2d, ref_2d), f"int64 wider-src scatter_ mismatch:\n{got_2d}\nvs\n{ref_2d}"
+
+    # 2D int64 scalar fill with high bits preserved
+    sc_val = (1 << 48) + 123456789
+    got_sc = self_2d.to(dev).scatter_(1, idx_2d.to(dev), sc_val).cpu()
+    ref_sc = self_2d.clone().scatter_(1, idx_2d, sc_val)
+    assert torch.equal(got_sc, ref_sc), f"int64 scalar scatter_ mismatch:\n{got_sc}\nvs\n{ref_sc}"
+
+    # dim=0 scatter_ with wider src & int64 high bits
+    idx_d0 = torch.tensor([[2, 0], [1, 2]], dtype=torch.int64)
+    got_d0 = self_2d.to(dev).scatter_(0, idx_d0.to(dev), hi_vals.to(dev)).cpu()
+    ref_d0 = self_2d.clone().scatter_(0, idx_d0, hi_vals)
+    assert torch.equal(got_d0, ref_d0), f"int64 dim=0 scatter_ mismatch:\n{got_d0}\nvs\n{ref_d0}"
+
+    # FP32 wider src (3x5) > index (2x2)
+    sf = torch.zeros((3, 6), dtype=torch.float32)
+    src_f = torch.arange(15, dtype=torch.float32).reshape(3, 5) + 10.0
+    got_f = sf.to(dev).scatter_(1, idx_2d.to(dev), src_f.to(dev)).cpu()
+    ref_f = sf.clone().scatter_(1, idx_2d, src_f)
+    assert torch.equal(got_f, ref_f)
+
+

@@ -5066,6 +5066,18 @@ at::Tensor& gaudi_scatter_src_inplace(at::Tensor& self, int64_t dim,
   const int64_t ndim = self.dim();
   const int64_t d = (dim < 0) ? (dim + ndim) : dim;
   TORCH_CHECK(ndim >= 1 && d >= 0 && d < ndim, "gaudi::scatter_: dim out of range");
+  TORCH_CHECK(index.dim() == ndim, "gaudi::scatter_: index must have same ndim as self");
+  TORCH_CHECK(src.dim() == ndim, "gaudi::scatter_: src must have same ndim as self");
+  TORCH_CHECK(src.scalar_type() == self.scalar_type(),
+              "gaudi::scatter_: Expected self.dtype to be equal to src.dtype");
+  for (int64_t k = 0; k < ndim; ++k) {
+    TORCH_CHECK(src.size(k) >= index.size(k),
+                "gaudi::scatter_: src.size(", k, ") must be >= index.size(", k, ")");
+    if (k != d) {
+      TORCH_CHECK(index.size(k) <= self.size(k),
+                  "gaudi::scatter_: index.size(", k, ") must be <= self.size(", k, ")");
+    }
+  }
   if (index.numel() == 0) return self;
   require_int_index_dtype(index, "scatter_()");
   if (ndim > 1 && d != ndim - 1) {
@@ -5077,34 +5089,53 @@ at::Tensor& gaudi_scatter_src_inplace(at::Tensor& self, int64_t dim,
 
   if (ndim == 1) {
     at::Tensor idx_c = index.is_contiguous() ? index : index.contiguous();
-    at::Tensor src_c = src.is_contiguous() ? src : src.contiguous();
+    at::Tensor src_sub = (src.size(0) == index.size(0)) ? src : src.narrow(0, 0, index.size(0));
+    at::Tensor src_c = src_sub.is_contiguous() ? src_sub : src_sub.contiguous();
     launch_row_scatter_tensor(dev, src_c, idx_c, self, false, /*check_oob=*/true);
     return self;
   }
-  if (self.scalar_type() == at::kLong) {
-    at::Tensor dst_i32 = cast_i64_to_i32_device(self);
-    at::Tensor src_i32 = cast_i64_to_i32_device(src);
-    gaudi_scatter_src_inplace(dst_i32, d, index, src_i32);
-    gaudi_copy_from(cast_i32_to_i64_device(dst_i32), self, false);
-    return self;
-  }
 
+  // Narrow outer dims of `self` and `src` to match `index` (PyTorch allows index.size(k) <= self.size(k)
+  // and src.size(k) >= index.size(k) for all outer dims k != d).
+  at::Tensor self_sub = self;
+  at::Tensor src_sub = src;
+  bool self_needs_copyback = false;
+  for (int64_t k = 0; k < ndim - 1; ++k) {
+    if (self_sub.size(k) != index.size(k)) {
+      self_sub = self_sub.narrow(k, 0, index.size(k));
+    }
+    if (src_sub.size(k) != index.size(k)) {
+      src_sub = src_sub.narrow(k, 0, index.size(k));
+    }
+  }
+  at::Tensor dst_work = self_sub;
+  if (!dst_work.is_contiguous()) {
+    dst_work = dst_work.contiguous();
+    self_needs_copyback = true;
+  }
   at::Tensor idx = index.is_contiguous() ? index : index.contiguous();
-  at::Tensor s_c = src.is_contiguous() ? src : src.contiguous();
+  at::Tensor s_c = src_sub.is_contiguous() ? src_sub : src_sub.contiguous();
   uint32_t rows = 0u, dst_cols = 0u;
-  flatten_2d_shape(self, rows, dst_cols);
-  const uint32_t src_cols = static_cast<uint32_t>(idx.size(-1));
+  flatten_2d_shape(dst_work, rows, dst_cols);
+  const uint32_t idx_cols = static_cast<uint32_t>(idx.size(-1));
+  const uint32_t src_cols = static_cast<uint32_t>(s_c.size(-1));
+  const bool data_is_i64 = (self.scalar_type() == at::kLong);
+  const uint32_t dt = data_is_i64 ? GRT_DTYPE_INT32
+                                  : to_grt_dtype(self.scalar_type(), "gaudi::scatter_");
   ScopedContext ctx(dev);
   const grt_addr_t sa = resolve_tensor_addr(dev, s_c);
   const grt_addr_t ia = resolve_tensor_addr(dev, idx);
-  const grt_addr_t da = resolve_tensor_addr(dev, self);
-  check_grt(grt_op_scatter_dim1(
-                ctx, sa, ia, da, rows, src_cols, dst_cols,
-                to_grt_dtype(self.scalar_type(), "gaudi::scatter_"),
+  const grt_addr_t da = resolve_tensor_addr(dev, dst_work);
+  check_grt(grt_op_scatter_dim1_v2(
+                ctx, sa, ia, da, rows, idx_cols, src_cols, dst_cols,
+                dt, data_is_i64 ? 1u : 0u,
                 (idx.scalar_type() == at::kLong) ? 1u : 0u,
-                /*fill_scalar=*/0u, 0u, /*check_oob=*/1u),
-            "grt_op_scatter_dim1");
-  track_op(ctx, {{sa, tensor_nbytes(s_c)}, {ia, tensor_nbytes(idx)}}, {{da, tensor_nbytes(self)}});
+                /*fill_scalar=*/0u, 0ull, /*check_oob=*/1u),
+            "grt_op_scatter_dim1_v2");
+  track_op(ctx, {{sa, tensor_nbytes(s_c)}, {ia, tensor_nbytes(idx)}}, {{da, tensor_nbytes(dst_work)}});
+  if (self_needs_copyback) {
+    gaudi_copy_from(dst_work, self_sub, false);
+  }
   return self;
 }
 
@@ -5116,6 +5147,13 @@ at::Tensor& gaudi_scatter_value_inplace(at::Tensor& self, int64_t dim,
   const int64_t ndim = self.dim();
   const int64_t d = (dim < 0) ? (dim + ndim) : dim;
   TORCH_CHECK(ndim >= 1 && d >= 0 && d < ndim, "gaudi::scatter_.value: dim out of range");
+  TORCH_CHECK(index.dim() == ndim, "gaudi::scatter_.value: index must have same ndim as self");
+  for (int64_t k = 0; k < ndim; ++k) {
+    if (k != d) {
+      TORCH_CHECK(index.size(k) <= self.size(k),
+                  "gaudi::scatter_.value: index.size(", k, ") must be <= self.size(", k, ")");
+    }
+  }
   if (index.numel() == 0) return self;
   require_int_index_dtype(index, "scatter_()");
   if (ndim > 1 && d != ndim - 1) {
@@ -5125,28 +5163,45 @@ at::Tensor& gaudi_scatter_value_inplace(at::Tensor& self, int64_t dim,
     return self;
   }
 
-  if (self.scalar_type() == at::kLong) {
-    at::Tensor dst_i32 = cast_i64_to_i32_device(self);
-    gaudi_scatter_value_inplace(dst_i32, d, index, value);
-    gaudi_copy_from(cast_i32_to_i64_device(dst_i32), self, false);
-    return self;
+  at::Tensor self_sub = self;
+  bool self_needs_copyback = false;
+  for (int64_t k = 0; k < ndim - 1; ++k) {
+    if (self_sub.size(k) != index.size(k)) {
+      self_sub = self_sub.narrow(k, 0, index.size(k));
+    }
   }
-
+  at::Tensor dst_work = self_sub;
+  if (!dst_work.is_contiguous()) {
+    dst_work = dst_work.contiguous();
+    self_needs_copyback = true;
+  }
   at::Tensor idx = index.is_contiguous() ? index : index.contiguous();
   uint32_t rows = 0u, dst_cols = 0u;
-  flatten_2d_shape(self, rows, dst_cols);
-  const uint32_t src_cols = static_cast<uint32_t>(idx.size(-1));
-  const uint32_t bits = encode_scatter_scalar_bits(self.scalar_type(), value);
+  flatten_2d_shape(dst_work, rows, dst_cols);
+  const uint32_t idx_cols = static_cast<uint32_t>(idx.size(-1));
+  const bool data_is_i64 = (self.scalar_type() == at::kLong);
+  const uint32_t dt = data_is_i64 ? GRT_DTYPE_INT32
+                                  : to_grt_dtype(self.scalar_type(), "gaudi::scatter_.value");
+  uint64_t bits64 = 0ull;
+  if (data_is_i64) {
+    const int64_t v = value.to<int64_t>();
+    std::memcpy(&bits64, &v, sizeof(bits64));
+  } else {
+    bits64 = static_cast<uint64_t>(encode_scatter_scalar_bits(self.scalar_type(), value));
+  }
   ScopedContext ctx(dev);
   const grt_addr_t ia = resolve_tensor_addr(dev, idx);
-  const grt_addr_t da = resolve_tensor_addr(dev, self);
-  check_grt(grt_op_scatter_dim1(
-                ctx, kNullGrtAddr, ia, da, rows, src_cols, dst_cols,
-                to_grt_dtype(self.scalar_type(), "gaudi::scatter_.value"),
+  const grt_addr_t da = resolve_tensor_addr(dev, dst_work);
+  check_grt(grt_op_scatter_dim1_v2(
+                ctx, kNullGrtAddr, ia, da, rows, idx_cols, idx_cols, dst_cols,
+                dt, data_is_i64 ? 1u : 0u,
                 (idx.scalar_type() == at::kLong) ? 1u : 0u,
-                /*fill_scalar=*/1u, bits, /*check_oob=*/1u),
-            "grt_op_scatter_dim1");
-  track_op(ctx, {{ia, tensor_nbytes(idx)}}, {{da, tensor_nbytes(self)}});
+                /*fill_scalar=*/1u, bits64, /*check_oob=*/1u),
+            "grt_op_scatter_dim1_v2");
+  track_op(ctx, {{ia, tensor_nbytes(idx)}}, {{da, tensor_nbytes(dst_work)}});
+  if (self_needs_copyback) {
+    gaudi_copy_from(dst_work, self_sub, false);
+  }
   return self;
 }
 
