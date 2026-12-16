@@ -911,6 +911,51 @@ def test_p1_paged_score_short_circuit_and_mme_gate(module):
     g_mme.close()
     assert us_mme < 1200.0, f"MME-tiled 16x16384 too slow: {us_mme:.2f} us"
 
+    # 5. Uncalibrated shape (B=12, H=24, D=96, K=256, C=16384) across act=12 (24/12=2 splits),
+    #    act=6, act=1, and act=0 in ONE captured graph vs exact FP32 CPU reference.
+    B_u, H_u, D_u, K_u, C_u = 12, 24, 96, 256, 16384
+    torch.manual_seed(911)
+    q_u_cpu = torch.randint(-2, 3, (B_u, H_u, D_u)).to(torch.bfloat16)
+    w_u_cpu = torch.randint(1, 4, (B_u, H_u)).to(torch.float32)
+    k_u_cpu = torch.randint(-2, 3, (C_u, D_u)).to(torch.bfloat16)
+    st_u = torch.arange(C_u, dtype=torch.int32).unsqueeze(0).expand(B_u, C_u).contiguous().to(dev)
+    q_u, w_u, k_u = q_u_cpu.to(dev), w_u_cpu.to(dev), k_u_cpu.to(dev)
+    ov_u = torch.empty((B_u, K_u), dtype=torch.float32, device=dev)
+    oi_u = torch.empty((B_u, K_u), dtype=torch.int32, device=dev)
+    rl_u = torch.full((B_u,), C_u, dtype=torch.int32, device=dev)
+    with torch.gaudi.graph(module) as g_u:
+        torch.ops.gaudi.paged_weighted_score_topk_out(
+            q_u, w_u, k_u, st_u, ov_u, oi_u, None, rl_u, None, C_u, 1, 0, 0
+        )
+    for lens_u in (
+        [C_u] * B_u,                                                    # act == 12 (exact 24/12=2 splits)
+        [C_u, C_u, 1024, 4096, 8192, C_u, 128, 0, 64, 256, 0, 100],     # mixed act == 6
+        [C_u] + [0] * (B_u - 1),                                        # act == 1
+        [0] * B_u,                                                      # act == 0 (all-skipped)
+    ):
+        rl_u.copy_(torch.tensor(lens_u, dtype=torch.int32))
+        ov_u.fill_(-555.0)
+        oi_u.fill_(-555)
+        g_u.replay()
+        torch.gaudi.synchronize(module)
+        ov_c, oi_c = ov_u.cpu(), oi_u.cpu()
+        for b_i, ln in enumerate(lens_u):
+            if ln == 0:
+                assert (oi_c[b_i] == -1).all()
+                continue
+            m_k = min(K_u, ln)
+            idx_b = oi_c[b_i, :m_k].long()
+            assert (idx_b >= 0).all() and (idx_b < ln).all()
+            assert torch.equal(idx_b, idx_b.sort().values)
+            ref_at = (
+                w_u_cpu[b_i].float()[:, None]
+                * (q_u_cpu[b_i].float() @ k_u_cpu[idx_b].float().T).clamp_min(0.0)
+            ).sum(dim=0)
+            torch.testing.assert_close(ov_c[b_i, :m_k], ref_at, rtol=1e-3, atol=1e-2)
+            if m_k < K_u:
+                assert (oi_c[b_i, m_k:] == -1).all()
+    g_u.close()
+
 
 def test_p02_profiler_indirect_table_and_moe_hbm_unknown(module):
     """Verify quantized_embedding_gather and Phase-2 FP8 MoE dequant mark full tables DynamicUnknown."""
@@ -1588,7 +1633,7 @@ def test_d3_scatter_add_gate(module):
     assert torch.equal(buf_d.cpu(), ref_g)
 
     with pytest.raises(RuntimeError):
-        buf_d.scatter_add_(0, torch.zeros((4,), dtype=torch.int32, device=dev), torch.ones((4,), dtype=torch.int32, device=dev))
+        buf_d.scatter_add_(0, torch.zeros((4,), dtype=torch.float32, device=dev), torch.ones((4,), dtype=torch.int32, device=dev))
     with pytest.raises(RuntimeError):
         buf_d.scatter_add_(0, torch.zeros((4,), dtype=torch.int64, device=dev), torch.ones((4,), dtype=torch.float32, device=dev))
 
@@ -2022,18 +2067,49 @@ def test_e5_mixed_length_paged_score_compaction_and_roofline_moe_gate(module):
     assert p_wide_128["resolved_mode"] == "hybrid_mme"
 
 
+def test_e6_indexing_dtype_contracts_and_c_abi_version(module):
+    """Verify public indexing ops match PyTorch CPU index dtype contracts and C-ABI version handshake."""
+    import torch_gaudirt
 
+    dev = f"gaudi:{module}"
+    assert torch_gaudirt._C.c_api_version() >= 20002
 
-
-
-
-
-
-
-
-
-
-
-
-
+    for data_dt in (torch.float32, torch.int64):
+        x = torch.tensor([[11, 22, 33]], dtype=data_dt, device=dev)
+        src = torch.tensor([[99, 88]], dtype=data_dt, device=dev)
+        for bad_dt in (torch.float32, torch.bfloat16, torch.bool):
+            bad_idx = torch.zeros((1, 2), dtype=bad_dt, device=dev)
+            bad_1d = torch.zeros((2,), dtype=bad_dt, device=dev)
+            with pytest.raises(RuntimeError):
+                torch.gather(x, 1, bad_idx)
+            with pytest.raises(RuntimeError):
+                x.clone().scatter_(1, bad_idx, src)
+            with pytest.raises(RuntimeError):
+                x.clone().scatter_(1, bad_idx, 5)
+            with pytest.raises(RuntimeError):
+                x.clone().index_fill_(1, bad_1d, 0)
+            with pytest.raises(RuntimeError):
+                torch.index_select(x, 1, bad_1d)
+            with pytest.raises(RuntimeError):
+                x.clone().scatter_add_(1, bad_idx, src)
+        # Empty non-int indices match PyTorch CPU semantics:
+        #   - gather / scatter_ / scatter_add_ return empty/unchanged cleanly when index.numel() == 0
+        #   - index_fill_ strictly requires int64 index even when index.numel() == 0
+        #   - scatter_add_ also accepts non-empty int32 index identically to CPU
+        empty_f32 = torch.empty((1, 0), dtype=torch.float32, device=dev)
+        empty_src = torch.empty((1, 0), dtype=data_dt, device=dev)
+        out_empty = torch.gather(x, 1, empty_f32)
+        assert out_empty.shape == (1, 0) and out_empty.dtype == data_dt
+        x_sc = x.clone().scatter_(1, empty_f32, empty_src)
+        assert torch.equal(x_sc.cpu(), x.cpu())
+        x_sv = x.clone().scatter_(1, empty_f32, 5)
+        assert torch.equal(x_sv.cpu(), x.cpu())
+        x_sa = x.clone().scatter_add_(1, empty_f32, empty_src)
+        assert torch.equal(x_sa.cpu(), x.cpu())
+        with pytest.raises((RuntimeError, IndexError)):
+            x.clone().index_fill_(1, torch.empty((0,), dtype=torch.float32, device=dev), 0)
+        idx_i32 = torch.tensor([[0, 2]], dtype=torch.int32, device=dev)
+        got_sa32 = x.clone().scatter_add_(1, idx_i32, src).cpu()
+        ref_sa32 = x.cpu().clone().scatter_add_(1, idx_i32.cpu(), src.cpu())
+        assert torch.equal(got_sa32, ref_sa32)
 

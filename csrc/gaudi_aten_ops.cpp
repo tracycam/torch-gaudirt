@@ -4577,12 +4577,19 @@ at::Tensor& gaudi_index_put_impl_(at::Tensor& self,
   TORCH_CHECK(false, "gaudi::_index_put_impl_: unsupported index pattern");
 }
 
+void require_int_index_dtype(const at::Tensor& idx, const char* op_name) {
+  TORCH_CHECK(idx.scalar_type() == at::kInt || idx.scalar_type() == at::kLong,
+              op_name, ": Expected dtype int32/int64 for index, got ", idx.scalar_type());
+}
+
 at::Tensor& gaudi_index_fill_scalar_(at::Tensor& self,
                                      int64_t dim,
                                      const at::Tensor& index,
                                      const at::Scalar& value) {
   const int dev = require_gaudi_device(self, "gaudi::index_fill_");
   require_gaudi_device(index, "gaudi::index_fill_ index", dev);
+  TORCH_CHECK(index.dim() <= 1 && index.scalar_type() == at::kLong,
+              "index_fill_(): Expected dtype int64 for index, got ", index.scalar_type());
   if (self.numel() == 0 || index.numel() == 0) return self;
   const int64_t d = at::maybe_wrap_dim(dim, self.dim());
   c10::List<std::optional<at::Tensor>> idx_list;
@@ -4600,6 +4607,8 @@ at::Tensor& gaudi_index_fill_tensor_(at::Tensor& self,
   TORCH_CHECK(value.dim() == 0, "gaudi::index_fill_: value must be a 0-dim scalar tensor");
   const int dev = require_gaudi_device(self, "gaudi::index_fill_");
   require_gaudi_device(index, "gaudi::index_fill_ index", dev);
+  TORCH_CHECK(index.dim() <= 1 && index.scalar_type() == at::kLong,
+              "index_fill_(): Expected dtype int64 for index, got ", index.scalar_type());
   if (self.numel() == 0 || index.numel() == 0) return self;
   const int64_t d = at::maybe_wrap_dim(dim, self.dim());
   c10::List<std::optional<at::Tensor>> idx_list;
@@ -4636,6 +4645,7 @@ at::Tensor& gaudi_gather_out(const at::Tensor& self, int64_t dim, const at::Tens
   TORCH_CHECK(out.is_contiguous() && out.scalar_type() == self.scalar_type(),
               "gaudi::gather: contiguous matching-dtype out required");
   if (out.numel() == 0) return out;
+  require_int_index_dtype(index, "gather()");
 
   if (ndim == 1) {
     return gaudi_index_select_out(self, 0, index, out);
@@ -5057,6 +5067,7 @@ at::Tensor& gaudi_scatter_src_inplace(at::Tensor& self, int64_t dim,
   const int64_t d = (dim < 0) ? (dim + ndim) : dim;
   TORCH_CHECK(ndim >= 1 && d >= 0 && d < ndim, "gaudi::scatter_: dim out of range");
   if (index.numel() == 0) return self;
+  require_int_index_dtype(index, "scatter_()");
   if (ndim > 1 && d != ndim - 1) {
     at::Tensor self_m = self.movedim(d, -1).contiguous();
     gaudi_scatter_src_inplace(self_m, ndim - 1, index.movedim(d, -1), src.movedim(d, -1));
@@ -5106,6 +5117,7 @@ at::Tensor& gaudi_scatter_value_inplace(at::Tensor& self, int64_t dim,
   const int64_t d = (dim < 0) ? (dim + ndim) : dim;
   TORCH_CHECK(ndim >= 1 && d >= 0 && d < ndim, "gaudi::scatter_.value: dim out of range");
   if (index.numel() == 0) return self;
+  require_int_index_dtype(index, "scatter_()");
   if (ndim > 1 && d != ndim - 1) {
     at::Tensor self_m = self.movedim(d, -1).contiguous();
     gaudi_scatter_value_inplace(self_m, ndim - 1, index.movedim(d, -1), value);
@@ -5154,8 +5166,6 @@ at::Tensor& gaudi_scatter_add_inplace(at::Tensor& self, int64_t dim,
   const int dev = require_gaudi_device(self, "gaudi::scatter_add_");
   require_gaudi_device(index, "gaudi::scatter_add_ index", dev);
   require_gaudi_device(src, "gaudi::scatter_add_ src", dev);
-  TORCH_CHECK(index.scalar_type() == at::kLong,
-              "scatter_add_(): Expected dtype int64 for index, got ", index.scalar_type());
   TORCH_CHECK(self.scalar_type() == src.scalar_type(),
               "scatter_add_(): Expected self.dtype to be equal to src.dtype (",
               self.scalar_type(), " vs ", src.scalar_type(), ")");
@@ -5180,6 +5190,7 @@ at::Tensor& gaudi_scatter_add_inplace(at::Tensor& self, int64_t dim,
     }
   }
   if (index.numel() == 0 || self.numel() == 0) return self;
+  require_int_index_dtype(index, "scatter_add_()");
 
   const at::ScalarType st = self.scalar_type();
   const bool data_is_i64 = (st == at::kLong);
@@ -5241,7 +5252,8 @@ at::Tensor& gaudi_scatter_add_inplace(at::Tensor& self, int64_t dim,
                 ctx, da, ia, sa,
                 static_cast<uint32_t>(outer), static_cast<uint32_t>(dst_dim),
                 static_cast<uint32_t>(src_dim), static_cast<uint32_t>(inner),
-                data_dt, data_is_i64 ? 1u : 0u, /*idx_is_i64=*/1u, /*check_oob=*/1u),
+                data_dt, data_is_i64 ? 1u : 0u,
+                (idx_c.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
             "grt_op_scatter_add_axis");
   track_op(ctx, {{ia, tensor_nbytes(idx_c)}, {sa, tensor_nbytes(src_c)}},
            {{da, tensor_nbytes(dst_sub)}});
