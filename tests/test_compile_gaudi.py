@@ -609,4 +609,99 @@ def test_sound_by_default_alias_properties_and_indexing():
     torch.testing.assert_close(xc, xc0)
 
 
+def test_overlapping_inputs_aten_split_and_reshape_as():
+    """Regressions for overlapping input storage, aten.split.Tensor, reshape_as, and returned views."""
+    dev = _need_device()
+
+    # 1. Overlapping inputs `f(x, x[:, 1:])` on CPU and `f(x, x[1:])` on Gaudi2
+    def fn_overlap(x, z):
+        y = x.clone()
+        z.add_(10.0)
+        return y * 2.0
+
+    torch._dynamo.reset()
+    c_ov_cpu = torch.compile(fn_overlap, backend="gaudi", fullgraph=True)
+    x_cpu = torch.arange(6.0).reshape(2, 3)
+    x_cpu_ref = x_cpu.clone()
+    ref_cpu = fn_overlap(x_cpu_ref, x_cpu_ref[:, 1:])
+    got_cpu = c_ov_cpu(x_cpu, x_cpu[:, 1:])
+    torch.testing.assert_close(got_cpu, ref_cpu)
+    torch.testing.assert_close(x_cpu, x_cpu_ref)
+
+    torch._dynamo.reset()
+    c_ov_dev = torch.compile(fn_overlap, backend="gaudi", fullgraph=True)
+    x_dev = torch.arange(6.0).reshape(2, 3).to(dev)
+    x_dev_ref = x_dev.clone()
+    ref_dev = fn_overlap(x_dev_ref, x_dev_ref[1:])
+    got_dev = c_ov_dev(x_dev, x_dev[1:])
+    torch.testing.assert_close(got_dev.cpu(), ref_dev.cpu())
+    torch.testing.assert_close(x_dev.cpu(), x_dev_ref.cpu())
+
+    # 2. Direct `torch.ops.aten.split.Tensor` + `reshape_as` + returned view alias preservation
+    def fn_aten_split(x):
+        y = x.clone()
+        a, _b = torch.ops.aten.split.Tensor(y, 2, 0)
+        a.add_(3.0)
+        return y - x
+
+    def fn_reshape_as(x, target):
+        y = x.clone()
+        y.reshape_as(target).add_(4.0)
+        return y - x
+
+    def fn_return_view(x):
+        return x.view(-1)
+
+    for target_dev in ("cpu", dev):
+        torch._dynamo.reset()
+        c_sp = torch.compile(fn_aten_split, backend="gaudi", fullgraph=True)
+        x0 = torch.arange(12.0).reshape(4, 3)
+        x = x0.clone().to(target_dev)
+        torch.testing.assert_close(c_sp(x).cpu(), fn_aten_split(x0.clone()))
+        torch.testing.assert_close(x.cpu(), x0)
+
+        torch._dynamo.reset()
+        c_ra = torch.compile(fn_reshape_as, backend="gaudi", fullgraph=True)
+        t0 = torch.empty(3, 4)
+        x = x0.clone().to(target_dev)
+        torch.testing.assert_close(c_ra(x, t0.to(target_dev)).cpu(), fn_reshape_as(x0.clone(), t0))
+        torch.testing.assert_close(x.cpu(), x0)
+
+        torch._dynamo.reset()
+        c_rv = torch.compile(fn_return_view, backend="gaudi", fullgraph=True)
+        x = x0.clone().to(target_dev)
+        v = c_rv(x)
+        v.add_(1.0)
+        torch.testing.assert_close(x.cpu(), x0 + 1.0)
+
+
+def test_fallback_returns_unmodified_graph_on_lowering_error(monkeypatch):
+    """Verify an exception during VLIW lowering returns the untouched original GraphModule."""
+    import torch.fx as fx
+    import torch_gaudirt.compile as compile_mod
+
+    def simple(x):
+        return (x + 1.0) * 2.0
+
+    gm = fx.symbolic_trace(simple)
+    orig_code = gm.code
+    orig_nodes = [n.name for n in gm.graph.nodes]
+
+    def boom(work_gm):
+        # Mutate work_gm before raising to prove original `gm` is isolated.
+        for n in list(work_gm.graph.nodes):
+            if n.op == "call_function":
+                n.meta["poison"] = True
+        raise RuntimeError("injected lowering failure")
+
+    monkeypatch.setattr(compile_mod, "_partition_and_lower_codegen", boom)
+    res = compile_mod._gaudi_fw_compiler(gm, [torch.randn(4, 8)])
+    assert res is gm
+    assert gm.code == orig_code
+    assert [n.name for n in gm.graph.nodes] == orig_nodes
+    assert all("poison" not in n.meta for n in gm.graph.nodes)
+
+
+
+
 
