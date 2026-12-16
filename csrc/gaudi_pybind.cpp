@@ -298,6 +298,16 @@ PYBIND11_MODULE(_C, m) {
   m.doc() = "torch-gaudirt native PrivateUse1 ('gaudi') extension over GaudiRT L3a libgaudirt_c.so";
 
 #if TORCH_GAUDIRT_WITH_DEVICE
+  const uint32_t rt_abi = grt_c_api_version();
+  const uint32_t built_abi = GRT_C_API_VERSION;
+  if ((rt_abi / 10000u) != (built_abi / 10000u) || rt_abi < built_abi) {
+    throw std::runtime_error(
+        "torch_gaudirt: incompatible libgaudirt_c.so C-ABI version " +
+        std::to_string(rt_abi) + " (extension requires major " +
+        std::to_string(built_abi / 10000u) + ", version >= " +
+        std::to_string(built_abi) + ")");
+  }
+  m.def("c_api_version", []() -> uint32_t { return grt_c_api_version(); });
   m.def("has_device_support", []() -> bool { return true; });
   m.def("device_count", []() -> int { return kMaxGaudiDevices; });
   m.def("current_device", &current_device);

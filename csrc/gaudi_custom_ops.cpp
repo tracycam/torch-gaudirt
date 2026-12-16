@@ -2262,7 +2262,7 @@ void verify_tree_sample_out_impl(const at::Tensor& candidates,
   const grt_addr_t opa = resolve_tensor_addr(dev, out_predicts);
   const grt_addr_t aia = resolve_tensor_addr(dev, out_accept_index);
   const grt_addr_t ana = resolve_tensor_addr(dev, out_accept_num);
-  check_grt(grt_op_verify_tree_sample(
+  check_grt(grt_op_verify_tree_sample_v2(
                 ctx, ca, ria, rna, rsa, usa, ufa, tpa,
                 has_draft ? dpa : kNullGrtAddr,
                 opa, aia, ana,
@@ -2271,7 +2271,7 @@ void verify_tree_sample_out_impl(const at::Tensor& candidates,
                 uniform_cols, draft_cols,
                 static_cast<float>(threshold_single), static_cast<float>(threshold_acc),
                 use_rejection ? 1u : 0u),
-            "grt_op_verify_tree_sample");
+            "grt_op_verify_tree_sample_v2");
   std::vector<TensorSpan> ins = {
       {ca, tensor_nbytes(candidates)}, {ria, tensor_nbytes(retrieve_index)},
       {rna, tensor_nbytes(retrieve_next_token)}, {rsa, tensor_nbytes(retrieve_next_sib)},
