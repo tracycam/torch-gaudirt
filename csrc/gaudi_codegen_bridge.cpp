@@ -347,8 +347,15 @@ class CompiledCodegenKernel {
 
     const at::Tensor& ref = raw_inputs[shape_ref_idx_];
     std::vector<int64_t> out_2d_shape;
-    int64_t rows64 = 0;
+    int64_t rows64 = 1;
     int64_t cols64 = 0;
+    auto prod_leading = [](const std::vector<int64_t>& shape) -> int64_t {
+      int64_t p = 1;
+      for (size_t i = 0; i + 1 < shape.size(); ++i) {
+        p *= shape[i];
+      }
+      return p;
+    };
     if (in_kinds_[shape_ref_idx_] == InputKind::SplitPair) {
       TORCH_CHECK(ref.dim() >= 1 && (ref.size(-1) % 2) == 0,
                   "CodegenKernel(", name_, "): split anchor must have even last dim, got ",
@@ -356,7 +363,7 @@ class CompiledCodegenKernel {
       cols64 = ref.size(-1) / 2;
       out_2d_shape.assign(ref.sizes().begin(), ref.sizes().end());
       out_2d_shape.back() = cols64;
-      rows64 = (cols64 == 0) ? 0 : (ref.numel() / (2 * cols64));
+      rows64 = prod_leading(out_2d_shape);
     } else if (ref.dim() == 0) {
       rows64 = 1;
       cols64 = 1;
@@ -367,7 +374,7 @@ class CompiledCodegenKernel {
     } else {
       cols64 = ref.size(-1);
       out_2d_shape.assign(ref.sizes().begin(), ref.sizes().end());
-      rows64 = (cols64 == 0) ? 0 : (ref.numel() / cols64);
+      rows64 = prod_leading(out_2d_shape);
     }
 
     TORCH_CHECK(rows64 >= 0 && cols64 >= 0 &&
@@ -379,6 +386,7 @@ class CompiledCodegenKernel {
     // Allocate outputs with exact PyTorch shapes (handles zero-length tensors cleanly).
     std::vector<at::Tensor> outs;
     outs.reserve(out_dtypes_.size());
+    bool all_outputs_empty = true;
     for (size_t oi = 0u; oi < out_dtypes_.size(); ++oi) {
       std::vector<int64_t> oshape;
       if (out_is_row_scalar_[oi]) {
@@ -391,12 +399,19 @@ class CompiledCodegenKernel {
       } else {
         oshape = out_2d_shape;
       }
-      outs.push_back(at::empty(oshape, ref.options().dtype(out_dtypes_[oi])));
+      at::Tensor out_t = at::empty(oshape, ref.options().dtype(out_dtypes_[oi]));
+      if (out_t.numel() != 0) {
+        all_outputs_empty = false;
+      }
+      outs.push_back(std::move(out_t));
     }
 
-    if (rows64 == 0 || cols64 == 0) {
+    if (all_outputs_empty) {
       return pack_outputs(outs);
     }
+    TORCH_CHECK(rows64 > 0 && cols64 > 0,
+                "CodegenKernel(", name_, "): cannot execute reduction with empty reduction axis "
+                "(rows=", rows64, ", cols=", cols64, ") when output is non-empty");
 
     const uint32_t rows = static_cast<uint32_t>(rows64);
     const uint32_t cols = static_cast<uint32_t>(cols64);

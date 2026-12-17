@@ -3611,8 +3611,15 @@ at::Tensor& launch_gaudi_row_reduce_out(const at::Tensor& self,
 
   if (self.numel() == 0) {
     if (out.numel() > 0) {
-      if (kind == ReduceKind::Sum || kind == ReduceKind::Any) gaudi_fill_scalar_(out, at::Scalar(0));
-      else if (kind == ReduceKind::All) gaudi_fill_scalar_(out, at::Scalar(1));
+      if (kind == ReduceKind::Sum || kind == ReduceKind::Any) {
+        gaudi_fill_scalar_(out, at::Scalar(0));
+      } else if (kind == ReduceKind::All) {
+        gaudi_fill_scalar_(out, at::Scalar(1));
+      } else if (kind == ReduceKind::Mean) {
+        gaudi_fill_scalar_(out, at::Scalar(std::numeric_limits<double>::quiet_NaN()));
+      } else if (kind == ReduceKind::Max || kind == ReduceKind::Min) {
+        TORCH_CHECK(false, tag, ": Expected reduction dim to have non-zero size");
+      }
     }
     return out;
   }

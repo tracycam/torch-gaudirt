@@ -19,9 +19,11 @@ Architecture (strictly layered):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import heapq
 import logging
 import math
 import operator
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import torch
@@ -39,7 +41,10 @@ _COMPILE_STATS: Dict[str, int] = {
     "graphs_compiled": 0,
     "fused_kernels": 0,
     "nodes_fused": 0,
+    "clusters_rejected": 0,
     "vliw_compile_fallbacks": 0,
+    "graph_fallbacks": 0,
+    "compile_time_us": 0,
 }
 
 
@@ -306,28 +311,33 @@ _BINARY_OPS = frozenset(
 
 
 def _classify_bcast(tensor_shape: Sequence[Any], anchor_shape: Sequence[Any]) -> Optional[str]:
-    """Classify `tensor_shape` relative to 2D-flattenable `anchor_shape = (*lead, cols)`."""
-    if _shape_eq(tensor_shape, anchor_shape):
-        return "full"
+    """Classify `tensor_shape` under exact ATen right-aligned broadcasting to `anchor_shape`.
+
+    PyTorch/ATen broadcasts by right-aligning shapes (left-padding the shorter shape with 1s):
+      - `Full2D`: `tensor_shape == anchor_shape`
+      - `ColVec`: left-padded shape is `(1, ..., 1, cols)` (e.g. `(cols,)` or `(1, cols)` against `(R, cols)`)
+      - `RowVec`: left-padded shape is `(*lead, 1)` (e.g. `(R, 1)` against `(R, cols)`)
+
+    Notably, `(2,)` broadcast against `(2, 2)` pads to `(1, 2)` -> `ColVec`, NEVER `RowVec`.
+    """
+    if len(tensor_shape) > len(anchor_shape):
+        return None
     if len(anchor_shape) == 0:
         return "full" if len(tensor_shape) == 0 else None
+    if _shape_eq(tensor_shape, anchor_shape):
+        return "full"
 
+    padded = (1,) * (len(anchor_shape) - len(tensor_shape)) + tuple(tensor_shape)
     lead = anchor_shape[:-1]
     cols = anchor_shape[-1]
 
-    # RowVec: (*lead, 1) or (*lead,) when len(lead) >= 1
-    if len(tensor_shape) == len(anchor_shape) and _dim_is_one(tensor_shape[-1]):
-        if _shape_eq(tensor_shape[:-1], lead):
-            return "row"
-    if len(lead) >= 1 and _shape_eq(tensor_shape, lead):
-        return "row"
-
-    # ColVec: (cols,) or (1, ..., 1, cols)
-    if len(tensor_shape) == 1 and _dim_eq(tensor_shape[0], cols):
+    # ColVec: (1, ..., 1, cols) — varies along last dim, broadcasts across all leading dims.
+    if _dim_eq(padded[-1], cols) and all(_dim_is_one(d) for d in padded[:-1]):
         return "col"
-    if len(tensor_shape) <= len(anchor_shape) and _dim_eq(tensor_shape[-1], cols):
-        if all(_dim_is_one(d) for d in tensor_shape[:-1]):
-            return "col"
+
+    # RowVec: (*lead, 1) — varies along leading dims, broadcasts along last dim.
+    if _dim_is_one(padded[-1]) and _shape_eq(padded[:-1], lead):
+        return "row"
 
     return None
 
@@ -424,6 +434,8 @@ def _detect_native_layer_norm_out(node: fx.Node) -> Optional[_NodeSpec]:
     norm_shape = args[1]
     if not _is_gaudi_tensor(in_v) or in_v.ndim < 1 or in_v.dtype not in _FLOAT_DTYPES:
         return None
+    if isinstance(in_v.shape[-1], int) and in_v.shape[-1] == 0:
+        return None
     if not isinstance(norm_shape, (list, tuple)) or len(norm_shape) != 1:
         return None
     if not _dim_eq(norm_shape[0], in_v.shape[-1]):
@@ -495,20 +507,28 @@ def _propagate_row_scalar_anchor(
     if not tensor_deps:
         return
     inherited_anchor: Optional[Tuple[Any, ...]] = None
+    inherited_keepdim: Optional[bool] = None
     for dep in tensor_deps:
         dsp = prev_specs.get(dep)
         if dsp is None or not dsp.is_row_scalar_out:
             return
+        dep_v = _node_val(dep)
+        if not isinstance(dep_v, torch.Tensor) or not _shape_eq(out_shape, dep_v.shape):
+            return
         if inherited_anchor is None:
             inherited_anchor = dsp.anchor_shape
-        elif not _shape_eq(inherited_anchor, dsp.anchor_shape):
+            inherited_keepdim = dsp.keepdim
+        elif not _shape_eq(inherited_anchor, dsp.anchor_shape) or inherited_keepdim != dsp.keepdim:
             return
-    if inherited_anchor is None:
+    if inherited_anchor is None or inherited_keepdim is None:
         return
-    if _classify_bcast(out_shape, inherited_anchor) == "row":
+    expected_shape = (
+        tuple(inherited_anchor[:-1]) + (1,) if inherited_keepdim else tuple(inherited_anchor[:-1])
+    )
+    if _shape_eq(out_shape, expected_shape):
         spec.anchor_shape = inherited_anchor
         spec.is_row_scalar_out = True
-        spec.keepdim = len(out_shape) == len(inherited_anchor)
+        spec.keepdim = inherited_keepdim
 
 
 def _classify_node(
@@ -822,6 +842,9 @@ def _classify_node(
         in_v = _node_val(args[0])
         if not _is_gaudi_tensor(in_v) or in_v.ndim < 1 or in_v.dtype not in _FLOAT_DTYPES:
             return None
+        # Empty reduction axis (`cols == 0`) has op-specific identity/NaN/error semantics in ATen.
+        if isinstance(in_v.shape[-1], int) and in_v.shape[-1] == 0:
+            return None
         if out_val.dtype not in _FLOAT_DTYPES or out_dt == "fp8":
             return None
         dim = args[1] if len(args) >= 2 else kwargs.get("dim", None)
@@ -849,6 +872,8 @@ def _classify_node(
         in_v = _node_val(args[0])
         if not _is_gaudi_tensor(in_v) or in_v.ndim < 1 or in_v.dtype not in _FLOAT_DTYPES:
             return None
+        if isinstance(in_v.shape[-1], int) and in_v.shape[-1] == 0:
+            return None
         if out_val.dtype not in _FLOAT_DTYPES:
             return None
         dim = args[1] if len(args) >= 2 else kwargs.get("dim", -1)
@@ -874,6 +899,7 @@ def _classify_node(
             not _is_gaudi_tensor(in_v)
             or not _is_gaudi_tensor(w_v)
             or in_v.ndim < 1
+            or (isinstance(in_v.shape[-1], int) and in_v.shape[-1] == 0)
             or in_v.dtype not in _FLOAT_DTYPES
             or w_v.dtype not in _FLOAT_DTYPES
         ):
@@ -900,6 +926,8 @@ def _classify_node(
         in_v = _node_val(args[0])
         norm_shape = args[1]
         if not _is_gaudi_tensor(in_v) or in_v.ndim < 1 or in_v.dtype not in _FLOAT_DTYPES:
+            return None
+        if isinstance(in_v.shape[-1], int) and in_v.shape[-1] == 0:
             return None
         if not isinstance(norm_shape, (list, tuple)) or len(norm_shape) != 1:
             return None
@@ -939,6 +967,8 @@ def _classify_node(
         in_v = _node_val(args[0])
         norm_shape = args[1]
         if not _is_gaudi_tensor(in_v) or in_v.ndim < 1 or in_v.dtype not in _FLOAT_DTYPES:
+            return None
+        if isinstance(in_v.shape[-1], int) and in_v.shape[-1] == 0:
             return None
         if not isinstance(norm_shape, (list, tuple)) or len(norm_shape) != 1:
             return None
@@ -992,130 +1022,509 @@ def _classify_node(
 
 @dataclass
 class _Cluster:
+    """Incrementally maintained convex cluster with O(1)-size boundary tracking (<=16 tensors)."""
+
     nodes: List[fx.Node]
     node_set: Set[fx.Node]
     anchor_shape: Tuple[Any, ...]
-    is_row_reduce: bool = False
+    node_stage: Dict[fx.Node, int]
+    max_stage: int = 0
+    ext_in_counts: Dict[Tuple[fx.Node, str], int] = field(default_factory=dict)
+    ext_in_heap: List[Tuple[int, fx.Node]] = field(default_factory=list)
+    ext_srf_counts: Dict[fx.Node, int] = field(default_factory=dict)
+    ext_out_user_counts: Dict[fx.Node, int] = field(default_factory=dict)
+    ext_user_heap: List[Tuple[int, int, fx.Node]] = field(default_factory=list)
+    ext_read_span: Dict[fx.Node, Tuple[int, int]] = field(default_factory=dict)
+    full_in_count: int = 0
+    row_scalar_ext_out_count: int = 0
     max_in_topo: int = -1
     min_out_topo: int = 1 << 30
+    valid: bool = False
+
+    def peek_max_in_topo(self, extra_internal: Optional[Set[fx.Node]] = None) -> int:
+        while self.ext_in_heap:
+            neg_t, dep = self.ext_in_heap[0]
+            if dep in self.node_set:
+                heapq.heappop(self.ext_in_heap)
+                continue
+            if extra_internal is not None and dep in extra_internal:
+                # Caller handles extra_internal during multi-cluster merge.
+                break
+            return -neg_t
+        return -1
+
+    def peek_min_out_topo(self, newly_absorbed: Optional[Set[fx.Node]] = None) -> Tuple[int, List[Tuple[int, int, fx.Node]]]:
+        """Return `(min_ext_user_topo, temporarily_popped)` in amortized O(deg)."""
+        temp: List[Tuple[int, int, fx.Node]] = []
+        while self.ext_user_heap:
+            t_u, t_p, u = self.ext_user_heap[0]
+            if u in self.node_set:
+                heapq.heappop(self.ext_user_heap)
+                continue
+            if newly_absorbed is not None and u in newly_absorbed:
+                temp.append(heapq.heappop(self.ext_user_heap))
+                continue
+            return t_u, temp
+        return (1 << 30), temp
 
 
-def _cluster_io_and_limits(
-    cluster_nodes: List[fx.Node],
-    node_set: Set[fx.Node],
-    specs: Dict[fx.Node, _NodeSpec],
-    anchor_shape: Tuple[Any, ...],
-    topo: Dict[fx.Node, int],
+def _check_mutable_bounds(
+    read_span: Dict[fx.Node, Tuple[int, int]],
     mutable_op_topos: Dict[fx.Node, List[int]],
-) -> Optional[Tuple[int, int, bool]]:
-    """Validate pure data-dependency convexity, reduce depth, and HW tensor/SRF limits.
-
-    In an AOTAutograd-functionalized graph all standard ATen ops are pure functional;
-    `mutable_op_topos` defensively guards against any unfunctionalized custom op with
-    `schema.is_mutable == True`.
-    """
-    max_in_topo = -1
-    min_out_topo = 1 << 30
-
-    ext_tensor_keys: Set[Tuple[fx.Node, str]] = set()
-    ext_read_span: Dict[fx.Node, Tuple[int, int]] = {}
-    ext_srf_nodes: Set[fx.Node] = set()
-    ext_out_nodes: List[fx.Node] = []
-    has_2d_anchor_in = False
-
-    node_stage: Dict[fx.Node, int] = {}
-    max_stage = 0
-
-    def record_read(dep: fx.Node, reader_topo: int) -> None:
-        if dep in ext_read_span:
-            lo, hi = ext_read_span[dep]
-            ext_read_span[dep] = (min(lo, reader_topo), max(hi, reader_topo))
-        else:
-            ext_read_span[dep] = (reader_topo, reader_topo)
-
-    for n in cluster_nodes:
-        t_idx = topo[n]
-        sp = specs[n]
-        in_stage = 0
-        for op in sp.operands:
-            kind = op[0]
-            if kind == "tensor":
-                dep = op[1]
-                if dep in node_set:
-                    in_stage = max(in_stage, node_stage[dep])
-                else:
-                    if topo[dep] > max_in_topo:
-                        max_in_topo = topo[dep]
-                    dep_v = _node_val(dep)
-                    bcast = _classify_bcast(dep_v.shape, anchor_shape)
-                    if bcast is None:
-                        return None
-                    if bcast == "row" and _dtype_code(dep_v.dtype) == "fp8":
-                        return None
-                    if bcast == "full":
-                        has_2d_anchor_in = True
-                    ext_tensor_keys.add((dep, bcast))
-                    record_read(dep, t_idx)
-            elif kind == "split":
-                src = op[1]
-                if src in node_set:
-                    return None
-                if topo[src] > max_in_topo:
-                    max_in_topo = topo[src]
-                has_2d_anchor_in = True
-                ext_tensor_keys.add((src, "split"))
-                record_read(src, t_idx)
-            elif kind == "srf":
-                snode = op[1]
-                if topo[snode] > max_in_topo:
-                    max_in_topo = topo[snode]
-                ext_srf_nodes.add(snode)
-
-        my_stage = in_stage + sp.reduce_stages
-        if my_stage > 2:
-            return None
-        node_stage[n] = my_stage
-        if my_stage > max_stage:
-            max_stage = my_stage
-
-        if sp.op_kind != "split_half":
-            has_ext_use = False
-            for u in n.users:
-                if u not in node_set:
-                    has_ext_use = True
-                    if topo[u] < min_out_topo:
-                        min_out_topo = topo[u]
-            if has_ext_use:
-                ext_out_nodes.append(n)
-
-    if not ext_out_nodes or not has_2d_anchor_in:
-        return None
-
-    # Defensive guard for any unfunctionalized mutable custom op touching an external input.
-    if mutable_op_topos:
-        for dep, (first_r, last_r) in ext_read_span.items():
-            for mt in mutable_op_topos.get(dep, ()):
-                if first_r < mt < last_r:
-                    return None
-                if mt < first_r:
-                    max_in_topo = max(max_in_topo, mt)
-                elif mt > last_r:
-                    min_out_topo = min(min_out_topo, mt)
-
+    max_in_topo: int,
+    min_out_topo: int,
+) -> Optional[Tuple[int, int]]:
+    for dep, (first_r, last_r) in read_span.items():
+        for mt in mutable_op_topos.get(dep, ()):
+            if first_r < mt < last_r:
+                return None
+            if mt < first_r:
+                max_in_topo = max(max_in_topo, mt)
+            elif mt > last_r:
+                min_out_topo = min(min_out_topo, mt)
     if max_in_topo >= min_out_topo:
         return None
+    return (max_in_topo, min_out_topo)
 
-    # Hardware limits: <= 16 physical tensors (inputs + outputs), <= 20 SRFs.
-    if len(ext_tensor_keys) + len(ext_out_nodes) > 16 or len(ext_srf_nodes) > 20:
+
+def _make_singleton_cluster(
+    n: fx.Node,
+    sp: _NodeSpec,
+    topo: Dict[fx.Node, int],
+    mutable_op_topos: Dict[fx.Node, List[int]],
+) -> _Cluster:
+    """Create a 1-node cluster in O(deg(n))."""
+    t_idx = topo[n]
+    cl = _Cluster(
+        nodes=[n],
+        node_set={n},
+        anchor_shape=sp.anchor_shape,
+        node_stage={n: sp.reduce_stages},
+        max_stage=sp.reduce_stages,
+    )
+    ok = sp.reduce_stages <= 2
+    max_in = -1
+    for op in sp.operands:
+        kind = op[0]
+        if kind == "tensor":
+            dep = op[1]
+            dep_v = _node_val(dep)
+            bcast = _classify_bcast(dep_v.shape, sp.anchor_shape)
+            if bcast is None or (bcast == "row" and _dtype_code(dep_v.dtype) == "fp8"):
+                ok = False
+                continue
+            key = (dep, bcast)
+            if key not in cl.ext_in_counts:
+                cl.ext_in_counts[key] = 1
+                if bcast == "full":
+                    cl.full_in_count += 1
+                heapq.heappush(cl.ext_in_heap, (-topo[dep], dep))
+            else:
+                cl.ext_in_counts[key] += 1
+            if topo[dep] > max_in:
+                max_in = topo[dep]
+            if mutable_op_topos:
+                cl.ext_read_span[dep] = (t_idx, t_idx)
+        elif kind == "split":
+            src = op[1]
+            key = (src, "split")
+            if key not in cl.ext_in_counts:
+                cl.ext_in_counts[key] = 1
+                cl.full_in_count += 1
+                heapq.heappush(cl.ext_in_heap, (-topo[src], src))
+            else:
+                cl.ext_in_counts[key] += 1
+            if topo[src] > max_in:
+                max_in = topo[src]
+            if mutable_op_topos:
+                cl.ext_read_span[src] = (t_idx, t_idx)
+        elif kind == "srf":
+            snode = op[1]
+            if snode not in cl.ext_srf_counts:
+                cl.ext_srf_counts[snode] = 1
+                heapq.heappush(cl.ext_in_heap, (-topo[snode], snode))
+            else:
+                cl.ext_srf_counts[snode] += 1
+            if topo[snode] > max_in:
+                max_in = topo[snode]
+
+    min_out = 1 << 30
+    if sp.op_kind != "split_half" and len(n.users) > 0:
+        cl.ext_out_user_counts[n] = len(n.users)
+        if sp.is_row_scalar_out:
+            cl.row_scalar_ext_out_count = 1
+        for u in n.users:
+            tu = topo[u]
+            heapq.heappush(cl.ext_user_heap, (tu, t_idx, u))
+            if tu < min_out:
+                min_out = tu
+
+    if ok and cl.ext_out_user_counts and cl.full_in_count > 0:
+        if mutable_op_topos:
+            mb = _check_mutable_bounds(cl.ext_read_span, mutable_op_topos, max_in, min_out)
+            if mb is None:
+                ok = False
+            else:
+                max_in, min_out = mb
+        if (
+            ok
+            and max_in < min_out
+            and len(cl.ext_in_counts) + len(cl.ext_out_user_counts) <= 16
+            and len(cl.ext_srf_counts) <= 20
+            and (cl.max_stage > 0 or cl.row_scalar_ext_out_count == 0)
+        ):
+            cl.max_in_topo = max_in
+            cl.min_out_topo = min_out
+            cl.valid = True
+    return cl
+
+
+def _try_extend_cluster(
+    cl: _Cluster,
+    n: fx.Node,
+    sp: _NodeSpec,
+    specs: Dict[fx.Node, _NodeSpec],
+    topo: Dict[fx.Node, int],
+    mutable_op_topos: Dict[fx.Node, List[int]],
+) -> bool:
+    """Incrementally validate & append `n` to `cl` in O(deg(n) log V) — ZERO interior rescans."""
+    t_idx = topo[n]
+    in_stage = 0
+    new_ext_keys: List[Tuple[fx.Node, str]] = []
+    new_srfs: List[fx.Node] = []
+    internal_deps: Set[fx.Node] = set()
+    added_ext_in = 0
+    added_full_in = 0
+    added_srfs = 0
+    seen_new_keys: Set[Tuple[fx.Node, str]] = set()
+    seen_new_srfs: Set[fx.Node] = set()
+    new_max_in = cl.peek_max_in_topo()
+
+    for op in sp.operands:
+        kind = op[0]
+        if kind == "tensor":
+            dep = op[1]
+            if dep in cl.node_set:
+                dsp = specs[dep]
+                # A `keepdim=False` row reduction has shape `(*lead,)` and broadcasts along rows
+                # (ColVec) against a square 2D tensor, NEVER along cols (RowVec). Reject fusing
+                # a `keepdim=False` row-scalar into a 2D consumer inside the same RowReduce kernel.
+                if dsp.is_row_scalar_out and not sp.is_row_scalar_out and not dsp.keepdim:
+                    return False
+                in_stage = max(in_stage, cl.node_stage[dep])
+                internal_deps.add(dep)
+            else:
+                dep_v = _node_val(dep)
+                bcast = _classify_bcast(dep_v.shape, cl.anchor_shape)
+                if bcast is None or (bcast == "row" and _dtype_code(dep_v.dtype) == "fp8"):
+                    return False
+                key = (dep, bcast)
+                new_ext_keys.append(key)
+                if key not in cl.ext_in_counts and key not in seen_new_keys:
+                    seen_new_keys.add(key)
+                    added_ext_in += 1
+                    if bcast == "full":
+                        added_full_in += 1
+                if topo[dep] > new_max_in:
+                    new_max_in = topo[dep]
+        elif kind == "split":
+            src = op[1]
+            if src in cl.node_set:
+                return False
+            key = (src, "split")
+            new_ext_keys.append(key)
+            if key not in cl.ext_in_counts and key not in seen_new_keys:
+                seen_new_keys.add(key)
+                added_ext_in += 1
+                added_full_in += 1
+            if topo[src] > new_max_in:
+                new_max_in = topo[src]
+        elif kind == "srf":
+            snode = op[1]
+            new_srfs.append(snode)
+            if snode not in cl.ext_srf_counts and snode not in seen_new_srfs:
+                seen_new_srfs.add(snode)
+                added_srfs += 1
+            if topo[snode] > new_max_in:
+                new_max_in = topo[snode]
+
+    my_stage = in_stage + sp.reduce_stages
+    if my_stage > 2:
+        return False
+    new_max_stage = max(cl.max_stage, my_stage)
+
+    # Delta on external outputs (each distinct internal dep loses 1 external user: `n`).
+    removed_out = 0
+    removed_row_scalar_out = 0
+    for dep in internal_deps:
+        cnt = cl.ext_out_user_counts.get(dep, 0)
+        if cnt == 1:
+            removed_out += 1
+            if specs[dep].is_row_scalar_out:
+                removed_row_scalar_out += 1
+
+    n_is_ext_out = sp.op_kind != "split_half" and len(n.users) > 0
+    added_out = 1 if n_is_ext_out else 0
+    added_row_scalar_out = 1 if (n_is_ext_out and sp.is_row_scalar_out) else 0
+
+    new_n_out = len(cl.ext_out_user_counts) - removed_out + added_out
+    new_n_in = len(cl.ext_in_counts) + added_ext_in
+    new_n_srfs = len(cl.ext_srf_counts) + added_srfs
+    new_full_in = cl.full_in_count + added_full_in
+    new_row_scalar_out = cl.row_scalar_ext_out_count - removed_row_scalar_out + added_row_scalar_out
+
+    if new_n_out == 0 or new_full_in == 0:
+        return False
+    if new_n_in + new_n_out > 16 or new_n_srfs > 20:
+        return False
+    if new_max_stage == 0 and new_row_scalar_out > 0:
+        return False
+
+    # Convexity check via lazy min-heap of external users (amortized O(deg(n))).
+    heap_min_out, temp_popped = cl.peek_min_out_topo({n})
+    new_min_out = heap_min_out
+    if n_is_ext_out:
+        for u in n.users:
+            tu = topo[u]
+            if tu < new_min_out:
+                new_min_out = tu
+
+    if mutable_op_topos:
+        tentative_span = dict(cl.ext_read_span)
+        for dep, _b in new_ext_keys:
+            if dep in tentative_span:
+                lo, hi = tentative_span[dep]
+                tentative_span[dep] = (min(lo, t_idx), max(hi, t_idx))
+            else:
+                tentative_span[dep] = (t_idx, t_idx)
+        mb = _check_mutable_bounds(tentative_span, mutable_op_topos, new_max_in, new_min_out)
+        if mb is None:
+            for item in temp_popped:
+                heapq.heappush(cl.ext_user_heap, item)
+            return False
+        new_max_in, new_min_out = mb
+    elif new_max_in >= new_min_out:
+        for item in temp_popped:
+            heapq.heappush(cl.ext_user_heap, item)
+        return False
+
+    # Commit in-place in O(deg(n))!
+    cl.nodes.append(n)
+    cl.node_set.add(n)
+    cl.node_stage[n] = my_stage
+    cl.max_stage = new_max_stage
+    for key in new_ext_keys:
+        dep, bcast = key
+        if key not in cl.ext_in_counts:
+            cl.ext_in_counts[key] = 1
+            heapq.heappush(cl.ext_in_heap, (-topo[dep], dep))
+        else:
+            cl.ext_in_counts[key] += 1
+        if mutable_op_topos:
+            if dep in cl.ext_read_span:
+                lo, hi = cl.ext_read_span[dep]
+                cl.ext_read_span[dep] = (min(lo, t_idx), max(hi, t_idx))
+            else:
+                cl.ext_read_span[dep] = (t_idx, t_idx)
+    for snode in new_srfs:
+        if snode not in cl.ext_srf_counts:
+            cl.ext_srf_counts[snode] = 1
+            heapq.heappush(cl.ext_in_heap, (-topo[snode], snode))
+        else:
+            cl.ext_srf_counts[snode] += 1
+    for dep in internal_deps:
+        if dep in cl.ext_out_user_counts:
+            cnt = cl.ext_out_user_counts[dep] - 1
+            if cnt <= 0:
+                del cl.ext_out_user_counts[dep]
+            else:
+                cl.ext_out_user_counts[dep] = cnt
+    if n_is_ext_out:
+        cl.ext_out_user_counts[n] = len(n.users)
+        for u in n.users:
+            heapq.heappush(cl.ext_user_heap, (topo[u], t_idx, u))
+    cl.full_in_count = new_full_in
+    cl.row_scalar_ext_out_count = new_row_scalar_out
+    cl.max_in_topo = new_max_in
+    cl.min_out_topo = new_min_out
+    cl.valid = True
+    return True
+
+
+def _try_merge_clusters_with_node(
+    cl_group: List[_Cluster],
+    n: fx.Node,
+    sp: _NodeSpec,
+    specs: Dict[fx.Node, _NodeSpec],
+    topo: Dict[fx.Node, int],
+    mutable_op_topos: Dict[fx.Node, List[int]],
+) -> Optional[_Cluster]:
+    """Merge >=2 producer clusters + `n` using O(1)-size boundaries and small-to-large absorption."""
+    t_idx = topo[n]
+    anchor_shape = sp.anchor_shape
+    # Choose largest cluster as target host for small-to-large O(N log N) absorption.
+    host = max(cl_group, key=lambda c: len(c.nodes))
+    others = [c for c in cl_group if c is not host]
+
+    def in_union(nd: fx.Node) -> bool:
+        if nd is n:
+            return True
+        return any(nd in c.node_set for c in cl_group)
+
+    # 1. Check `n`'s operands & reduce stage.
+    in_stage = 0
+    n_ext_keys: List[Tuple[fx.Node, str]] = []
+    n_srfs: List[fx.Node] = []
+    for op in sp.operands:
+        kind = op[0]
+        if kind == "tensor":
+            dep = op[1]
+            owner = None
+            for c in cl_group:
+                if dep in c.node_set:
+                    owner = c
+                    break
+            if owner is not None:
+                dsp = specs[dep]
+                if dsp.is_row_scalar_out and not sp.is_row_scalar_out and not dsp.keepdim:
+                    return None
+                in_stage = max(in_stage, owner.node_stage[dep])
+            else:
+                dep_v = _node_val(dep)
+                bcast = _classify_bcast(dep_v.shape, anchor_shape)
+                if bcast is None or (bcast == "row" and _dtype_code(dep_v.dtype) == "fp8"):
+                    return None
+                n_ext_keys.append((dep, bcast))
+        elif kind == "split":
+            src = op[1]
+            if in_union(src):
+                return None
+            n_ext_keys.append((src, "split"))
+        elif kind == "srf":
+            n_srfs.append(op[1])
+
+    my_stage = in_stage + sp.reduce_stages
+    if my_stage > 2:
+        return None
+    new_max_stage = max(my_stage, *(c.max_stage for c in cl_group))
+
+    # 2. Union O(1)-sized boundary inputs (each cluster has <=16 inputs).
+    merged_in: Dict[Tuple[fx.Node, str], int] = {}
+    for c in cl_group:
+        for (dep, bcast), cnt in c.ext_in_counts.items():
+            if in_union(dep):
+                if bcast == "split":
+                    return None
+                # Also enforce `keepdim=False` guard if an inter-cluster edge crosses clusters.
+                dsp = specs.get(dep)
+                if dsp is not None and dsp.is_row_scalar_out and not dsp.keepdim and bcast != "row":
+                    return None
+                continue
+            merged_in[(dep, bcast)] = merged_in.get((dep, bcast), 0) + cnt
+    for key in n_ext_keys:
+        merged_in[key] = merged_in.get(key, 0) + 1
+
+    full_in = sum(1 for (_d, b) in merged_in if b in ("full", "split"))
+    if full_in == 0:
         return None
 
-    is_row_reduce = max_stage > 0
-    if not is_row_reduce:
-        for o in ext_out_nodes:
-            if specs[o].is_row_scalar_out:
-                return None
+    merged_srfs: Dict[fx.Node, int] = {}
+    for c in cl_group:
+        for sn, cnt in c.ext_srf_counts.items():
+            merged_srfs[sn] = merged_srfs.get(sn, 0) + cnt
+    for sn in n_srfs:
+        merged_srfs[sn] = merged_srfs.get(sn, 0) + 1
+    if len(merged_srfs) > 20:
+        return None
 
-    return (max_in_topo, min_out_topo, is_row_reduce)
+    # 3. Union O(1)-sized boundary outputs (each cluster has <=16 outputs) & compute exact min_out.
+    merged_out: Dict[fx.Node, int] = {}
+    min_out = 1 << 30
+    for c in cl_group:
+        for m in c.ext_out_user_counts:
+            ext_u = 0
+            for u in m.users:
+                if not in_union(u):
+                    ext_u += 1
+                    tu = topo[u]
+                    if tu < min_out:
+                        min_out = tu
+            if ext_u > 0:
+                merged_out[m] = ext_u
+    if sp.op_kind != "split_half" and len(n.users) > 0:
+        merged_out[n] = len(n.users)
+        for u in n.users:
+            tu = topo[u]
+            if tu < min_out:
+                min_out = tu
+
+    if not merged_out or len(merged_in) + len(merged_out) > 16:
+        return None
+    row_scalar_out = sum(1 for m in merged_out if specs[m].is_row_scalar_out)
+    if new_max_stage == 0 and row_scalar_out > 0:
+        return None
+
+    # 4. Exact max_in over the <=16 merged external inputs + <=20 SRFs.
+    max_in = -1
+    for dep, _b in merged_in:
+        td = topo[dep]
+        if td > max_in:
+            max_in = td
+    for sn in merged_srfs:
+        ts = topo[sn]
+        if ts > max_in:
+            max_in = ts
+
+    merged_span: Dict[fx.Node, Tuple[int, int]] = {}
+    if mutable_op_topos:
+        for c in cl_group:
+            for dep, (lo, hi) in c.ext_read_span.items():
+                if in_union(dep):
+                    continue
+                if dep in merged_span:
+                    p_lo, p_hi = merged_span[dep]
+                    merged_span[dep] = (min(p_lo, lo), max(p_hi, hi))
+                else:
+                    merged_span[dep] = (lo, hi)
+        for dep, _b in n_ext_keys:
+            if dep in merged_span:
+                p_lo, p_hi = merged_span[dep]
+                merged_span[dep] = (min(p_lo, t_idx), max(p_hi, t_idx))
+            else:
+                merged_span[dep] = (t_idx, t_idx)
+        mb = _check_mutable_bounds(merged_span, mutable_op_topos, max_in, min_out)
+        if mb is None:
+            return None
+        max_in, min_out = mb
+    elif max_in >= min_out:
+        return None
+
+    # 5. Commit by absorbing smaller clusters into `host` (small-to-large).
+    for c in others:
+        host.nodes.extend(c.nodes)
+        host.node_set.update(c.node_set)
+        host.node_stage.update(c.node_stage)
+        host.ext_user_heap.extend(c.ext_user_heap)
+    host.nodes.append(n)
+    host.node_set.add(n)
+    host.node_stage[n] = my_stage
+    host.max_stage = new_max_stage
+    host.ext_in_counts = merged_in
+    host.ext_in_heap = [(-topo[dep], dep) for dep, _b in merged_in] + [(-topo[sn], sn) for sn in merged_srfs]
+    heapq.heapify(host.ext_in_heap)
+    host.ext_srf_counts = merged_srfs
+    host.ext_out_user_counts = merged_out
+    if sp.op_kind != "split_half":
+        for u in n.users:
+            host.ext_user_heap.append((topo[u], t_idx, u))
+    heapq.heapify(host.ext_user_heap)
+    host.ext_read_span = merged_span
+    host.full_in_count = full_in
+    host.row_scalar_ext_out_count = row_scalar_out
+    host.max_in_topo = max_in
+    host.min_out_topo = min_out
+    host.valid = True
+    return host
 
 
 def _lower_cluster_to_kernel(
@@ -1403,9 +1812,10 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[int, int]:
     if not specs:
         return (0, 0)
 
-    # Greedy forward convex clustering.
+    # Incremental greedy forward convex clustering: O(N) on chains, O((V+E) log V) worst-case.
     node_to_cluster: Dict[fx.Node, _Cluster] = {}
-    clusters: List[_Cluster] = []
+    split_src_to_cluster: Dict[fx.Node, _Cluster] = {}
+    active_clusters: Dict[int, _Cluster] = {}
 
     for n in nodes:
         sp = specs.get(n)
@@ -1423,68 +1833,54 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[int, int]:
 
         if sp.op_kind == "split_half":
             src_node = sp.operands[0][1]
-            for cl in clusters:
-                if id(cl) not in seen_ids and _shape_eq(cl.anchor_shape, sp.anchor_shape):
-                    if any(
-                        specs[cn].op_kind == "split_half" and specs[cn].operands[0][1] is src_node
-                        for cn in cl.nodes
-                    ):
-                        seen_ids.add(id(cl))
-                        cand_clusters.append(cl)
+            sib = split_src_to_cluster.get(src_node)
+            if sib is not None and id(sib) not in seen_ids and _shape_eq(sib.anchor_shape, sp.anchor_shape):
+                seen_ids.add(id(sib))
+                cand_clusters.append(sib)
 
         merged_cluster: Optional[_Cluster] = None
-        if cand_clusters:
-            trial_sets: List[List[_Cluster]] = [cand_clusters]
-            if len(cand_clusters) > 1:
+        if len(cand_clusters) == 1:
+            cl = cand_clusters[0]
+            if _try_extend_cluster(cl, n, sp, specs, topo, mutable_op_topos):
+                node_to_cluster[n] = cl
+                merged_cluster = cl
+        elif len(cand_clusters) > 1:
+            host = _try_merge_clusters_with_node(
+                cand_clusters, n, sp, specs, topo, mutable_op_topos
+            )
+            if host is not None:
+                for c in cand_clusters:
+                    if c is not host:
+                        active_clusters.pop(id(c), None)
+                        for cn in c.nodes:
+                            node_to_cluster[cn] = host
+                            if specs[cn].op_kind == "split_half":
+                                split_src_to_cluster[specs[cn].operands[0][1]] = host
+                node_to_cluster[n] = host
+                merged_cluster = host
+            else:
                 for cl in cand_clusters:
-                    trial_sets.append([cl])
-
-            for cl_group in trial_sets:
-                combined_set: Set[fx.Node] = {n}
-                for cl in cl_group:
-                    combined_set.update(cl.node_set)
-                combined_nodes = sorted(combined_set, key=lambda x: topo[x])
-                chk = _cluster_io_and_limits(
-                    combined_nodes, combined_set, specs, sp.anchor_shape, topo, mutable_op_topos
-                )
-                if chk is not None:
-                    max_in, min_out, is_rr = chk
-                    new_cl = _Cluster(
-                        nodes=combined_nodes,
-                        node_set=combined_set,
-                        anchor_shape=sp.anchor_shape,
-                        is_row_reduce=is_rr,
-                        max_in_topo=max_in,
-                        min_out_topo=min_out,
-                    )
-                    old_ids = {id(c) for c in cl_group}
-                    clusters = [c for c in clusters if id(c) not in old_ids]
-                    clusters.append(new_cl)
-                    for cn in combined_nodes:
-                        node_to_cluster[cn] = new_cl
-                    merged_cluster = new_cl
-                    break
+                    if _try_extend_cluster(cl, n, sp, specs, topo, mutable_op_topos):
+                        node_to_cluster[n] = cl
+                        merged_cluster = cl
+                        break
 
         if merged_cluster is None:
-            chk = _cluster_io_and_limits(
-                [n], {n}, specs, sp.anchor_shape, topo, mutable_op_topos
-            )
-            if chk is not None:
-                max_in, min_out, is_rr = chk
-                new_cl = _Cluster(
-                    nodes=[n],
-                    node_set={n},
-                    anchor_shape=sp.anchor_shape,
-                    is_row_reduce=is_rr,
-                    max_in_topo=max_in,
-                    min_out_topo=min_out,
-                )
-            else:
-                new_cl = _Cluster(nodes=[n], node_set={n}, anchor_shape=sp.anchor_shape)
-            clusters.append(new_cl)
+            if cand_clusters:
+                _COMPILE_STATS["clusters_rejected"] += 1
+            new_cl = _make_singleton_cluster(n, sp, topo, mutable_op_topos)
+            active_clusters[id(new_cl)] = new_cl
             node_to_cluster[n] = new_cl
+            merged_cluster = new_cl
+
+        if sp.op_kind == "split_half":
+            split_src_to_cluster[sp.operands[0][1]] = merged_cluster
 
     # Lower profitable clusters in topological order (strictly O(N), zero full-graph rescans).
+    clusters = list(active_clusters.values())
+    for cl in clusters:
+        if len(cl.nodes) > 1:
+            cl.nodes.sort(key=lambda x: topo[x])
     clusters.sort(key=lambda c: topo[c.nodes[0]])
 
     fused_kernels = 0
@@ -1517,16 +1913,18 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[int, int]:
         self_prof = any(specs[n].self_profitable for n in cl.nodes)
         if not (real_ops >= 2 or (has_split and real_ops >= 1) or self_prof):
             continue
-        if cl.max_in_topo >= cl.min_out_topo or cl.max_in_topo < 0:
+        if not cl.valid or cl.max_in_topo >= cl.min_out_topo or cl.max_in_topo < 0:
+            _COMPILE_STATS["clusters_rejected"] += 1
             continue
 
         ordered = cl.nodes
         refresh_cluster_operands(ordered)
+        is_row_reduce = cl.max_stage > 0
 
-        kname = f"{'rr' if cl.is_row_reduce else 'pw'}_{kernel_idx}_{real_ops}ops"
+        kname = f"{'rr' if is_row_reduce else 'pw'}_{kernel_idx}_{real_ops}ops"
         try:
             kernel, in_nodes, srf_nodes, out_nodes = _lower_cluster_to_kernel(
-                ordered, cl.node_set, specs, cl.anchor_shape, cl.is_row_reduce, kname
+                ordered, cl.node_set, specs, cl.anchor_shape, is_row_reduce, kname
             )
         except Exception as exc:
             _COMPILE_STATS["vliw_compile_fallbacks"] += 1
@@ -1540,7 +1938,6 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[int, int]:
         # preceding mutable op), which is strictly after all inputs and strictly before all users.
         anchor_candidates: List[fx.Node] = list(in_nodes) + list(srf_nodes)
         if mutable_op_topos:
-            # If an unfunctionalized mutable op pushed `max_in_topo` forward, honor it.
             anchor_candidates.append(nodes[cl.max_in_topo])
         anchor = max(anchor_candidates, key=lambda d: node_order[d])
         anchor_major = node_order[anchor][0]
@@ -1552,20 +1949,18 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[int, int]:
         gm.add_submodule(attr_name, _CodegenRunner(kernel))
         kernel_idx += 1
 
-        with gm.graph.inserting_after(anchor):
-            srf_exprs = [
-                gm.graph.call_function(float, args=(sn,)) for sn in srf_nodes
-            ]
-            # Insert `fused_node` after the last srf_expr (if any) so `float(sn)` precedes it.
-            if srf_exprs:
-                for se in srf_exprs:
-                    sub_seq += 1
-                    node_order[se] = (anchor_major, sub_seq)
-                insert_anchor = srf_exprs[-1]
-            else:
-                insert_anchor = anchor
+        # Advance `cur_anchor` on each inserted `float(sn)` so multiple SRFs stay in exact topo order.
+        cur_anchor = anchor
+        srf_exprs: List[fx.Node] = []
+        for sn in srf_nodes:
+            with gm.graph.inserting_after(cur_anchor):
+                se = gm.graph.call_function(float, args=(sn,))
+            sub_seq += 1
+            node_order[se] = (anchor_major, sub_seq)
+            srf_exprs.append(se)
+            cur_anchor = se
 
-        with gm.graph.inserting_after(insert_anchor):
+        with gm.graph.inserting_after(cur_anchor):
             fused_node = gm.graph.call_module(
                 attr_name,
                 args=(in_nodes, srf_exprs),
@@ -1621,6 +2016,7 @@ def _gaudi_fw_compiler(
     gm: fx.GraphModule, example_inputs: List[torch.Tensor]
 ) -> fx.GraphModule:
     """Lower a PyTorch-functionalized canonical ATen FX graph to GaudiRT VLIW kernels."""
+    t0 = time.perf_counter()
     try:
         work_gm = _clone_graph_module(gm)
         has_meta = any(
@@ -1639,8 +2035,11 @@ def _gaudi_fw_compiler(
         _COMPILE_STATS["graphs_compiled"] += 1
         _COMPILE_STATS["fused_kernels"] += fused_k
         _COMPILE_STATS["nodes_fused"] += fused_n
+        _COMPILE_STATS["compile_time_us"] += int((time.perf_counter() - t0) * 1e6)
         return work_gm
     except Exception as exc:
+        _COMPILE_STATS["graph_fallbacks"] += 1
+        _COMPILE_STATS["compile_time_us"] += int((time.perf_counter() - t0) * 1e6)
         logger.warning(
             "torch.compile(backend='gaudi'): VLIW lowering failed (%s); falling back to unmodified FX graph",
             exc,

@@ -695,11 +695,178 @@ def test_fallback_returns_unmodified_graph_on_lowering_error(monkeypatch):
         raise RuntimeError("injected lowering failure")
 
     monkeypatch.setattr(compile_mod, "_partition_and_lower_codegen", boom)
+    compile_mod.reset_compile_stats()
     res = compile_mod._gaudi_fw_compiler(gm, [torch.randn(4, 8)])
     assert res is gm
     assert gm.code == orig_code
     assert [n.name for n in gm.graph.nodes] == orig_nodes
     assert all("poison" not in n.meta for n in gm.graph.nodes)
+    stats = compile_mod.get_compile_stats()
+    assert stats["graph_fallbacks"] == 1
+    assert stats["compile_time_us"] >= 0
+
+
+def test_square_matrix_broadcast_and_keepdim_false_reduction():
+    """Audit P0-1: ATen right-aligned broadcasting on square [N, N] + [N] and x + x.sum(-1)."""
+    dev = _need_device()
+
+    def fn_col(x, b):
+        return (x + b) * 2.0
+
+    def fn_sum_nokeep(x):
+        return x + x.sum(dim=-1)
+
+    def fn_sum_keep(x):
+        return x + x.sum(dim=-1, keepdim=True)
+
+    # 1. Square [2, 2] + [2] MUST be ColVec -> [[2, 4], [2, 4]], NEVER RowVec [[2, 2], [4, 4]]!
+    x = torch.zeros((2, 2), dtype=torch.float32, device=dev)
+    b_1d = torch.tensor([1.0, 2.0], dtype=torch.float32, device=dev)
+    b_row = torch.tensor([[1.0], [2.0]], dtype=torch.float32, device=dev)
+
+    torch._dynamo.reset()
+    cf_col = torch.compile(fn_col, backend="gaudi", fullgraph=True)
+    out_col, tpc_col = _capture_tpc_count(dev, cf_col, x, b_1d)
+    torch.testing.assert_close(out_col.cpu(), torch.tensor([[2.0, 4.0], [2.0, 4.0]]))
+    assert tpc_col == 1
+
+    # Explicit RowVec [2, 1] -> [[2, 2], [4, 4]]
+    torch._dynamo.reset()
+    cf_row = torch.compile(fn_col, backend="gaudi", fullgraph=True)
+    out_row, tpc_row = _capture_tpc_count(dev, cf_row, x, b_row)
+    torch.testing.assert_close(out_row.cpu(), torch.tensor([[2.0, 2.0], [4.0, 4.0]]))
+    assert tpc_row == 1
+
+    # 2. Square x + x.sum(-1) (keepdim=False): sum(-1) has shape [2], right-aligns to [1, 2] (ColVec)!
+    xs = torch.tensor([[1.0, 2.0], [10.0, 20.0]], dtype=torch.float32, device=dev)
+    ref_nokeep = fn_sum_nokeep(xs.cpu())
+    torch._dynamo.reset()
+    cf_nk = torch.compile(fn_sum_nokeep, backend="gaudi", fullgraph=True)
+    torch.testing.assert_close(cf_nk(xs).cpu(), ref_nokeep, atol=1e-4, rtol=1e-4)
+
+    # 3. Square x + x.sum(-1, keepdim=True): broadcasts along cols (RowVec), fuses into 1 TPC op!
+    ref_keep = fn_sum_keep(xs.cpu())
+    torch._dynamo.reset()
+    cf_k = torch.compile(fn_sum_keep, backend="gaudi", fullgraph=True)
+    out_k, tpc_k = _capture_tpc_count(dev, cf_k, xs)
+    torch.testing.assert_close(out_k.cpu(), ref_keep, atol=1e-4, rtol=1e-4)
+    assert tpc_k == 1
+
+
+def test_empty_reduction_axis_zero_length_contract():
+    """Audit P0-2: empty reduction axis (3, 0) must return exact 0/NaN/error, never garbage."""
+    dev = _need_device()
+
+    def fn_sum(x):
+        return (x + 1.0).sum(dim=-1)
+
+    def fn_mean(x):
+        return (x + 1.0).mean(dim=-1)
+
+    def fn_amax(x):
+        return (x + 1.0).amax(dim=-1)
+
+    x_empty = torch.empty((3, 0), dtype=torch.float32, device=dev)
+
+    torch._dynamo.reset()
+    out_sum = torch.compile(fn_sum, backend="gaudi")(x_empty).cpu()
+    torch.testing.assert_close(out_sum, torch.zeros(3, dtype=torch.float32))
+
+    torch._dynamo.reset()
+    out_mean = torch.compile(fn_mean, backend="gaudi")(x_empty).cpu()
+    assert tuple(out_mean.shape) == (3,) and torch.all(torch.isnan(out_mean))
+
+    torch._dynamo.reset()
+    with pytest.raises(RuntimeError):
+        torch.compile(fn_amax, backend="gaudi")(x_empty)
+
+    # Also verify direct CodegenKernel::run fails fast on cols==0 with non-empty row-scalar output.
+    from torch_gaudirt import _C
+
+    k = _C.CodegenKernel(
+        "row_reduce",
+        "test_empty_axis",
+        [("fp32", "full")],
+        0,
+        [("reduce_sum", 0, 0, 0, 0.0)],
+        [(1, "fp32", True, False)],
+    )
+    with pytest.raises(RuntimeError, match="empty reduction axis"):
+        k.run([x_empty], [])
+
+
+def test_dynamic_scalar_srf_topological_order_and_telemetry():
+    """Audit P1-4: multiple dynamic SymInt SRFs (`x * x.size(0) + x.size(1)`) fuse cleanly."""
+    dev = _need_device()
+
+    def fn_sym(x):
+        return x * x.size(0) + x.size(1)
+
+    torch._dynamo.reset()
+    torch_gaudirt.compile.reset_compile_stats()
+    cfn = torch.compile(fn_sym, backend="gaudi", dynamic=True, fullgraph=True)
+
+    for rows, cols in [(4, 16), (13, 64), (7, 128)]:
+        x = _randn((rows, cols), torch.float32, dev)
+        ref = fn_sym(x.cpu())
+        out = cfn(x).cpu()
+        torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-3)
+
+    stats = torch_gaudirt.compile.get_compile_stats()
+    assert stats["graphs_compiled"] == 1, f"expected 1 compiled graph, got {stats}"
+    assert stats["fused_kernels"] == 1, f"expected 1 fused kernel with 2 SRFs, got {stats}"
+    assert stats["graph_fallbacks"] == 0, f"unexpected graph fallback: {stats}"
+    assert stats["vliw_compile_fallbacks"] == 0, f"unexpected vliw fallback: {stats}"
+    assert stats["compile_time_us"] > 0
+
+
+def test_partitioner_linear_scaling_on_long_chain():
+    """Audit P1-3: incremental partitioner scales linearly (O(N)) on 1024-op chains."""
+    import torch.fx as fx
+    import torch_gaudirt.compile as compile_mod
+
+    def bench_chain(n_ops: int) -> float:
+        g = fx.Graph()
+        x = g.placeholder("x")
+        fake_x = torch.empty((16, 64), dtype=torch.bfloat16, device="meta")
+        # Tag with gaudi FakeTensor-like object via meta proxy? Use real FakeTensor on gaudi if available.
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode() as mode:
+            fx_t = mode.from_tensor(torch.empty((16, 64), dtype=torch.bfloat16, device="meta"))
+            # Move FakeTensor device metadata to gaudi without touching hardware.
+            fx_t = torch.empty((16, 64), dtype=torch.bfloat16, device="gaudi:0")
+        x.meta["val"] = fx_t
+        cur = x
+        for i in range(n_ops):
+            cur = g.call_function(torch.ops.aten.add.Scalar, args=(cur, 1.0))
+            cur.meta["val"] = fx_t
+        g.output(cur)
+        gm = fx.GraphModule(torch.nn.Module(), g)
+
+        # Monkey-skip C++ CodegenKernel creation to isolate pure Python partitioner complexity.
+        orig_lower = compile_mod._lower_cluster_to_kernel
+
+        def dummy_lower(ordered, node_set, specs, anchor_shape, is_rr, kname):
+            return (None, [x], [], [ordered[-1]])
+
+        compile_mod._lower_cluster_to_kernel = dummy_lower
+        try:
+            t0 = time.perf_counter()
+            compile_mod._partition_and_lower_codegen(gm)
+            return (time.perf_counter() - t0) * 1e3
+        finally:
+            compile_mod._lower_cluster_to_kernel = orig_lower
+
+    # Warm up
+    _ = bench_chain(64)
+    t256 = bench_chain(256)
+    t1024 = bench_chain(1024)
+    ratio = t1024 / max(t256, 1e-3)
+    print(f"[Incremental Partitioner] N=256: {t256:.2f}ms, N=1024: {t1024:.2f}ms, ratio={ratio:.2f}x")
+    assert t1024 < 60.0, f"expected <60ms for 1024-op chain, got {t1024:.2f}ms"
+    assert ratio < 8.5, f"expected linear (~4x) scaling, got {ratio:.2f}x (quadratic would be ~16x)"
+
 
 
 
