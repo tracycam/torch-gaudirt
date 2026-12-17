@@ -989,7 +989,6 @@ def test_incremental_planner_matches_exact_oracle():
             assert cl.min_out_topo == facts.min_out_topo
             checked_clusters += 1
         res = compile_mod._gaudi_fw_compiler(gm, ex)
-        compile_mod._verify_emitted_graph(res)
         return res
 
     x = _randn((16, 256), torch.bfloat16, dev)
@@ -1031,7 +1030,6 @@ def test_escaping_split_half_views_zero_fallback():
 
     def checked_fw(gm, ex):
         res = compile_mod._gaudi_fw_compiler(gm, ex)
-        compile_mod._verify_emitted_graph(res)
         return res
 
     for fn in (fn_ret_view, fn_ret_t, fn_ret_mm):
@@ -1069,7 +1067,6 @@ def test_residual_mutable_op_ordering_preserved_in_emitted_graph():
 
     compile_mod.reset_compile_stats()
     new_gm = compile_mod._gaudi_fw_compiler(gm, [x, z, w])
-    compile_mod._verify_emitted_graph(new_gm)
     st = compile_mod.get_compile_stats()
     assert st["fused_kernels"] == 1 and st["graph_fallbacks"] == 0
 
@@ -1129,6 +1126,150 @@ def test_repeated_diamond_dag_merges_subquadratic():
     print(f"[Diamond DAG Small-to-Large] D=128: {t128:.2f}ms, D=512: {t512:.2f}ms, ratio={ratio:.2f}x")
     assert t512 < 100.0, f"expected <100ms for 512 diamonds, got {t512:.2f}ms"
     assert ratio < 9.0, f"expected sub-quadratic (~4-5x) scaling, got {ratio:.2f}x"
+
+
+def test_impure_assert_async_preserved_under_fusion():
+    """Audit P0: impure ops (`torch._assert_async`) MUST be preserved even when their result is unused."""
+    dev = _need_device()
+    import torch_gaudirt.compile as compile_mod
+    from torch._dynamo.backends.common import aot_autograd
+
+    def checked(x: torch.Tensor) -> torch.Tensor:
+        torch._assert_async((x > 0).all(), "values must be positive")
+        return (-x) * 2.0
+
+    # 1. CPU runtime execution: positive succeeds, negative raises RuntimeError.
+    torch._dynamo.reset()
+    cfn_cpu = torch.compile(checked, backend="gaudi", fullgraph=True)
+    torch.testing.assert_close(
+        cfn_cpu(torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)),
+        torch.tensor([-2.0, -4.0, -6.0]),
+    )
+    with pytest.raises(RuntimeError, match="values must be positive"):
+        cfn_cpu(torch.tensor([1.0, -2.0, 3.0], dtype=torch.float32))
+
+    # 2. Gaudi2 compilation with VLIW fusion: verify `(-x) * 2.0` fuses AND `_assert_async` survives in emitted graph!
+    emitted_graphs = []
+
+    def spy_fw(gm, ex):
+        res = compile_mod._gaudi_fw_compiler(gm, ex)
+        emitted_graphs.append(res)
+        return res
+
+    torch._dynamo.reset()
+    compile_mod.reset_compile_stats()
+    cfn_dev = torch.compile(checked, backend=aot_autograd(fw_compiler=spy_fw), fullgraph=True)
+    x_dev = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32, device=dev)
+    try:
+        cfn_dev(x_dev)
+    except NotImplementedError:
+        # `aten::_assert_async.msg` has no PrivateUse1 kernel; reaching it proves it was NOT eliminated!
+        pass
+    assert len(emitted_graphs) == 1
+    emitted_targets = [n.target for n in emitted_graphs[0].graph.nodes if n.op == "call_function"]
+    assert any("_assert_async" in str(t) for t in emitted_targets), (
+        f"_assert_async was dropped from emitted graph: {emitted_targets}"
+    )
+    st = compile_mod.get_compile_stats()
+    assert st["fused_kernels"] >= 1 and st["graph_fallbacks"] == 0
+
+
+def test_aliased_view_mutable_op_ordering_preserved():
+    """Audit P1: `z.view_as(z).copy_(w)` shares storage with `z` and MUST precede fused `(-x) + z`."""
+    dev = _need_device()
+    import torch.fx as fx
+    import torch_gaudirt.compile as compile_mod
+
+    g = fx.Graph()
+    x_n = g.placeholder("x")
+    z_n = g.placeholder("z")
+    w_n = g.placeholder("w")
+    a_n = g.call_function(torch.ops.aten.neg.default, args=(x_n,))
+    v_n = g.call_function(torch.ops.aten.view_as.default, args=(z_n, z_n))
+    _c_n = g.call_function(torch.ops.aten.copy_.default, args=(v_n, w_n))
+    out_n = g.call_function(torch.ops.aten.add.Tensor, args=(a_n, z_n))
+    g.output(out_n)
+    gm = fx.GraphModule(torch.nn.Module(), g)
+
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32, device=dev)
+    z = torch.zeros((2, 2), dtype=torch.float32, device=dev)
+    w = torch.tensor([[10.0, 20.0], [30.0, 40.0]], dtype=torch.float32, device=dev)
+
+    compile_mod.reset_compile_stats()
+    new_gm = compile_mod._gaudi_fw_compiler(gm, [x, z, w])
+    st = compile_mod.get_compile_stats()
+    assert st["fused_kernels"] == 1 and st["graph_fallbacks"] == 0
+
+    emitted_nodes = list(new_gm.graph.nodes)
+    copy_pos = next(i for i, n in enumerate(emitted_nodes) if n.target is torch.ops.aten.copy_.default)
+    fused_pos = next(i for i, n in enumerate(emitted_nodes) if n.op == "call_module")
+    assert copy_pos < fused_pos, f"aliased copy_ (pos={copy_pos}) must precede fused kernel (pos={fused_pos})"
+
+    got = new_gm(x, z, w).cpu()
+    torch.testing.assert_close(got, (-x.cpu()) + w.cpu())
+    torch.testing.assert_close(z.cpu(), w.cpu())
+
+
+def test_high_fanout_shared_upstream_merges_linear():
+    """Audit complexity: N multi-cluster merges on an N-fanout upstream node must stay O(N)."""
+    import gc
+    import torch.fx as fx
+    import torch_gaudirt.compile as compile_mod
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    def bench_shared_upstream(n_branches: int) -> tuple[float, int]:
+        g = fx.Graph()
+        x = g.placeholder("x")
+        with FakeTensorMode():
+            fx_t = torch.empty((16, 64), dtype=torch.bfloat16, device="gaudi:0")
+        x.meta["val"] = fx_t
+        # High-fanout upstream node `u` read by all N branches!
+        u = g.call_function(torch.ops.aten.add.Scalar, args=(x, 1.0))
+        u.meta["val"] = fx_t
+        branches = []
+        for i in range(n_branches):
+            b = g.call_function(torch.ops.aten.add.Scalar, args=(u, float(i + 1)))
+            b.meta["val"] = fx_t
+            branches.append(b)
+        acc = branches[0]
+        for i in range(1, n_branches):
+            acc = g.call_function(torch.ops.aten.add.Tensor, args=(acc, branches[i]))
+            acc.meta["val"] = fx_t
+        g.output(acc)
+        gm = fx.GraphModule(torch.nn.Module(), g)
+
+        merge_calls = [0]
+        orig_merge = compile_mod._try_merge_clusters_with_node
+
+        def counting_merge(sg, cl_group, vid):
+            merge_calls[0] += 1
+            return orig_merge(sg, cl_group, vid)
+
+        orig_lower = compile_mod._lower_cluster_to_kernel
+        compile_mod._try_merge_clusters_with_node = counting_merge
+        compile_mod._lower_cluster_to_kernel = lambda sg, ordered, mset, ash, rr, kn: (None, [0], [], [ordered[-1]])
+        try:
+            best = 1e9
+            for _ in range(3):
+                merge_calls[0] = 0
+                gc.collect()
+                t0 = time.perf_counter()
+                compile_mod._partition_and_lower_codegen(gm)
+                best = min(best, (time.perf_counter() - t0) * 1e3)
+            return best, merge_calls[0]
+        finally:
+            compile_mod._try_merge_clusters_with_node = orig_merge
+            compile_mod._lower_cluster_to_kernel = orig_lower
+
+    _ = bench_shared_upstream(32)
+    t256, m256 = bench_shared_upstream(256)
+    t1024, m1024 = bench_shared_upstream(1024)
+    ratio = t1024 / max(t256, 1e-3)
+    print(f"[High-Fanout Shared Upstream] N=256 ({m256} merges): {t256:.2f}ms, N=1024 ({m1024} merges): {t1024:.2f}ms, ratio={ratio:.2f}x")
+    assert m1024 >= 500, f"expected >=500 multi-cluster merges, got {m1024}"
+    assert t1024 < 120.0, f"expected <120ms for 1024 high-fanout merges, got {t1024:.2f}ms"
+    assert ratio < 9.0, f"expected linear (~4-5x) scaling, got {ratio:.2f}x"
+
 
 
 
