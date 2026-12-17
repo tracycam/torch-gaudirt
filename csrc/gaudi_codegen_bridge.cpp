@@ -181,6 +181,10 @@ void add_inputs_and_srfs(
 }
 #endif
 
+constexpr uint32_t kMaxCodegenTensors = 16u;
+constexpr uint32_t kMaxCodegenSrfs = 20u;
+constexpr uint32_t kMaxCodegenReduceStages = 2u;
+
 // Immutable compiled VLIW kernel handle owned directly by a compiled FX GraphModule.
 // Built and VLIW-verified once at compile time; zero per-call IR parsing on hot path.
 class CompiledCodegenKernel {
@@ -208,11 +212,11 @@ class CompiledCodegenKernel {
     if (outputs.empty()) {
       throw std::invalid_argument("CodegenKernel: requires at least one output");
     }
-    if (inputs.size() + outputs.size() > 16u) {
-      throw std::invalid_argument("CodegenKernel: exceeds 16 Gaudi2 hardware tensors");
+    if (inputs.size() + outputs.size() > kMaxCodegenTensors) {
+      throw std::invalid_argument("CodegenKernel: exceeds hardware tensor limit");
     }
-    if (num_srfs_ > 20u) {
-      throw std::invalid_argument("CodegenKernel: direct VLIW backend supports at most 20 SRFs");
+    if (num_srfs_ > kMaxCodegenSrfs) {
+      throw std::invalid_argument("CodegenKernel: exceeds direct VLIW SRF limit");
     }
 
     in_dtypes_.reserve(inputs.size());
@@ -501,6 +505,14 @@ class CompiledCodegenKernel {
 }  // namespace
 
 void register_codegen_bindings(py::module_& m) {
+  m.def("codegen_limits", []() {
+    py::dict d;
+    d["max_tensors"] = kMaxCodegenTensors;
+    d["max_srfs"] = kMaxCodegenSrfs;
+    d["max_reduce_stages"] = kMaxCodegenReduceStages;
+    return d;
+  });
+
   py::class_<CompiledCodegenKernel>(m, "CodegenKernel")
       .def(py::init<const std::string&,
                     const std::string&,

@@ -687,11 +687,7 @@ def test_fallback_returns_unmodified_graph_on_lowering_error(monkeypatch):
     orig_code = gm.code
     orig_nodes = [n.name for n in gm.graph.nodes]
 
-    def boom(work_gm):
-        # Mutate work_gm before raising to prove original `gm` is isolated.
-        for n in list(work_gm.graph.nodes):
-            if n.op == "call_function":
-                n.meta["poison"] = True
+    def boom(read_only_gm):
         raise RuntimeError("injected lowering failure")
 
     monkeypatch.setattr(compile_mod, "_partition_and_lower_codegen", boom)
@@ -847,8 +843,8 @@ def test_partitioner_linear_scaling_on_long_chain():
         # Monkey-skip C++ CodegenKernel creation to isolate pure Python partitioner complexity.
         orig_lower = compile_mod._lower_cluster_to_kernel
 
-        def dummy_lower(ordered, node_set, specs, anchor_shape, is_rr, kname):
-            return (None, [x], [], [ordered[-1]])
+        def dummy_lower(sg, ordered, member_set, anchor_shape, is_rr, kname):
+            return (None, [0], [], [ordered[-1]])
 
         compile_mod._lower_cluster_to_kernel = dummy_lower
         try:
@@ -866,6 +862,149 @@ def test_partitioner_linear_scaling_on_long_chain():
     print(f"[Incremental Partitioner] N=256: {t256:.2f}ms, N=1024: {t1024:.2f}ms, ratio={ratio:.2f}x")
     assert t1024 < 60.0, f"expected <60ms for 1024-op chain, got {t1024:.2f}ms"
     assert ratio < 8.5, f"expected linear (~4x) scaling, got {ratio:.2f}x (quadratic would be ~16x)"
+
+
+def test_nested_reduction_depth_cross_cluster_merge():
+    """Audit #1: `a = S(x); return a + S(a)` needs 4 dependent stages and must split into 2 kernels."""
+    dev = _need_device()
+    x = _randn((16, 256), torch.bfloat16, dev)
+
+    def fn_seq(t):
+        return F.softmax(F.softmax(t, dim=-1), dim=-1)
+
+    def fn_par(t):
+        return F.softmax(t, dim=-1) + F.softmax(-t, dim=-1)
+
+    def fn_diamond_dep(t):
+        a = F.softmax(t, dim=-1)
+        return a + F.softmax(a, dim=-1)
+
+    # 1. S(S(x)) -> 2 kernels, 0 fallbacks
+    torch._dynamo.reset()
+    torch_gaudirt.compile.reset_compile_stats()
+    c_seq = torch.compile(fn_seq, backend="gaudi", fullgraph=True)
+    out_seq, tpc_seq = _capture_tpc_count(dev, c_seq, x)
+    torch.testing.assert_close(out_seq.cpu(), fn_seq(x).cpu(), atol=2e-2, rtol=2e-2)
+    st_seq = torch_gaudirt.compile.get_compile_stats()
+    assert tpc_seq == 2 and st_seq["vliw_compile_fallbacks"] == 0 and st_seq["graph_fallbacks"] == 0
+
+    # 2. S(x) + S(-x) -> 1 fused kernel (2 parallel 2-stage reductions = depth 2)
+    torch._dynamo.reset()
+    torch_gaudirt.compile.reset_compile_stats()
+    c_par = torch.compile(fn_par, backend="gaudi", fullgraph=True)
+    out_par, tpc_par = _capture_tpc_count(dev, c_par, x)
+    torch.testing.assert_close(out_par.cpu(), fn_par(x).cpu(), atol=2e-2, rtol=2e-2)
+    st_par = torch_gaudirt.compile.get_compile_stats()
+    assert tpc_par == 1 and st_par["vliw_compile_fallbacks"] == 0 and st_par["graph_fallbacks"] == 0
+
+    # 3. a = S(x); a + S(a) -> 4 dependent stages -> MUST split cleanly into 2 kernels with 0 fallbacks!
+    torch._dynamo.reset()
+    torch_gaudirt.compile.reset_compile_stats()
+    c_dep = torch.compile(fn_diamond_dep, backend="gaudi", fullgraph=True)
+    out_dep, tpc_dep = _capture_tpc_count(dev, c_dep, x)
+    torch.testing.assert_close(out_dep.cpu(), fn_diamond_dep(x).cpu(), atol=2e-2, rtol=2e-2)
+    st_dep = torch_gaudirt.compile.get_compile_stats()
+    assert tpc_dep == 2, f"expected 2 kernels for 4-stage dependent Softmax diamond, got {tpc_dep}"
+    assert st_dep["vliw_compile_fallbacks"] == 0, f"planner must reject before VLIW build: {st_dep}"
+    assert st_dep["graph_fallbacks"] == 0
+
+
+def test_layernorm_residual_single_physical_output_zero_dead_hbm():
+    """Audit #2: `h = x + r; return layer_norm(h)` must emit ONLY 1 physical output (never dead `h`)."""
+    dev = _need_device()
+    x = _randn((32, 512), torch.bfloat16, dev)
+    r = _randn((32, 512), torch.bfloat16, dev)
+    w = _randn((512,), torch.bfloat16, dev)
+    b = _randn((512,), torch.bfloat16, dev)
+
+    def fn_ln_only(x, r, w, b):
+        h = x + r
+        return F.layer_norm(h, (512,), w, b, 1e-5)
+
+    def fn_ln_and_h(x, r, w, b):
+        h = x + r
+        return F.layer_norm(h, (512,), w, b, 1e-5), h
+
+    captured_kernels = []
+    orig_fw = torch_gaudirt.compile._gaudi_fw_compiler
+
+    def spy_fw(gm, ex):
+        res = orig_fw(gm, ex)
+        for _name, mod in res.named_modules():
+            if isinstance(mod, torch_gaudirt.compile._CodegenRunner):
+                captured_kernels.append(mod._kernel)
+        return res
+
+    from torch._dynamo.backends.common import aot_autograd
+
+    # 1. Only returning LayerNorm(h) -> MUST have num_outputs == 1 and eliminated_hbm_bytes >= 2 * 32 * 512 * 2!
+    captured_kernels.clear()
+    torch._dynamo.reset()
+    torch_gaudirt.compile.reset_compile_stats()
+    c_only = torch.compile(fn_ln_only, backend=aot_autograd(fw_compiler=spy_fw), fullgraph=True)
+    out_only, tpc_only = _capture_tpc_count(dev, c_only, x, r, w, b)
+    torch.testing.assert_close(out_only.cpu(), fn_ln_only(x, r, w, b).cpu(), atol=2e-2, rtol=2e-2)
+    assert tpc_only == 1
+    assert len(captured_kernels) == 1 and captured_kernels[0].num_outputs == 1, (
+        f"expected 1 physical output for LayerNorm(x+r), got {[k.num_outputs for k in captured_kernels]}"
+    )
+    assert torch_gaudirt.compile.get_compile_stats()["eliminated_hbm_bytes"] >= 2 * 32 * 512 * 2
+
+    # 2. Returning BOTH (LayerNorm(h), h) -> MUST have num_outputs == 2!
+    captured_kernels.clear()
+    torch._dynamo.reset()
+    c_both = torch.compile(fn_ln_and_h, backend=aot_autograd(fw_compiler=spy_fw), fullgraph=True)
+    (out_y, out_h), tpc_both = _capture_tpc_count(dev, c_both, x, r, w, b)
+    ref_y, ref_h = fn_ln_and_h(x, r, w, b)
+    torch.testing.assert_close(out_y.cpu(), ref_y.cpu(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out_h.cpu(), ref_h.cpu(), atol=1e-2, rtol=1e-2)
+    assert tpc_both == 1
+    assert len(captured_kernels) == 1 and captured_kernels[0].num_outputs == 2
+
+
+def test_incremental_planner_matches_exact_oracle():
+    """Verify incremental `_plan_partitions` matches `_verify_cluster_exact` oracle on all valid clusters."""
+    dev = _need_device()
+    import torch_gaudirt.compile as compile_mod
+    from torch._dynamo.backends.common import aot_autograd
+
+    checked_clusters = 0
+
+    def verify_fw(gm, ex):
+        nonlocal checked_clusters
+        sg = compile_mod._build_semantic_graph(gm)
+        _part, active = compile_mod._plan_partitions(sg)
+        for cl in active.values():
+            if not cl.valid:
+                continue
+            facts = compile_mod._verify_cluster_exact(sg, cl.member_set, cl.anchor_shape)
+            assert facts is not None, f"incremental valid cluster rejected by exact oracle: {cl.members}"
+            assert cl.max_stage == facts.max_stage
+            assert cl.node_stage == facts.node_stage
+            assert set(cl.ext_in_counts.keys()) == set(facts.ext_in_keys)
+            assert set(cl.ext_srf_counts.keys()) == set(facts.ext_srfs)
+            assert set(cl.ext_out_user_counts.keys()) == set(facts.ext_outs)
+            assert cl.max_in_topo == facts.max_in_topo
+            assert cl.min_out_topo == facts.min_out_topo
+            checked_clusters += 1
+        return compile_mod._gaudi_fw_compiler(gm, ex)
+
+    x = _randn((16, 256), torch.bfloat16, dev)
+    r = _randn((16, 256), torch.bfloat16, dev)
+    w = _randn((256,), torch.bfloat16, dev)
+    b = _randn((256,), torch.bfloat16, dev)
+
+    for fn, args in [
+        (lambda t: F.softmax(t, dim=-1) + F.softmax(-t, dim=-1), (x,)),
+        (lambda t: (lambda a: a + F.softmax(a, dim=-1))(F.softmax(t, dim=-1)), (x,)),
+        (lambda t, u, wg, bs: F.layer_norm(t + u, (256,), wg, bs, 1e-5), (x, r, w, b)),
+        (lambda t: (t * 2.0 + 1.0) * F.silu(t - 0.5), (x,)),
+    ]:
+        torch._dynamo.reset()
+        torch.compile(fn, backend=aot_autograd(fw_compiler=verify_fw), fullgraph=True)(*args)
+
+    assert checked_clusters >= 5
+
 
 
 
