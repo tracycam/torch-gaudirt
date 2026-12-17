@@ -1087,7 +1087,15 @@ void shutdown_all_contexts() {
     }
     drain_buffers_unlocked(to_free);
     if (ctx != nullptr) {
-      grt_context_destroy(ctx);
+      uint32_t close_state = 0u;
+      const int32_t crc = grt_context_close_v2(ctx, &close_state);
+      if (crc == GRT_ERR_INFLIGHT) {
+        const char* msg = grt_last_error();
+        std::fprintf(stderr,
+                     "[torch_gaudirt WARN] shutdown_all_contexts: grt_context_close_v2 "
+                     "returned GRT_ERR_INFLIGHT (state=%u: %s)\n",
+                     close_state, msg ? msg : "hardware stop not confirmed");
+      }
     }
   }
 }
