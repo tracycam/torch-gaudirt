@@ -2150,3 +2150,77 @@ def test_e6_indexing_dtype_contracts_and_c_abi_version(module):
     assert torch.equal(got_f, ref_f)
 
 
+def test_l0_dma_and_host_register_contract_gate(module):
+    """Verify C-ABI v20006 DMA staging, forbid_sync pre-submit gating, and host_unregister_v2 round-trip."""
+    import mmap
+
+    dev = f"gaudi:{module}"
+
+    # 1. Pinned non_blocking H2D & D2H allowed under forbid_sync; blocking pinned D2H rejected pre-submit.
+    pin_src = torch.arange(1024, dtype=torch.int32).pin_memory(dev)
+    pin_dst = torch.zeros(1024, dtype=torch.int32).pin_memory(dev)
+    g_small = torch.empty(1024, dtype=torch.int32, device=dev)
+    with torch.gaudi.forbid_sync():
+        g_small.copy_(pin_src, non_blocking=True)
+        pin_dst.copy_(g_small, non_blocking=True)
+        with pytest.raises(RuntimeError, match="forbid_sync"):
+            pin_dst.copy_(g_small, non_blocking=False)
+    torch.gaudi.synchronize(module)
+    assert torch.equal(pin_dst, pin_src)
+
+    # 2. Unpinned <= 4 MiB H2D immediately stages and is safe against immediate CPU overwrite.
+    unpin_src = torch.arange(2048, dtype=torch.int32)
+    unpin_ref = unpin_src.clone()
+    g_stage = torch.empty(2048, dtype=torch.int32, device=dev)
+    with torch.gaudi.forbid_sync():
+        g_stage.copy_(unpin_src, non_blocking=True)
+        unpin_src.fill_(-1)
+    assert torch.equal(g_stage.cpu(), unpin_ref)
+
+    # 3. Unpinned D2H (even non_blocking=True) is explicitly synchronous (guarded by forbid_sync).
+    unpin_dst = torch.zeros(2048, dtype=torch.int32)
+    with torch.gaudi.forbid_sync():
+        with pytest.raises(RuntimeError, match="forbid_sync"):
+            unpin_dst.copy_(g_stage, non_blocking=True)
+        with pytest.raises(RuntimeError, match="forbid_sync"):
+            unpin_dst.copy_(g_stage, non_blocking=False)
+    unpin_dst.copy_(g_stage, non_blocking=True)
+    assert torch.equal(unpin_dst, unpin_ref)
+
+    # 4. Unpinned > 4 MiB H2D (6 MiB) is guarded by forbid_sync and succeeds when sync is allowed;
+    #    pinned > 4 MiB blocking H2D is also rejected under forbid_sync (non_blocking allowed).
+    n_big = (6 * 1024 * 1024) // 4
+    big_unpin = torch.arange(n_big, dtype=torch.int32)
+    g_big = torch.empty(n_big, dtype=torch.int32, device=dev)
+    with torch.gaudi.forbid_sync():
+        with pytest.raises(RuntimeError, match="forbid_sync"):
+            g_big.copy_(big_unpin, non_blocking=True)
+    g_big.copy_(big_unpin, non_blocking=True)
+    assert torch.equal(g_big.cpu(), big_unpin)
+
+    big_pin = big_unpin.pin_memory(dev)
+    with torch.gaudi.forbid_sync():
+        with pytest.raises(RuntimeError, match="forbid_sync"):
+            g_big.copy_(big_pin, non_blocking=False)
+        g_big.copy_(big_pin, non_blocking=True)
+    torch.gaudi.synchronize(module)
+    assert torch.equal(g_big[:16].cpu(), big_unpin[:16])
+
+    # 5. host_register / host_unregister round-trip (backed by grt_host_unregister_v2).
+    mm = mmap.mmap(-1, 4096)
+    reg_t = None
+    try:
+        reg_t = torch.frombuffer(mm, dtype=torch.int32)
+        reg_t.copy_(torch.arange(1024, dtype=torch.int32))
+        dev_va = torch.gaudi.host_register(reg_t, device=module)
+        assert dev_va > 0
+        g_reg = torch.empty(1024, dtype=torch.int32, device=dev)
+        with torch.gaudi.forbid_sync():
+            g_reg.copy_(reg_t, non_blocking=True)
+        torch.gaudi.host_unregister(dev_va, device=module)
+        assert torch.equal(g_reg.cpu(), reg_t)
+    finally:
+        reg_t = None
+        mm.close()
+
+

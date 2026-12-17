@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -844,7 +845,14 @@ uint64_t host_register_memory(int device_idx, uintptr_t host_ptr, size_t nbytes)
         host_ptr, nbytes, dev_va, device_idx, mapping, /*owned=*/false};
     g_host_reg_by_dev_va[static_cast<size_t>(device_idx)][dev_va] = host_ptr;
   } catch (...) {
-    grt_host_unregister(mapping);
+    const int32_t urc = grt_host_unregister_v2(mapping);
+    if (urc == GRT_ERR_INFLIGHT) {
+      const char* msg = grt_last_error();
+      throw std::runtime_error(
+          std::string("torch_gaudirt::host_register rollback: grt_host_unregister_v2 returned "
+                      "GRT_ERR_INFLIGHT (host memory is NOT safe to free until context close): ") +
+          (msg ? msg : ""));
+    }
     throw;
   }
   return dev_va;
@@ -871,7 +879,7 @@ void host_unregister_memory(int device_idx, uint64_t dev_addr) {
     }
   }
   if (mapping) {
-    grt_host_unregister(mapping);
+    check_grt(grt_host_unregister_v2(mapping), "grt_host_unregister_v2");
   }
 }
 
@@ -1009,7 +1017,14 @@ void shutdown_all_contexts() {
     }
   }
   for (grt_host_mapping_t* m : borrowed_mappings) {
-    grt_host_unregister(m);
+    const int32_t urc = grt_host_unregister_v2(m);
+    if (urc != GRT_OK) {
+      const char* msg = grt_last_error();
+      std::fprintf(stderr,
+                   "[torch_gaudirt WARN] shutdown_all_contexts: grt_host_unregister_v2 "
+                   "returned %d (%s)\n",
+                   urc, msg ? msg : "unknown");
+    }
   }
 
   std::vector<std::pair<grt_context_t*, std::shared_ptr<DeviceCachePool>>> slots;

@@ -1141,13 +1141,18 @@ struct DeviceMoePlanCache {
   }
 
   void insert(const MoeEagerPlanKey& key, std::shared_ptr<MoeEagerPlanEntry> entry) {
+    // Destroy replaced/evicted entries outside `mu` so ~MoeEagerPlanEntry() ->
+    // grt_graph_destroy() (which acquires ctx_mu) cannot invert lock order with mu.
+    std::shared_ptr<MoeEagerPlanEntry> evicted;
     std::lock_guard<std::mutex> lk(mu);
     if (auto it = index.find(key); it != index.end()) {
+      evicted = std::move(it->second->second);
       it->second->second = std::move(entry);
       lru.splice(lru.begin(), lru, it->second);
       return;
     }
     if (lru.size() >= kMaxEntries) {
+      evicted = std::move(lru.back().second);
       index.erase(lru.back().first);
       lru.pop_back();
     }
@@ -1156,9 +1161,12 @@ struct DeviceMoePlanCache {
   }
 
   void clear() {
-    std::lock_guard<std::mutex> lk(mu);
-    index.clear();
-    lru.clear();
+    decltype(lru) evicted;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      index.clear();
+      evicted.swap(lru);
+    }
   }
 };
 
