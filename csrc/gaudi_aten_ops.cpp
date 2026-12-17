@@ -437,11 +437,13 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
           lookup_pinned_host_dev_addr(dev, src_cpu.data_ptr(), nbytes, &src_dev_va);
       if (is_pinned && (non_blocking || nbytes > kStagedTxFastLimit)) {
         auto* src_pin = new at::Tensor(src_cpu);
-        const int32_t rc = grt_copy_h2d_pinned_async(
+        const int32_t rc = grt_copy_h2d_pinned_async_v2(
             ctx, dst_addr, src_dev_va, nbytes, src_pin, &release_pinned_cpu_tensor);
         if (rc != GRT_OK) {
-          delete src_pin;
-          check_grt(rc, "grt_copy_h2d_pinned_async");
+          if (rc != GRT_ERR_INFLIGHT) {
+            delete src_pin;
+          }
+          check_grt(rc, "grt_copy_h2d_pinned_async_v2");
         }
         if (!non_blocking) {
           // Synchronous copy_(..., non_blocking=False) promises immediate CPU mutation safety.
@@ -475,12 +477,14 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
       uint64_t dst_dev_va = 0ull;
       if (lookup_pinned_host_dev_addr(dev, dst.data_ptr(), nbytes, &dst_dev_va)) {
         auto* dst_pin = new at::Tensor(dst);
-        const int32_t rc = grt_copy_d2h_pinned_async(
+        const int32_t rc = grt_copy_d2h_pinned_async_v2(
             ctx, dst_dev_va, reinterpret_cast<uint64_t>(src_c.data_ptr()),
             nbytes, dst_pin, &release_pinned_cpu_tensor);
         if (rc != GRT_OK) {
-          delete dst_pin;
-          check_grt(rc, "grt_copy_d2h_pinned_async");
+          if (rc != GRT_ERR_INFLIGHT) {
+            delete dst_pin;
+          }
+          check_grt(rc, "grt_copy_d2h_pinned_async_v2");
         }
         if (!non_blocking) {
           check_sync_allowed("copy_from(D2H pinned blocking)");
