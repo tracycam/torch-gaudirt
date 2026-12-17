@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -374,16 +375,26 @@ void cached_block_deleter(void* opaque) {
         const uint64_t seq = grt_context_last_submit_seq(pool->ctx);
         blk->last_free_seq = seq;
         if (blk->require_hw_drain_on_free) {
-          pool->deferred_bytes += blk->size;
-          pool->deferred_queue.push_back(PendingBlock{std::move(blk), seq});
-          pool->has_deferred.store(true, std::memory_order_relaxed);
+          try {
+            pool->deferred_queue.push_back(PendingBlock{blk, seq});
+            pool->deferred_bytes += blk->size;
+            pool->has_deferred.store(true, std::memory_order_relaxed);
+          } catch (const std::bad_alloc&) {
+            to_free = blk->buf;
+            blk->buf = nullptr;
+          }
         } else {
           // Stream-ordered FIFO reuse on the Compute Stream (matching PyTorch
           // CUDACachingAllocator): subsequent Compute ops are strictly ordered
           // after prior Compute/DMA uses without waiting for hardware drain.
           // Unmapping via `grt_buffer_free` still enforces `last_free_seq <= done_seq`.
-          pool->ready_bytes += blk->size;
-          pool->ready_pool.emplace(blk->size, std::move(blk));
+          try {
+            pool->ready_pool.emplace(blk->size, blk);
+            pool->ready_bytes += blk->size;
+          } catch (const std::bad_alloc&) {
+            to_free = blk->buf;
+            blk->buf = nullptr;
+          }
         }
       }
     }
@@ -395,9 +406,10 @@ void cached_block_deleter(void* opaque) {
   }
 
   if (pin_ctx != nullptr && pin_blk) {
-    auto* heap_sp = new std::shared_ptr<CachedBlock>(pin_blk);
-    const int32_t rc =
-        grt_context_pin_external(pin_ctx, pin_cap_id, heap_sp, &release_pinned_block);
+    auto* heap_sp = new (std::nothrow) std::shared_ptr<CachedBlock>(pin_blk);
+    const int32_t rc = heap_sp
+        ? grt_context_pin_external(pin_ctx, pin_cap_id, heap_sp, &release_pinned_block)
+        : GRT_ERR_RUNTIME;
     if (rc != GRT_OK) {
       delete heap_sp;
       grt_buffer_t* fallback_free = nullptr;
@@ -482,7 +494,22 @@ class GaudiCachingAllocator final : public c10::Allocator {
 
     if (hit) {
       void* ptr = reinterpret_cast<void*>(hit->addr);
-      auto* dctx = new std::shared_ptr<CachedBlock>(std::move(hit));
+      auto* dctx = new (std::nothrow) std::shared_ptr<CachedBlock>(hit);
+      if (!dctx) {
+        grt_buffer_t* drop_buf = nullptr;
+        {
+          std::lock_guard<std::mutex> lk(pool->mu);
+          pool->live_by_addr.erase(hit->addr);
+          if (hit->graph_pool_id != 0ull) {
+            auto gpit = pool->graph_pools.find(hit->graph_pool_id);
+            if (gpit != pool->graph_pools.end()) gpit->second->owned_blocks.erase(hit);
+          }
+          drop_buf = hit->buf;
+          hit->buf = nullptr;
+        }
+        if (drop_buf) grt_buffer_free(drop_buf);
+        throw std::bad_alloc();
+      }
       return c10::DataPtr(ptr, dctx, &cached_block_deleter, device);
     }
 
@@ -541,25 +568,41 @@ class GaudiCachingAllocator final : public c10::Allocator {
     }
     check_grt(rc, "grt_buffer_alloc");
 
-    auto blk = std::make_shared<CachedBlock>();
-    blk->pool = pool;
-    blk->buf = raw_buf;
-    blk->addr = grt_buffer_addr(raw_buf);
-    blk->size = grt_buffer_size(raw_buf);
+    std::shared_ptr<CachedBlock> blk;
+    bool inserted = false;
+    try {
+      blk = std::make_shared<CachedBlock>();
+      blk->pool = pool;
+      blk->buf = raw_buf;
+      blk->addr = grt_buffer_addr(raw_buf);
+      blk->size = grt_buffer_size(raw_buf);
 
-    {
-      std::lock_guard<std::mutex> lk(pool->mu);
-      if (active_gp && active_gp->active_graphs > 0ull) {
-        blk->graph_pool_id = active_gp->id;
-        active_gp->owned_blocks.insert(blk);
+      {
+        std::lock_guard<std::mutex> lk(pool->mu);
+        if (active_gp && active_gp->active_graphs > 0ull) {
+          blk->graph_pool_id = active_gp->id;
+          active_gp->owned_blocks.insert(blk);
+        }
+        pool->live_by_addr[blk->addr] = blk;
+        inserted = true;
+        pool->update_peaks_locked(grt_context_hbm_allocated_bytes(ctx));
       }
-      pool->live_by_addr[blk->addr] = blk;
-      pool->update_peaks_locked(grt_context_hbm_allocated_bytes(ctx));
-    }
 
-    void* ptr = reinterpret_cast<void*>(blk->addr);
-    auto* dctx = new std::shared_ptr<CachedBlock>(std::move(blk));
-    return c10::DataPtr(ptr, dctx, &cached_block_deleter, device);
+      void* ptr = reinterpret_cast<void*>(blk->addr);
+      auto* dctx = new std::shared_ptr<CachedBlock>(blk);
+      return c10::DataPtr(ptr, dctx, &cached_block_deleter, device);
+    } catch (...) {
+      if (blk) {
+        std::lock_guard<std::mutex> lk(pool->mu);
+        if (inserted) pool->live_by_addr.erase(blk->addr);
+        if (active_gp && blk->graph_pool_id == active_gp->id) {
+          active_gp->owned_blocks.erase(blk);
+        }
+        blk->buf = nullptr;
+      }
+      grt_buffer_free(raw_buf);
+      throw;
+    }
   }
 
   c10::DeleterFnPtr raw_deleter() const override {
@@ -1300,14 +1343,18 @@ static void pin_addr_with_pool(grt_context_t* ctx,
     blk->pin_count += 1u;
   }
 
-  auto* heap_sp = new std::shared_ptr<CachedBlock>(blk);
-  const int32_t rc =
-      grt_context_pin_external(ctx, cap_id, heap_sp, &release_pinned_block);
+  auto* heap_sp = new (std::nothrow) std::shared_ptr<CachedBlock>(blk);
+  const int32_t rc = heap_sp
+      ? grt_context_pin_external(ctx, cap_id, heap_sp, &release_pinned_block)
+      : GRT_ERR_RUNTIME;
   if (rc != GRT_OK) {
     delete heap_sp;
-    std::lock_guard<std::mutex> lk(pool->mu);
-    if (blk->pin_count > 0u) --blk->pin_count;
-    pool->pinned_this_capture.erase(blk->addr);
+    {
+      std::lock_guard<std::mutex> lk(pool->mu);
+      if (blk->pin_count > 0u) --blk->pin_count;
+      pool->pinned_this_capture.erase(blk->addr);
+    }
+    if (!heap_sp) throw std::bad_alloc();
     check_grt(rc, "grt_context_pin_external");
   }
 }
@@ -1507,35 +1554,105 @@ uint32_t to_grt_dtype(at::ScalarType st, const char* op_name) {
   }
 }
 
+namespace {
+
+constexpr size_t kPreparedOpStackSpans = 16u;
+
+void pack_and_pin_spans(grt_context_t* ctx,
+                        bool capturing,
+                        const std::shared_ptr<DeviceCachePool>& pool,
+                        TensorSpanList src,
+                        grt_operand_span_t* stack_buf,
+                        std::vector<grt_operand_span_t>& heap_buf,
+                        const grt_operand_span_t** out_ptr,
+                        size_t* out_len) {
+  size_t count = 0u;
+  for (const TensorSpan& s : src) {
+    if (s.bytes > 0u) ++count;
+  }
+  grt_operand_span_t* dst = stack_buf;
+  if (count > kPreparedOpStackSpans) {
+    heap_buf.resize(count);
+    dst = heap_buf.data();
+  }
+  size_t k = 0u;
+  for (const TensorSpan& s : src) {
+    if (s.bytes == 0u) continue;
+    dst[k++] = grt_operand_span_t{s.addr, s.bytes};
+    if (capturing && pool && s.addr.patch_id == 0u && s.addr.addr != 0ull) {
+      pin_addr_with_pool(ctx, pool, s.addr.addr);
+    }
+  }
+  *out_ptr = (k > 0u) ? dst : nullptr;
+  *out_len = k;
+}
+
+}  // namespace
+
+PreparedOpScope::PreparedOpScope(grt_context_t* ctx,
+                                 TensorSpanList reads,
+                                 TensorSpanList writes,
+                                 size_t op_sram_bytes)
+    : ctx_(ctx) {
+  TORCH_CHECK(ctx != nullptr, "PreparedOpScope: ctx is null");
+  grt_context_lock(ctx);
+  try {
+    capturing_ = (grt_context_capture_id(ctx) != 0ull);
+    std::shared_ptr<DeviceCachePool> pool = capturing_ ? find_device_pool_by_ctx(ctx) : nullptr;
+    grt_operand_span_t r_stack[kPreparedOpStackSpans];
+    grt_operand_span_t w_stack[kPreparedOpStackSpans];
+    std::vector<grt_operand_span_t> r_heap;
+    std::vector<grt_operand_span_t> w_heap;
+    const grt_operand_span_t* r_ptr = nullptr;
+    const grt_operand_span_t* w_ptr = nullptr;
+    size_t r_len = 0u;
+    size_t w_len = 0u;
+    pack_and_pin_spans(ctx, capturing_, pool, reads, r_stack, r_heap, &r_ptr, &r_len);
+    pack_and_pin_spans(ctx, capturing_, pool, writes, w_stack, w_heap, &w_ptr, &w_len);
+    check_grt(grt_context_prepare_op(ctx, r_ptr, r_len, w_ptr, w_len, op_sram_bytes),
+              "grt_context_prepare_op");
+    active_ = true;
+  } catch (...) {
+    grt_context_unlock(ctx);
+    ctx_ = nullptr;
+    throw;
+  }
+}
+
+void PreparedOpScope::commit(size_t extra_capture_sram_bytes) {
+  if (!active_) return;
+  active_ = false;
+  const int32_t rc = grt_context_commit_op(ctx_);
+  if (rc != GRT_OK) {
+    check_grt(rc, "grt_context_commit_op");
+  }
+  if (capturing_ && extra_capture_sram_bytes > 0u) {
+    // Capture mode emits zero hardware commands. Frozen GaudiRT v20007
+    // `grt_context_commit_op` takes no sram_bytes parameter, so report out-param
+    // scratch SRAM usage via capture-only zero-span `grt_context_track_op`.
+    check_grt(grt_context_track_op(ctx_, nullptr, 0u, nullptr, 0u, extra_capture_sram_bytes),
+              "grt_context_track_op");
+  }
+}
+
 void track_op(grt_context_t* ctx,
               const std::vector<TensorSpan>& reads,
               const std::vector<TensorSpan>& writes,
               size_t op_sram_bytes) {
   const bool capturing = (grt_context_is_capturing(ctx) == 1);
   std::shared_ptr<DeviceCachePool> pool = capturing ? find_device_pool_by_ctx(ctx) : nullptr;
-  std::vector<grt_operand_span_t> r;
-  std::vector<grt_operand_span_t> w;
-  r.reserve(reads.size());
-  w.reserve(writes.size());
-  for (const auto& s : reads) {
-    if (s.bytes > 0u) {
-      r.push_back(grt_operand_span_t{s.addr, s.bytes});
-      if (capturing && pool && s.addr.patch_id == 0u && s.addr.addr != 0ull) {
-        pin_addr_with_pool(ctx, pool, s.addr.addr);
-      }
-    }
-  }
-  for (const auto& s : writes) {
-    if (s.bytes > 0u) {
-      w.push_back(grt_operand_span_t{s.addr, s.bytes});
-      if (capturing && pool && s.addr.patch_id == 0u && s.addr.addr != 0ull) {
-        pin_addr_with_pool(ctx, pool, s.addr.addr);
-      }
-    }
-  }
-  check_grt(
-      grt_context_track_op(ctx, r.data(), r.size(), w.data(), w.size(), op_sram_bytes),
-      "grt_context_track_op");
+  grt_operand_span_t r_stack[kPreparedOpStackSpans];
+  grt_operand_span_t w_stack[kPreparedOpStackSpans];
+  std::vector<grt_operand_span_t> r_heap;
+  std::vector<grt_operand_span_t> w_heap;
+  const grt_operand_span_t* r_ptr = nullptr;
+  const grt_operand_span_t* w_ptr = nullptr;
+  size_t r_len = 0u;
+  size_t w_len = 0u;
+  pack_and_pin_spans(ctx, capturing, pool, reads, r_stack, r_heap, &r_ptr, &r_len);
+  pack_and_pin_spans(ctx, capturing, pool, writes, w_stack, w_heap, &w_ptr, &w_len);
+  check_grt(grt_context_track_op(ctx, r_ptr, r_len, w_ptr, w_len, op_sram_bytes),
+            "grt_context_track_op");
 }
 
 }  // namespace torch_gaudirt

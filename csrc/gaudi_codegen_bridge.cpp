@@ -475,8 +475,9 @@ class CompiledCodegenKernel {
       write_spans.push_back({a, tensor_nbytes(o)});
     }
 
+    PreparedOpScope prep_op(sc.get(), read_spans, write_spans);
     launch_codegen_c(sc.get(), spec_.get(), in_addrs, out_addrs, rows, cols, raw_srfs);
-    track_op(sc.get(), read_spans, write_spans);
+    prep_op.commit();
     return pack_outputs(outs);
 #endif
   }

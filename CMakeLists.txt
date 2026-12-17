@@ -91,6 +91,56 @@ if(TORCH_GAUDIRT_BUILD_DEVICE)
     NAME test_00_c_abi_symbol_closure
     COMMAND sh -c "! nm -u $<TARGET_FILE:_C> | grep -E '_ZN7gaudirt|gaudirt::'"
   )
+
+  if(EXISTS "${GAUDIRT_BUILD_DIR}/libgaudirt_test_mock_scal.so"
+     AND EXISTS "${GAUDIRT_SOURCE_DIR}/tests/test_mock_scal.h")
+    execute_process(
+      COMMAND "${Python3_EXECUTABLE}" -c
+        "import os, sys, sysconfig as sc; ma=sc.get_config_var('MULTIARCH') or ''; dirs=[os.path.join(sys.base_prefix,'lib'), os.path.join(sys.base_prefix,'lib',ma) if ma else '', sc.get_config_var('LIBDIR') or '', sc.get_config_var('LIBPL') or '']; names=[sc.get_config_var('INSTSONAME') or '', sc.get_config_var('LDLIBRARY') or '']; print(next((os.path.join(d,n) for d in dirs for n in names if d and n and os.path.isfile(os.path.join(d,n))), ''))"
+      OUTPUT_VARIABLE _PY_SHARED_LIB
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    if(_PY_SHARED_LIB)
+      get_filename_component(_PY_SHARED_DIR "${_PY_SHARED_LIB}" DIRECTORY)
+      add_executable(test_00_prepared_op_fault tests/test_00_prepared_op_fault.cpp)
+      add_dependencies(test_00_prepared_op_fault _C)
+      target_compile_definitions(test_00_prepared_op_fault PRIVATE
+        TORCH_GAUDIRT_WITH_DEVICE=1
+        _GLIBCXX_USE_CXX11_ABI=${TORCH_CXX11_ABI}
+      )
+      target_include_directories(test_00_prepared_op_fault PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc"
+        "${GAUDIRT_SOURCE_DIR}/include"
+        "${GAUDIRT_SOURCE_DIR}/tests"
+      )
+      target_include_directories(test_00_prepared_op_fault SYSTEM PRIVATE
+        "${TORCH_INC_DIR}"
+        "${TORCH_API_INC_DIR}"
+        "${Python3_INCLUDE_DIRS}"
+      )
+      target_link_libraries(test_00_prepared_op_fault PRIVATE
+        -Wl,--no-as-needed
+        "-L${CMAKE_CURRENT_BINARY_DIR}"
+        -l:_C.so
+        "${GAUDIRT_C_LIB}"
+        "${TORCH_LIB}"
+        "${TORCH_CPU_LIB}"
+        "${TORCH_PYTHON_LIB}"
+        "${C10_LIB}"
+        "${_PY_SHARED_LIB}"
+        dl
+        pthread
+      )
+      set_target_properties(test_00_prepared_op_fault PROPERTIES
+        BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR};${GAUDIRT_BUILD_DIR};${TORCH_LIB_DIR};${_PY_SHARED_DIR}"
+      )
+      target_compile_options(test_00_prepared_op_fault PRIVATE -Wall -Wextra -Werror)
+      add_test(NAME test_00_prepared_op_fault COMMAND test_00_prepared_op_fault)
+      set_tests_properties(test_00_prepared_op_fault PROPERTIES
+        ENVIRONMENT "LD_PRELOAD=${GAUDIRT_BUILD_DIR}/libgaudirt_test_mock_scal.so"
+      )
+    endif()
+  endif()
 else()
   # Pure-host build (zero Gaudi2 SDK / SCAL / hl-thunk): compiles Meta/FakeTensor custom ops
   # and the exact GaudiRT C11 MoE planner wrapper for CPU-only CI verification.
@@ -130,6 +180,10 @@ endif()
 add_test(
   NAME test_00_pure_c_abi_sources
   COMMAND sh -c "! grep -rnE '(^|[^a-zA-Z0-9_])gaudirt::|#include[[:space:]]+\"gaudirt/(ops/|c_interop)' ${CMAKE_CURRENT_SOURCE_DIR}/csrc/"
+)
+add_test(
+  NAME test_00_no_post_submit_track_op
+  COMMAND sh -c "! grep -rnE '\\b(grt_context_track_op|track_op|record_submission)\\s*\\(' ${CMAKE_CURRENT_SOURCE_DIR}/csrc/ --exclude=gaudi_runtime.cpp --exclude=gaudi_runtime.hpp"
 )
 
 target_include_directories(_C SYSTEM PRIVATE

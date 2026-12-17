@@ -9,6 +9,7 @@
 #include <c10/core/DeviceGuard.h>
 #include <c10/core/ScalarType.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
+#include <c10/util/ArrayRef.h>
 
 #include "gaudirt/c_api.h"
 #include "gaudirt/c_ops.h"
@@ -35,7 +36,7 @@ void set_default_device(int device_idx);
 grt_context_t* get_context(int device_idx);
 
 // Reentrant RAII handle returning a `grt_context_t*` while holding its native ContextLock
-// across C11 ABI submissions and `track_op`.
+// across C11 ABI submissions and `PreparedOpScope`.
 class ScopedContext {
  public:
   explicit ScopedContext(int device_idx)
@@ -139,6 +140,62 @@ struct TensorSpan {
   grt_addr_t addr{};
   size_t bytes = 0;
 };
+
+using TensorSpanList = c10::ArrayRef<TensorSpan>;
+
+// Unified RAII Prepare -> Submit -> Commit/Abort scope over GaudiRT v20007
+// `grt_context_{prepare,commit,abort}_op`. Acquires `grt_context_lock(ctx)` (reentrant),
+// pins capture-mode fixed blocks, and pre-allocates in-flight buffer retention BEFORE any
+// hardware command is emitted (stack-buffered for <= 16 spans per side).
+// In Eager mode, `commit()` and `abort()` are strictly zero-alloc and non-throwing.
+// Any scope exit without `commit()` calls `grt_context_abort_op(ctx)` before unlocking.
+class PreparedOpScope {
+ public:
+  PreparedOpScope(grt_context_t* ctx,
+                  TensorSpanList reads,
+                  TensorSpanList writes,
+                  size_t op_sram_bytes = 0u);
+  ~PreparedOpScope() noexcept {
+    if (ctx_ != nullptr) {
+      if (active_) {
+        grt_context_abort_op(ctx_);
+      }
+      grt_context_unlock(ctx_);
+    }
+  }
+  PreparedOpScope(const PreparedOpScope&) = delete;
+  PreparedOpScope& operator=(const PreparedOpScope&) = delete;
+  PreparedOpScope(PreparedOpScope&&) = delete;
+  PreparedOpScope& operator=(PreparedOpScope&&) = delete;
+
+  // Publishes the prepared op. `extra_capture_sram_bytes` is only consumed in capture mode
+  // for ops whose scratch SRAM size is returned as an output parameter of the C-API call.
+  void commit(size_t extra_capture_sram_bytes = 0u);
+
+  // Resolves a single C-API launch return code: commits on GRT_OK, or aborts before throwing.
+  void finish(int32_t rc, const char* what, size_t extra_capture_sram_bytes = 0u) {
+    if (rc == GRT_OK) {
+      commit(extra_capture_sram_bytes);
+      return;
+    }
+    abort();
+    check_grt(rc, what);
+  }
+
+  void abort() noexcept {
+    if (!active_) return;
+    active_ = false;
+    grt_context_abort_op(ctx_);
+  }
+
+ private:
+  grt_context_t* ctx_ = nullptr;
+  bool active_ = false;
+  bool capturing_ = false;
+};
+
+// Legacy post-submit tracking symbol retained only for ABI compatibility.
+// Production callers MUST use `PreparedOpScope` so retention is acquired before submit.
 void track_op(grt_context_t* ctx,
               const std::vector<TensorSpan>& reads,
               const std::vector<TensorSpan>& writes,

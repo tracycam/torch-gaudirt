@@ -186,9 +186,12 @@ void resize_bytes_gaudi(c10::StorageImpl* storage, size_t new_size_bytes, int de
     da.addr = reinterpret_cast<uint64_t>(new_data.get());
     grt_addr_t sa{};
     sa.addr = reinterpret_cast<uint64_t>(storage->data());
-    check_grt(grt_stream_edma_copy(ctx, 
-        da, sa, copy_bytes), "grt_stream_edma_copy");
-    track_op(ctx, {{sa, copy_bytes}}, {{da, copy_bytes}});
+    {
+      PreparedOpScope prep_op(ctx, {{sa, copy_bytes}}, {{da, copy_bytes}});
+      check_grt(grt_stream_edma_copy(ctx,
+          da, sa, copy_bytes), "grt_stream_edma_copy");
+      prep_op.commit();
+    }
   }
   storage->set_data_ptr_noswap(std::move(new_data));
   storage->set_nbytes(new_size_bytes);
@@ -243,9 +246,12 @@ void launch_vliw_const_fill(int dev,
     return b.build();
   });
   ScopedContext ctx(dev);
-  launch_codegen_c(ctx, spec,
-      {}, {oa}, rows, cols, {(val_f32)});
-  track_op(ctx, {}, {{oa, nbytes}});
+  {
+    PreparedOpScope prep_op(ctx, {}, {{oa, nbytes}});
+    launch_codegen_c(ctx, spec,
+        {}, {oa}, rows, cols, {(val_f32)});
+    prep_op.commit();
+  }
 }
 
 at::Tensor& gaudi_fill_scalar_(at::Tensor& self, const at::Scalar& value) {
@@ -305,12 +311,15 @@ at::Tensor& gaudi_fill_scalar_(at::Tensor& self, const at::Scalar& value) {
                 "gaudi::fill_.Scalar: numel exceeds INT32_MAX");
     const int32_t v32 = static_cast<int32_t>(value.toLong());
     ScopedContext ctx(dev);
-    check_grt(grt_op_i32_binary(
-                  ctx, kNullGrtAddr, kNullGrtAddr, oa,
-                  static_cast<uint32_t>(self.numel()), GRT_I32_FILL,
-                  /*b_is_scalar=*/1u, v32, /*scalar_on_lhs=*/0u),
-              "grt_op_i32_binary(Fill)");
-    track_op(ctx, {}, {{oa, nb}});
+    {
+      PreparedOpScope prep_op(ctx, {}, {{oa, nb}});
+      check_grt(grt_op_i32_binary(
+                    ctx, kNullGrtAddr, kNullGrtAddr, oa,
+                    static_cast<uint32_t>(self.numel()), GRT_I32_FILL,
+                    /*b_is_scalar=*/1u, v32, /*scalar_on_lhs=*/0u),
+                "grt_op_i32_binary(Fill)");
+      prep_op.commit();
+    }
     return self;
   }
   if (st == at::kLong) {
@@ -318,12 +327,15 @@ at::Tensor& gaudi_fill_scalar_(at::Tensor& self, const at::Scalar& value) {
                 "gaudi::fill_.Scalar: numel exceeds INT32_MAX");
     const int64_t v64 = value.toLong();
     ScopedContext ctx(dev);
-    check_grt(grt_op_i64_binary(
-                  ctx, kNullGrtAddr, kNullGrtAddr, oa,
-                  static_cast<uint32_t>(self.numel()), GRT_I64_FILL,
-                  /*b_is_scalar=*/1u, v64, /*scalar_on_lhs=*/0u),
-              "grt_op_i64_binary(Fill)");
-    track_op(ctx, {}, {{oa, nb}});
+    {
+      PreparedOpScope prep_op(ctx, {}, {{oa, nb}});
+      check_grt(grt_op_i64_binary(
+                    ctx, kNullGrtAddr, kNullGrtAddr, oa,
+                    static_cast<uint32_t>(self.numel()), GRT_I64_FILL,
+                    /*b_is_scalar=*/1u, v64, /*scalar_on_lhs=*/0u),
+                "grt_op_i64_binary(Fill)");
+      prep_op.commit();
+    }
     return self;
   }
   TORCH_CHECK(false, "gaudi::fill_.Scalar: unsupported dtype ", st);
@@ -547,8 +559,11 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
           ep.rows = static_cast<uint32_t>(n);
           ep.dst_stride = 4u;
           ep.src_stride = 8u;
-          check_grt(grt_stream_edma_copy_2d(ctx, &ep), "grt_stream_edma_copy_2d");
-          track_op(ctx, {{sa, tensor_nbytes(self)}}, {{da, tensor_nbytes(dst)}});
+          {
+            PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(self)}}, {{da, tensor_nbytes(dst)}});
+            check_grt(grt_stream_edma_copy_2d(ctx, &ep), "grt_stream_edma_copy_2d");
+            prep_op.commit();
+          }
           return dst;
         }
       }
@@ -565,9 +580,12 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
     if (self.is_contiguous() && dst.is_contiguous()) {
       if (same_fixed || same_patch) return dst;
       const size_t nbytes = tensor_nbytes(dst);
-      check_grt(grt_stream_edma_copy(ctx, 
-          da, sa, nbytes), "grt_stream_edma_copy");
-      track_op(ctx, {{sa, nbytes}}, {{da, nbytes}});
+      {
+        PreparedOpScope prep_op(ctx, {{sa, nbytes}}, {{da, nbytes}});
+        check_grt(grt_stream_edma_copy(ctx,
+            da, sa, nbytes), "grt_stream_edma_copy");
+        prep_op.commit();
+      }
       return dst;
     }
 
@@ -591,8 +609,11 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
       ep.rows = sv.rows;
       ep.dst_stride = dv.row_stride_bytes;
       ep.src_stride = sv.row_stride_bytes;
-      check_grt(grt_stream_edma_copy_2d(ctx, &ep), "grt_stream_edma_copy_2d");
-      track_op(ctx, {{sa, sv.span_bytes}}, {{da, dv.span_bytes}});
+      {
+        PreparedOpScope prep_op(ctx, {{sa, sv.span_bytes}}, {{da, dv.span_bytes}});
+        check_grt(grt_stream_edma_copy_2d(ctx, &ep), "grt_stream_edma_copy_2d");
+        prep_op.commit();
+      }
       return dst;
     }
 
@@ -653,21 +674,30 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
               if (self.storage().is_alias_of(dst.storage())) {
                 at::Tensor tmp = at::empty(dst.sizes(), dst.options());
                 const grt_addr_t ta = resolve_tensor_addr(dev, tmp);
-                check_grt(grt_op_transpose_batched(
-                              ctx, sa, ta,
-                              static_cast<uint32_t>(batch), static_cast<uint32_t>(R),
-                              static_cast<uint32_t>(C), static_cast<uint32_t>(eff_eb)),
-                          "grt_op_transpose_batched");
-                track_op(ctx, {{sa, nbytes}}, {{ta, nbytes}});
-                check_grt(grt_stream_edma_copy(ctx, da, ta, nbytes), "grt_stream_edma_copy");
-                track_op(ctx, {{ta, nbytes}}, {{da, nbytes}});
+                {
+                  PreparedOpScope prep_op(ctx, {{sa, nbytes}}, {{ta, nbytes}});
+                  check_grt(grt_op_transpose_batched(
+                                ctx, sa, ta,
+                                static_cast<uint32_t>(batch), static_cast<uint32_t>(R),
+                                static_cast<uint32_t>(C), static_cast<uint32_t>(eff_eb)),
+                            "grt_op_transpose_batched");
+                  prep_op.commit();
+                }
+                {
+                  PreparedOpScope prep_op(ctx, {{ta, nbytes}}, {{da, nbytes}});
+                  check_grt(grt_stream_edma_copy(ctx, da, ta, nbytes), "grt_stream_edma_copy");
+                  prep_op.commit();
+                }
               } else {
-                check_grt(grt_op_transpose_batched(
-                              ctx, sa, da,
-                              static_cast<uint32_t>(batch), static_cast<uint32_t>(R),
-                              static_cast<uint32_t>(C), static_cast<uint32_t>(eff_eb)),
-                          "grt_op_transpose_batched");
-                track_op(ctx, {{sa, nbytes}}, {{da, nbytes}});
+                {
+                  PreparedOpScope prep_op(ctx, {{sa, nbytes}}, {{da, nbytes}});
+                  check_grt(grt_op_transpose_batched(
+                                ctx, sa, da,
+                                static_cast<uint32_t>(batch), static_cast<uint32_t>(R),
+                                static_cast<uint32_t>(C), static_cast<uint32_t>(eff_eb)),
+                            "grt_op_transpose_batched");
+                  prep_op.commit();
+                }
               }
               return dst;
             }
@@ -691,9 +721,12 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
           b.output(b.input(GRT_DTYPE_FP32, GRT_CG_COL_VEC), GRT_DTYPE_FP32);
           return b.build();
         });
-        launch_codegen_c(ctx, spec,
-            {sa}, {da}, n, 2u);
-        track_op(ctx, {{sa, 8u}}, {{da, tensor_nbytes(dst)}});
+        {
+          PreparedOpScope prep_op(ctx, {{sa, 8u}}, {{da, tensor_nbytes(dst)}});
+          launch_codegen_c(ctx, spec,
+              {sa}, {da}, n, 2u);
+          prep_op.commit();
+        }
         return dst;
       }
       if (is_codegen_dtype(self.scalar_type())) {
@@ -709,25 +742,34 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
           return b.build();
         });
         if (rows == 1u) {
-          launch_codegen_c(ctx, spec_r,
-              {sa}, {da}, 1u, cols);
-          track_op(ctx, {{sa, static_cast<size_t>(self.element_size())}}, {{da, tensor_nbytes(dst)}});
+          {
+            PreparedOpScope prep_op(ctx, {{sa, static_cast<size_t>(self.element_size())}}, {{da, tensor_nbytes(dst)}});
+            launch_codegen_c(ctx, spec_r,
+                {sa}, {da}, 1u, cols);
+            prep_op.commit();
+          }
           return dst;
         }
         at::Tensor row_tmp = at::empty({static_cast<int64_t>(cols)}, dst.options());
         const grt_addr_t ta = resolve_tensor_addr(dev, row_tmp);
-        launch_codegen_c(ctx, spec_r,
-            {sa}, {ta}, 1u, cols);
-        track_op(ctx, {{sa, static_cast<size_t>(self.element_size())}}, {{ta, tensor_nbytes(row_tmp)}});
+        {
+          PreparedOpScope prep_op(ctx, {{sa, static_cast<size_t>(self.element_size())}}, {{ta, tensor_nbytes(row_tmp)}});
+          launch_codegen_c(ctx, spec_r,
+              {sa}, {ta}, 1u, cols);
+          prep_op.commit();
+        }
         const std::string key_c = "aten_bcast1_c_" + aten_dt_tag(dt);
         const auto* spec_c = get_cached_aten_spec(key_c, [&]() {
           PointwiseBuilderC b(key_c);
           b.output(b.input(dt, GRT_CG_COL_VEC), dt);
           return b.build();
         });
-        launch_codegen_c(ctx, spec_c,
-            {ta}, {da}, rows, cols);
-        track_op(ctx, {{ta, tensor_nbytes(row_tmp)}}, {{da, tensor_nbytes(dst)}});
+        {
+          PreparedOpScope prep_op(ctx, {{ta, tensor_nbytes(row_tmp)}}, {{da, tensor_nbytes(dst)}});
+          launch_codegen_c(ctx, spec_c,
+              {ta}, {da}, rows, cols);
+          prep_op.commit();
+        }
         return dst;
       }
     }
@@ -806,9 +848,12 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
                 b.output(b.input(copy_dt, GRT_CG_COL_VEC), copy_dt);
                 return b.build();
               });
-              launch_codegen_c(ctx, spec,
-                  {sa}, {da}, rows, cols);
-              track_op(ctx, {{sa, static_cast<size_t>(C * esz)}}, {{da, tensor_nbytes(dst)}});
+              {
+                PreparedOpScope prep_op(ctx, {{sa, static_cast<size_t>(C * esz)}}, {{da, tensor_nbytes(dst)}});
+                launch_codegen_c(ctx, spec,
+                    {sa}, {da}, rows, cols);
+                prep_op.commit();
+              }
               return dst;
             }
           }
@@ -850,20 +895,26 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
                 b.output(b.input(copy_dt, GRT_CG_ROW_VEC), copy_dt);
                 return b.build();
               });
-              launch_codegen_c(ctx, spec,
-                  {sa}, {da},
-                  static_cast<uint32_t>(R), static_cast<uint32_t>(C));
-              track_op(ctx, {{sa, static_cast<size_t>(R * esz)}}, {{da, tensor_nbytes(dst)}});
+              {
+                PreparedOpScope prep_op(ctx, {{sa, static_cast<size_t>(R * esz)}}, {{da, tensor_nbytes(dst)}});
+                launch_codegen_c(ctx, spec,
+                    {sa}, {da},
+                    static_cast<uint32_t>(R), static_cast<uint32_t>(C));
+                prep_op.commit();
+              }
               return dst;
             }
             if (esz == 8 &&
                 static_cast<uint64_t>(R) * 2ull <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
                 static_cast<uint64_t>(C) * 2ull <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-              check_grt(grt_op_bcast_row_u64(
-                            ctx, sa, da,
-                            static_cast<uint32_t>(R), static_cast<uint32_t>(C)),
-                        "grt_op_bcast_row_u64");
-              track_op(ctx, {{sa, static_cast<size_t>(R * 8)}}, {{da, tensor_nbytes(dst)}});
+              {
+                PreparedOpScope prep_op(ctx, {{sa, static_cast<size_t>(R * 8)}}, {{da, tensor_nbytes(dst)}});
+                check_grt(grt_op_bcast_row_u64(
+                              ctx, sa, da,
+                              static_cast<uint32_t>(R), static_cast<uint32_t>(C)),
+                          "grt_op_bcast_row_u64");
+                prep_op.commit();
+              }
               return dst;
             }
           }
@@ -960,36 +1011,39 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
     const size_t dst_span = compute_strided_span_bytes(dst);
 
     std::vector<int64_t> coord(outer_dims.size(), 0);
-    for (int64_t iter = 0; iter < outer_iters; ++iter) {
-      int64_t s_off = 0;
-      int64_t d_off = 0;
-      for (size_t k = 0; k < outer_dims.size(); ++k) {
-        const int64_t d = outer_dims[k];
-        s_off += coord[k] * self.stride(d);
-        d_off += coord[k] * dst.stride(d);
+    {
+      PreparedOpScope prep_op(ctx, {{sa, src_span}}, {{da, dst_span}});
+      for (int64_t iter = 0; iter < outer_iters; ++iter) {
+        int64_t s_off = 0;
+        int64_t d_off = 0;
+        for (size_t k = 0; k < outer_dims.size(); ++k) {
+          const int64_t d = outer_dims[k];
+          s_off += coord[k] * self.stride(d);
+          d_off += coord[k] * dst.stride(d);
+        }
+        if (edma_rows > 1u) {
+          grt_edma_copy_2d_params_t ep{};
+          ep.dst = grt_addr_offset(da, d_off * eb);
+          ep.src = grt_addr_offset(sa, s_off * eb);
+          ep.row_bytes = static_cast<uint32_t>(row_bytes);
+          ep.rows = edma_rows;
+          ep.dst_stride = edma_dst_stride;
+          ep.src_stride = edma_src_stride;
+          check_grt(grt_stream_edma_copy_2d(ctx, &ep), "grt_stream_edma_copy_2d");
+        } else {
+          check_grt(grt_stream_edma_copy(
+                        ctx, grt_addr_offset(da, d_off * eb),
+                        grt_addr_offset(sa, s_off * eb), static_cast<size_t>(row_bytes)),
+                    "grt_stream_edma_copy");
+        }
+        for (size_t k = outer_dims.size(); k-- > 0;) {
+          const int64_t d = outer_dims[k];
+          if (++coord[k] < self.size(d)) break;
+          coord[k] = 0;
+        }
       }
-      if (edma_rows > 1u) {
-        grt_edma_copy_2d_params_t ep{};
-        ep.dst = grt_addr_offset(da, d_off * eb);
-        ep.src = grt_addr_offset(sa, s_off * eb);
-        ep.row_bytes = static_cast<uint32_t>(row_bytes);
-        ep.rows = edma_rows;
-        ep.dst_stride = edma_dst_stride;
-        ep.src_stride = edma_src_stride;
-        check_grt(grt_stream_edma_copy_2d(ctx, &ep), "grt_stream_edma_copy_2d");
-      } else {
-        check_grt(grt_stream_edma_copy(
-                      ctx, grt_addr_offset(da, d_off * eb),
-                      grt_addr_offset(sa, s_off * eb), static_cast<size_t>(row_bytes)),
-                  "grt_stream_edma_copy");
-      }
-      for (size_t k = outer_dims.size(); k-- > 0;) {
-        const int64_t d = outer_dims[k];
-        if (++coord[k] < self.size(d)) break;
-        coord[k] = 0;
-      }
+      prep_op.commit();
     }
-    track_op(ctx, {{sa, src_span}}, {{da, dst_span}});
     return dst;
   }
 
@@ -1055,29 +1109,34 @@ at::Tensor gaudi_repeat(const at::Tensor& self, at::IntArrayRef repeats) {
     at::Tensor nxt = at::empty(next_shape, cur.options());
     const grt_addr_t sa = resolve_tensor_addr(dev, cur);
     const grt_addr_t da = resolve_tensor_addr(dev, nxt);
-    if (outer == 1) {
-      for (int64_t r = 0; r < rep; ++r) {
-        check_grt(grt_stream_edma_copy(
-                      ctx, grt_addr_offset(da, r * row_bytes), sa, static_cast<size_t>(row_bytes)),
-                  "grt_stream_edma_copy");
-      }
-    } else {
+    if (outer != 1) {
       TORCH_CHECK(row_bytes <= std::numeric_limits<int32_t>::max() &&
                       outer <= std::numeric_limits<int32_t>::max(),
                   "gaudi::repeat: 2D EDMA span exceeds INT32_MAX");
-      const uint32_t dst_stride = static_cast<uint32_t>(static_cast<uint64_t>(rep) * static_cast<uint64_t>(row_bytes));
-      for (int64_t r = 0; r < rep; ++r) {
-        grt_edma_copy_2d_params_t ep{};
-        ep.dst = grt_addr_offset(da, r * row_bytes);
-        ep.src = sa;
-        ep.row_bytes = static_cast<uint32_t>(row_bytes);
-        ep.rows = static_cast<uint32_t>(outer);
-        ep.dst_stride = dst_stride;
-        ep.src_stride = static_cast<uint32_t>(row_bytes);
-        check_grt(grt_stream_edma_copy_2d(ctx, &ep), "grt_stream_edma_copy_2d");
-      }
     }
-    track_op(ctx, {{sa, tensor_nbytes(cur)}}, {{da, tensor_nbytes(nxt)}});
+    {
+      PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(cur)}}, {{da, tensor_nbytes(nxt)}});
+      if (outer == 1) {
+        for (int64_t r = 0; r < rep; ++r) {
+          check_grt(grt_stream_edma_copy(
+                        ctx, grt_addr_offset(da, r * row_bytes), sa, static_cast<size_t>(row_bytes)),
+                    "grt_stream_edma_copy");
+        }
+      } else {
+        const uint32_t dst_stride = static_cast<uint32_t>(static_cast<uint64_t>(rep) * static_cast<uint64_t>(row_bytes));
+        for (int64_t r = 0; r < rep; ++r) {
+          grt_edma_copy_2d_params_t ep{};
+          ep.dst = grt_addr_offset(da, r * row_bytes);
+          ep.src = sa;
+          ep.row_bytes = static_cast<uint32_t>(row_bytes);
+          ep.rows = static_cast<uint32_t>(outer);
+          ep.dst_stride = dst_stride;
+          ep.src_stride = static_cast<uint32_t>(row_bytes);
+          check_grt(grt_stream_edma_copy_2d(ctx, &ep), "grt_stream_edma_copy_2d");
+        }
+      }
+      prep_op.commit();
+    }
     cur = std::move(nxt);
     cur_shape = std::move(next_shape);
   }
@@ -1112,11 +1171,14 @@ at::Tensor cast_index_width(const at::Tensor& input, at::ScalarType dtype) {
   ScopedContext ctx(dev);
   const auto sa = resolve_tensor_addr(dev, src);
   const auto oa = resolve_tensor_addr(dev, out);
-  check_grt(grt_op_index_cast(
-                ctx, sa, oa, static_cast<uint32_t>(src.numel()),
-                (dtype == at::kLong) ? 1u : 0u),
-            "grt_op_index_cast");
-  track_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    check_grt(grt_op_index_cast(
+                  ctx, sa, oa, static_cast<uint32_t>(src.numel()),
+                  (dtype == at::kLong) ? 1u : 0u),
+              "grt_op_index_cast");
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -1146,10 +1208,13 @@ at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st)
     ScopedContext ctx(dev);
     const grt_addr_t sa = resolve_tensor_addr(dev, f32);
     const grt_addr_t oa = resolve_tensor_addr(dev, out);
-    check_grt(grt_op_fp8_e4m3fn_cast(
-                  ctx, sa, oa, static_cast<uint32_t>(f32.numel()), /*to_fp8=*/1u),
-              "grt_op_fp8_e4m3fn_cast");
-    track_op(ctx, {{sa, tensor_nbytes(f32)}}, {{oa, tensor_nbytes(out)}});
+    {
+      PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(f32)}}, {{oa, tensor_nbytes(out)}});
+      check_grt(grt_op_fp8_e4m3fn_cast(
+                    ctx, sa, oa, static_cast<uint32_t>(f32.numel()), /*to_fp8=*/1u),
+                "grt_op_fp8_e4m3fn_cast");
+      prep_op.commit();
+    }
     return out;
   }
   if (src.scalar_type() == at::kFloat8_e4m3fn) {
@@ -1159,10 +1224,13 @@ at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st)
     ScopedContext ctx(dev);
     const grt_addr_t sa = resolve_tensor_addr(dev, src);
     const grt_addr_t oa = resolve_tensor_addr(dev, f32);
-    check_grt(grt_op_fp8_e4m3fn_cast(
-                  ctx, sa, oa, static_cast<uint32_t>(src.numel()), /*to_fp8=*/0u),
-              "grt_op_fp8_e4m3fn_cast");
-    track_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(f32)}});
+    {
+      PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(f32)}});
+      check_grt(grt_op_fp8_e4m3fn_cast(
+                    ctx, sa, oa, static_cast<uint32_t>(src.numel()), /*to_fp8=*/0u),
+                "grt_op_fp8_e4m3fn_cast");
+      prep_op.commit();
+    }
     return (dst_st == at::kFloat) ? f32 : gaudi_cast_same_device(f32, dst_st);
   }
 
@@ -1177,10 +1245,13 @@ at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st)
       ScopedContext ctx(dev);
       const grt_addr_t sa = resolve_tensor_addr(dev, src);
       const grt_addr_t oa = resolve_tensor_addr(dev, out);
-      check_grt(grt_op_i64_cmp(
-                    ctx, sa, kNullGrtAddr, oa, n, GRT_ICMP_NE, /*b_is_scalar=*/1u, 0),
-                "grt_op_i64_cmp");
-      track_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+      {
+        PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+        check_grt(grt_op_i64_cmp(
+                      ctx, sa, kNullGrtAddr, oa, n, GRT_ICMP_NE, /*b_is_scalar=*/1u, 0),
+                  "grt_op_i64_cmp");
+        prep_op.commit();
+      }
       return out;
     }
     if (is_float_codegen_dtype(dst_st)) {
@@ -1192,8 +1263,11 @@ at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st)
       ScopedContext ctx(dev);
       const grt_addr_t sa = resolve_tensor_addr(dev, src);
       const grt_addr_t oa = resolve_tensor_addr(dev, f32);
-      check_grt(grt_op_i64_to_f32(ctx, sa, oa, n), "grt_op_i64_to_f32");
-      track_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(f32)}});
+      {
+        PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(f32)}});
+        check_grt(grt_op_i64_to_f32(ctx, sa, oa, n), "grt_op_i64_to_f32");
+        prep_op.commit();
+      }
       return (dst_st == at::kFloat) ? f32 : gaudi_cast_same_device(f32, dst_st);
     }
     return gaudi_cast_same_device(cast_i64_to_i32_device(src), dst_st);
@@ -1224,9 +1298,12 @@ at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st)
   ScopedContext ctx(dev);
   const grt_addr_t sa = resolve_tensor_addr(dev, src);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  launch_codegen_c(ctx, spec,
-      {sa}, {oa}, rows, cols);
-  track_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    launch_codegen_c(ctx, spec,
+        {sa}, {oa}, rows, cols);
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -1287,11 +1364,14 @@ at::Tensor& launch_i32_binary_out(const at::Tensor& self, const at::Tensor& othe
   const grt_addr_t aa = resolve_tensor_addr(dev, a_c);
   const grt_addr_t ba = resolve_tensor_addr(dev, b_c);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  check_grt(grt_op_i32_binary(
-                ctx, aa, ba, oa, n, op, /*b_is_scalar=*/0u, 0, /*scalar_on_lhs=*/0u),
-            "grt_op_i32_binary");
   const size_t nb = tensor_nbytes(out);
-  track_op(ctx, {{aa, nb}, {ba, nb}}, {{oa, nb}});
+  {
+    PreparedOpScope prep_op(ctx, {{aa, nb}, {ba, nb}}, {{oa, nb}});
+    check_grt(grt_op_i32_binary(
+                  ctx, aa, ba, oa, n, op, /*b_is_scalar=*/0u, 0, /*scalar_on_lhs=*/0u),
+              "grt_op_i32_binary");
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -1314,12 +1394,15 @@ at::Tensor& launch_i32_binary_scalar_out(const at::Tensor& self, int32_t b_scala
   ScopedContext ctx(dev);
   const grt_addr_t aa = resolve_tensor_addr(dev, a_c);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  check_grt(grt_op_i32_binary(
-                ctx, aa, kNullGrtAddr, oa, n, op, /*b_is_scalar=*/1u, b_scalar,
-                scalar_on_lhs ? 1u : 0u),
-            "grt_op_i32_binary");
   const size_t nb = tensor_nbytes(out);
-  track_op(ctx, {{aa, nb}}, {{oa, nb}});
+  {
+    PreparedOpScope prep_op(ctx, {{aa, nb}}, {{oa, nb}});
+    check_grt(grt_op_i32_binary(
+                  ctx, aa, kNullGrtAddr, oa, n, op, /*b_is_scalar=*/1u, b_scalar,
+                  scalar_on_lhs ? 1u : 0u),
+              "grt_op_i32_binary");
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -1351,11 +1434,14 @@ at::Tensor& launch_i64_binary_out(const at::Tensor& self, const at::Tensor& othe
   const grt_addr_t aa = resolve_tensor_addr(dev, a_c);
   const grt_addr_t ba = resolve_tensor_addr(dev, b_c);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  check_grt(grt_op_i64_binary(
-                ctx, aa, ba, oa, n, op, /*b_is_scalar=*/0u, 0, /*scalar_on_lhs=*/0u),
-            "grt_op_i64_binary");
   const size_t nb = tensor_nbytes(out);
-  track_op(ctx, {{aa, nb}, {ba, nb}}, {{oa, nb}});
+  {
+    PreparedOpScope prep_op(ctx, {{aa, nb}, {ba, nb}}, {{oa, nb}});
+    check_grt(grt_op_i64_binary(
+                  ctx, aa, ba, oa, n, op, /*b_is_scalar=*/0u, 0, /*scalar_on_lhs=*/0u),
+              "grt_op_i64_binary");
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -1378,12 +1464,15 @@ at::Tensor& launch_i64_binary_scalar_out(const at::Tensor& self, int64_t b_scala
   ScopedContext ctx(dev);
   const grt_addr_t aa = resolve_tensor_addr(dev, a_c);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  check_grt(grt_op_i64_binary(
-                ctx, aa, kNullGrtAddr, oa, n, op, /*b_is_scalar=*/1u, b_scalar,
-                scalar_on_lhs ? 1u : 0u),
-            "grt_op_i64_binary");
   const size_t nb = tensor_nbytes(out);
-  track_op(ctx, {{aa, nb}}, {{oa, nb}});
+  {
+    PreparedOpScope prep_op(ctx, {{aa, nb}}, {{oa, nb}});
+    check_grt(grt_op_i64_binary(
+                  ctx, aa, kNullGrtAddr, oa, n, op, /*b_is_scalar=*/1u, b_scalar,
+                  scalar_on_lhs ? 1u : 0u),
+              "grt_op_i64_binary");
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -1500,10 +1589,13 @@ at::Tensor& launch_gaudi_unary_out(const at::Tensor& self, at::Tensor& out,
   ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, src);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  launch_codegen_c(ctx, spec,
-      {xa}, {oa}, rows, cols);
   const size_t nb = tensor_nbytes(out);
-  track_op(ctx, {{xa, nb}}, {{oa, nb}});
+  {
+    PreparedOpScope prep_op(ctx, {{xa, nb}}, {{oa, nb}});
+    launch_codegen_c(ctx, spec,
+        {xa}, {oa}, rows, cols);
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -1597,14 +1689,17 @@ at::Tensor& gaudi_softplus_out(const at::Tensor& self,
   ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, src);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  launch_codegen_c(ctx, spec,
-      {xa}, {oa},
-      rows, cols,
-      {(beta),
-       (1.0f / beta),
-       (threshold)});
   const size_t nb = tensor_nbytes(out);
-  track_op(ctx, {{xa, nb}}, {{oa, nb}});
+  {
+    PreparedOpScope prep_op(ctx, {{xa, nb}}, {{oa, nb}});
+    launch_codegen_c(ctx, spec,
+        {xa}, {oa},
+        rows, cols,
+        {(beta),
+         (1.0f / beta),
+         (threshold)});
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -1654,11 +1749,14 @@ at::Tensor& launch_gaudi_bool_unary_out(const at::Tensor& self, at::Tensor& out,
     ScopedContext ctx(dev);
     const grt_addr_t xa = resolve_tensor_addr(dev, src);
     const grt_addr_t oa = resolve_tensor_addr(dev, out);
-    check_grt(grt_op_byte_logic_1d(
-                  ctx, xa, kNullGrtAddr, oa,
-                  static_cast<uint32_t>(src.numel()), GRT_BLOGIC_BOOL_NOT),
-              "grt_op_byte_logic_1d");
-    track_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    {
+      PreparedOpScope prep_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+      check_grt(grt_op_byte_logic_1d(
+                    ctx, xa, kNullGrtAddr, oa,
+                    static_cast<uint32_t>(src.numel()), GRT_BLOGIC_BOOL_NOT),
+                "grt_op_byte_logic_1d");
+      prep_op.commit();
+    }
     return out;
   }
 
@@ -1696,9 +1794,12 @@ at::Tensor& launch_gaudi_bool_unary_out(const at::Tensor& self, at::Tensor& out,
   ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, src);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  launch_codegen_c(ctx, spec,
-      {xa}, {oa}, rows, cols);
-  track_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    launch_codegen_c(ctx, spec,
+        {xa}, {oa}, rows, cols);
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -1850,10 +1951,13 @@ at::Tensor& gaudi_clamp_out(const at::Tensor& self,
   std::vector<float> srfs;
   if (has_min) srfs.push_back((min_opt->toFloat()));
   if (has_max) srfs.push_back((max_opt->toFloat()));
-  launch_codegen_c(ctx, spec,
-      {xa}, {oa}, rows, cols, srfs);
   const size_t nb = tensor_nbytes(out);
-  track_op(ctx, {{xa, nb}}, {{oa, nb}});
+  {
+    PreparedOpScope prep_op(ctx, {{xa, nb}}, {{oa, nb}});
+    launch_codegen_c(ctx, spec,
+        {xa}, {oa}, rows, cols, srfs);
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -1975,9 +2079,12 @@ at::Tensor& launch_gaudi_scalar_bin_out(const at::Tensor& self, float scalar_val
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
   std::vector<float> srfs = {(scalar_val)};
   if (use_alpha) srfs.push_back((rhs_alpha));
-  launch_codegen_c(ctx, spec,
-      {xa}, {oa}, rows, cols, srfs);
-  track_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    launch_codegen_c(ctx, spec,
+        {xa}, {oa}, rows, cols, srfs);
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -2156,10 +2263,13 @@ at::Tensor& launch_gaudi_binary_out(const at::Tensor& self, const at::Tensor& ot
     const grt_addr_t aa = resolve_tensor_addr(dev, self);
     const grt_addr_t ba = resolve_tensor_addr(dev, other);
     const grt_addr_t oa = resolve_tensor_addr(dev, out);
-    check_grt(grt_op_residual_add(ctx, aa, ba, oa, rows, cols, dt),
-              "grt_op_residual_add");
     const size_t nb = tensor_nbytes(out);
-    track_op(ctx, {{aa, nb}, {ba, nb}}, {{oa, nb}});
+    {
+      PreparedOpScope prep_op(ctx, {{aa, nb}, {ba, nb}}, {{oa, nb}});
+      check_grt(grt_op_residual_add(ctx, aa, ba, oa, rows, cols, dt),
+                "grt_op_residual_add");
+      prep_op.commit();
+    }
     return out;
   }
 
@@ -2192,11 +2302,13 @@ at::Tensor& launch_gaudi_binary_out(const at::Tensor& self, const at::Tensor& ot
       const grt_addr_t aa = resolve_tensor_addr(dev, a_c);
       const grt_addr_t ba = resolve_tensor_addr(dev, b_c);
       const grt_addr_t oa = resolve_tensor_addr(dev, out);
-      check_grt(grt_op_byte_logic_1d(
-                    ctx, aa, ba, oa, static_cast<uint32_t>(out.numel()), bop),
-                "grt_op_byte_logic_1d");
-      track_op(ctx, {{aa, tensor_nbytes(a_c)}, {ba, tensor_nbytes(b_c)}},
-               {{oa, tensor_nbytes(out)}});
+      {
+        PreparedOpScope prep_op(ctx, {{aa, tensor_nbytes(a_c)}, {ba, tensor_nbytes(b_c)}}, {{oa, tensor_nbytes(out)}});
+        check_grt(grt_op_byte_logic_1d(
+                      ctx, aa, ba, oa, static_cast<uint32_t>(out.numel()), bop),
+                  "grt_op_byte_logic_1d");
+        prep_op.commit();
+      }
       return out;
     }
     if ((lhs_bc == GRT_CG_FULL_2D && rhs_bc == GRT_CG_ROW_VEC) ||
@@ -2207,10 +2319,12 @@ at::Tensor& launch_gaudi_binary_out(const at::Tensor& self, const at::Tensor& ot
       const grt_addr_t fa = resolve_tensor_addr(dev, full_t);
       const grt_addr_t ra = resolve_tensor_addr(dev, row_t);
       const grt_addr_t oa = resolve_tensor_addr(dev, out);
-      check_grt(grt_op_byte_logic_row_bcast(ctx, fa, ra, oa, rows, cols, bop),
-                "grt_op_byte_logic_row_bcast");
-      track_op(ctx, {{fa, tensor_nbytes(full_t)}, {ra, tensor_nbytes(row_t)}},
-               {{oa, tensor_nbytes(out)}});
+      {
+        PreparedOpScope prep_op(ctx, {{fa, tensor_nbytes(full_t)}, {ra, tensor_nbytes(row_t)}}, {{oa, tensor_nbytes(out)}});
+        check_grt(grt_op_byte_logic_row_bcast(ctx, fa, ra, oa, rows, cols, bop),
+                  "grt_op_byte_logic_row_bcast");
+        prep_op.commit();
+      }
       return out;
     }
   }
@@ -2252,11 +2366,13 @@ at::Tensor& launch_gaudi_binary_out(const at::Tensor& self, const at::Tensor& ot
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
   std::vector<float> srfs;
   if (use_alpha) srfs.push_back((alpha));
-  launch_codegen_c(ctx, spec,
-      {aa, ba},
-      {oa}, rows, cols, srfs);
-  track_op(ctx, {{aa, tensor_nbytes(a_c)}, {ba, tensor_nbytes(b_c)}},
-           {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{aa, tensor_nbytes(a_c)}, {ba, tensor_nbytes(b_c)}}, {{oa, tensor_nbytes(out)}});
+    launch_codegen_c(ctx, spec,
+        {aa, ba},
+        {oa}, rows, cols, srfs);
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -2656,11 +2772,13 @@ at::Tensor& launch_bitwise_binary_out(const at::Tensor& a, const at::Tensor& b,
       const grt_addr_t aa = resolve_tensor_addr(dev, ac);
       const grt_addr_t ba = resolve_tensor_addr(dev, bc);
       const grt_addr_t oa = resolve_tensor_addr(dev, out);
-      check_grt(grt_op_byte_logic_1d(
-                    ctx, aa, ba, oa, static_cast<uint32_t>(out.numel()), bop),
-                "grt_op_byte_logic_1d");
-      track_op(ctx, {{aa, tensor_nbytes(ac)}, {ba, tensor_nbytes(bc)}},
-               {{oa, tensor_nbytes(out)}});
+      {
+        PreparedOpScope prep_op(ctx, {{aa, tensor_nbytes(ac)}, {ba, tensor_nbytes(bc)}}, {{oa, tensor_nbytes(out)}});
+        check_grt(grt_op_byte_logic_1d(
+                      ctx, aa, ba, oa, static_cast<uint32_t>(out.numel()), bop),
+                  "grt_op_byte_logic_1d");
+        prep_op.commit();
+      }
       return out;
     }
   }
@@ -2884,10 +3002,13 @@ at::Tensor& gaudi_pow_scalar_out(const at::Tensor& self, const at::Scalar& expon
   ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, src);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  launch_codegen_c(ctx, spec,
-      {xa}, {oa}, rows, cols,
-      {(static_cast<float>(p))});
-  track_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    launch_codegen_c(ctx, spec,
+        {xa}, {oa}, rows, cols,
+        {(static_cast<float>(p))});
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -2927,10 +3048,13 @@ at::Tensor& gaudi_pow_scalar_base_out(const at::Scalar& base, const at::Tensor& 
   ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, src);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  launch_codegen_c(ctx, spec,
-      {xa}, {oa}, rows, cols,
-      {(static_cast<float>(std::log(b_val)))});
-  track_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    launch_codegen_c(ctx, spec,
+        {xa}, {oa}, rows, cols,
+        {(static_cast<float>(std::log(b_val)))});
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -2985,12 +3109,14 @@ at::Tensor& gaudi_polar_out(const at::Tensor& abs, const at::Tensor& angle, at::
   const grt_addr_t rea = resolve_tensor_addr(dev, re);
   const grt_addr_t ima = resolve_tensor_addr(dev, im);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  launch_codegen_c(ctx, spec,
-      {aa, tha},
-      {rea, ima},
-      rows, cols);
-  track_op(ctx, {{aa, tensor_nbytes(a_c)}, {tha, tensor_nbytes(th_c)}},
-           {{rea, tensor_nbytes(re)}, {ima, tensor_nbytes(im)}});
+  {
+    PreparedOpScope prep_op(ctx, {{aa, tensor_nbytes(a_c)}, {tha, tensor_nbytes(th_c)}}, {{rea, tensor_nbytes(re)}, {ima, tensor_nbytes(im)}});
+    launch_codegen_c(ctx, spec,
+        {aa, tha},
+        {rea, ima},
+        rows, cols);
+    prep_op.commit();
+  }
 
   // Interleave (re, im) FP32 into contiguous Complex64 via two 5xEDMA 2D strided writes.
   grt_edma_copy_2d_params_t ep_re{};
@@ -3000,15 +3126,16 @@ at::Tensor& gaudi_polar_out(const at::Tensor& abs, const at::Tensor& angle, at::
   ep_re.rows = static_cast<uint32_t>(numel);
   ep_re.dst_stride = 8u;
   ep_re.src_stride = 4u;
-  check_grt(grt_stream_edma_copy_2d(ctx, &ep_re), "grt_stream_edma_copy_2d");
-
   grt_edma_copy_2d_params_t ep_im = ep_re;
   ep_im.dst = grt_addr_offset(oa, 4ll);
   ep_im.src = ima;
-  check_grt(grt_stream_edma_copy_2d(ctx, &ep_im), "grt_stream_edma_copy_2d");
-
-  track_op(ctx, {{rea, tensor_nbytes(re)}, {ima, tensor_nbytes(im)}},
-           {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{rea, tensor_nbytes(re)}, {ima, tensor_nbytes(im)}},
+                            {{oa, tensor_nbytes(out)}});
+    check_grt(grt_stream_edma_copy_2d(ctx, &ep_re), "grt_stream_edma_copy_2d");
+    check_grt(grt_stream_edma_copy_2d(ctx, &ep_im), "grt_stream_edma_copy_2d");
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -3075,11 +3202,14 @@ at::Tensor& launch_gaudi_cmp_scalar_out(const at::Tensor& self, const at::Scalar
       ScopedContext ctx(dev);
       const grt_addr_t aa = resolve_tensor_addr(dev, a_c);
       const grt_addr_t oa = resolve_tensor_addr(dev, out);
-      check_grt(grt_op_i32_cmp(
-                    ctx, aa, kNullGrtAddr, oa, n, iop, /*b_is_scalar=*/1u,
-                    static_cast<int32_t>(sv)),
-                "grt_op_i32_cmp");
-      track_op(ctx, {{aa, tensor_nbytes(a_c)}}, {{oa, tensor_nbytes(out)}});
+      {
+        PreparedOpScope prep_op(ctx, {{aa, tensor_nbytes(a_c)}}, {{oa, tensor_nbytes(out)}});
+        check_grt(grt_op_i32_cmp(
+                      ctx, aa, kNullGrtAddr, oa, n, iop, /*b_is_scalar=*/1u,
+                      static_cast<int32_t>(sv)),
+                  "grt_op_i32_cmp");
+        prep_op.commit();
+      }
       return out;
     }
     at::Tensor a_l = (self.scalar_type() == at::kLong)
@@ -3088,10 +3218,13 @@ at::Tensor& launch_gaudi_cmp_scalar_out(const at::Tensor& self, const at::Scalar
     ScopedContext ctx(dev);
     const grt_addr_t aa = resolve_tensor_addr(dev, a_c);
     const grt_addr_t oa = resolve_tensor_addr(dev, out);
-    check_grt(grt_op_i64_cmp(
-                  ctx, aa, kNullGrtAddr, oa, n, iop, /*b_is_scalar=*/1u, sv),
-              "grt_op_i64_cmp");
-    track_op(ctx, {{aa, tensor_nbytes(a_c)}}, {{oa, tensor_nbytes(out)}});
+    {
+      PreparedOpScope prep_op(ctx, {{aa, tensor_nbytes(a_c)}}, {{oa, tensor_nbytes(out)}});
+      check_grt(grt_op_i64_cmp(
+                    ctx, aa, kNullGrtAddr, oa, n, iop, /*b_is_scalar=*/1u, sv),
+                "grt_op_i64_cmp");
+      prep_op.commit();
+    }
     return out;
   }
 
@@ -3113,10 +3246,13 @@ at::Tensor& launch_gaudi_cmp_scalar_out(const at::Tensor& self, const at::Scalar
   ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, src);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  launch_codegen_c(ctx, spec,
-      {xa}, {oa}, rows, cols,
-      {(other.toFloat())});
-  track_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    launch_codegen_c(ctx, spec,
+        {xa}, {oa}, rows, cols,
+        {(other.toFloat())});
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -3166,14 +3302,18 @@ at::Tensor& launch_gaudi_cmp_tensor_out(const at::Tensor& self, const at::Tensor
     const grt_addr_t aa = resolve_tensor_addr(dev, a_c);
     const grt_addr_t ba = resolve_tensor_addr(dev, b_c);
     const grt_addr_t oa = resolve_tensor_addr(dev, out);
-    if (use_i64) {
-      check_grt(grt_op_i64_cmp(ctx, aa, ba, oa, n, iop, /*b_is_scalar=*/0u, 0),
-                "grt_op_i64_cmp");
-    } else {
-      check_grt(grt_op_i32_cmp(ctx, aa, ba, oa, n, iop, /*b_is_scalar=*/0u, 0),
-                "grt_op_i32_cmp");
+    {
+      PreparedOpScope prep_op(ctx, {{aa, tensor_nbytes(a_c)}, {ba, tensor_nbytes(b_c)}},
+                              {{oa, tensor_nbytes(out)}});
+      if (use_i64) {
+        check_grt(grt_op_i64_cmp(ctx, aa, ba, oa, n, iop, /*b_is_scalar=*/0u, 0),
+                  "grt_op_i64_cmp");
+      } else {
+        check_grt(grt_op_i32_cmp(ctx, aa, ba, oa, n, iop, /*b_is_scalar=*/0u, 0),
+                  "grt_op_i32_cmp");
+      }
+      prep_op.commit();
     }
-    track_op(ctx, {{aa, tensor_nbytes(a_c)}, {ba, tensor_nbytes(b_c)}}, {{oa, tensor_nbytes(out)}});
     return out;
   }
 
@@ -3215,11 +3355,13 @@ at::Tensor& launch_gaudi_cmp_tensor_out(const at::Tensor& self, const at::Tensor
   const grt_addr_t aa = resolve_tensor_addr(dev, a_c);
   const grt_addr_t ba = resolve_tensor_addr(dev, b_c);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  launch_codegen_c(ctx, spec,
-      {aa, ba},
-      {oa}, rows, cols);
-  track_op(ctx, {{aa, tensor_nbytes(a_c)}, {ba, tensor_nbytes(b_c)}},
-           {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{aa, tensor_nbytes(a_c)}, {ba, tensor_nbytes(b_c)}}, {{oa, tensor_nbytes(out)}});
+    launch_codegen_c(ctx, spec,
+        {aa, ba},
+        {oa}, rows, cols);
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -3344,11 +3486,14 @@ at::Tensor& gaudi_where_self_out(const at::Tensor& condition,
       b_ref = ba;
       reads.push_back({ba, tensor_nbytes(b_c)});
     }
-    check_grt(grt_op_i32_where(
-                  ctx, ca, a_ref, b_ref, oa, n,
-                  x_cpu_s ? 1u : 0u, a_scalar, y_cpu_s ? 1u : 0u, b_scalar),
-              "grt_op_i32_where");
-    track_op(ctx, reads, {{oa, tensor_nbytes(out)}});
+    {
+      PreparedOpScope prep_op(ctx, reads, {{oa, tensor_nbytes(out)}});
+      check_grt(grt_op_i32_where(
+                    ctx, ca, a_ref, b_ref, oa, n,
+                    x_cpu_s ? 1u : 0u, a_scalar, y_cpu_s ? 1u : 0u, b_scalar),
+                "grt_op_i32_where");
+      prep_op.commit();
+    }
     return out;
   }
 
@@ -3426,9 +3571,12 @@ at::Tensor& gaudi_where_self_out(const at::Tensor& condition,
     ins.push_back(ya);
     reads.push_back({ya, tensor_nbytes(y_c)});
   }
-  launch_codegen_c(ctx, spec,
-      ins, {oa}, rows, cols, srfs);
-  track_op(ctx, reads, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, reads, {{oa, tensor_nbytes(out)}});
+    launch_codegen_c(ctx, spec,
+        ins, {oa}, rows, cols, srfs);
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -3515,9 +3663,12 @@ at::Tensor& gaudi_softmax_out(const at::Tensor& self, int64_t dim, bool half_to_
   ScopedContext ctx(dev);
   const grt_addr_t sa = resolve_tensor_addr(dev, src);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  check_grt(grt_op_row_softmax(ctx, sa, oa, rows, cols, in_dt, out_dt),
-            "grt_op_row_softmax");
-  track_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    check_grt(grt_op_row_softmax(ctx, sa, oa, rows, cols, in_dt, out_dt),
+              "grt_op_row_softmax");
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -3569,9 +3720,12 @@ at::Tensor& gaudi_log_softmax_out(const at::Tensor& self, int64_t dim, bool half
   ScopedContext ctx(dev);
   const grt_addr_t sa = resolve_tensor_addr(dev, src);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  launch_codegen_c(ctx, spec,
-      {sa}, {oa}, rows, cols);
-  track_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    launch_codegen_c(ctx, spec,
+        {sa}, {oa}, rows, cols);
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -3720,10 +3874,13 @@ at::Tensor& launch_gaudi_row_reduce_out(const at::Tensor& self,
     ScopedContext ctx(dev);
     const grt_addr_t xa = resolve_tensor_addr(dev, src);
     const grt_addr_t oa = resolve_tensor_addr(dev, out);
-    check_grt(grt_op_row_reduce_small_k(
-                  ctx, xa, oa, rows, cols, to_grt_dtype(src.scalar_type(), tag), rop),
-              "grt_op_row_reduce_small_k");
-    track_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    {
+      PreparedOpScope prep_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+      check_grt(grt_op_row_reduce_small_k(
+                    ctx, xa, oa, rows, cols, to_grt_dtype(src.scalar_type(), tag), rop),
+                "grt_op_row_reduce_small_k");
+      prep_op.commit();
+    }
     return out;
   }
 
@@ -3780,9 +3937,12 @@ at::Tensor& launch_gaudi_row_reduce_out(const at::Tensor& self,
   ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, src);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  launch_codegen_c(ctx, spec,
-      {xa}, {oa}, rows, cols);
-  track_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{xa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    launch_codegen_c(ctx, spec,
+        {xa}, {oa}, rows, cols);
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -3922,9 +4082,12 @@ at::Tensor& gaudi_argmax_out(const at::Tensor& self,
   const auto la = resolve_tensor_addr(dev, src);
   const auto oa = resolve_tensor_addr(dev, out);
   size_t scratch = 0u;
-  check_grt(grt_op_argmax_sram(ctx, la, oa, rows, cols, dt, /*wide=*/1u, &scratch),
-            "grt_op_argmax_sram");
-  track_op(ctx, {{la, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}}, scratch);
+  {
+    PreparedOpScope prep_op(ctx, {{la, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+    check_grt(grt_op_argmax_sram(ctx, la, oa, rows, cols, dt, /*wide=*/1u, &scratch),
+              "grt_op_argmax_sram");
+    prep_op.commit(scratch);
+  }
   return out;
 }
 
@@ -3972,20 +4135,23 @@ at::Tensor wrap_neg_indices(const at::Tensor& idx_raw, int64_t dim_size) {
   ScopedContext ctx(dev);
   const grt_addr_t xa = resolve_tensor_addr(dev, idx);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  if (idx.scalar_type() == at::kLong) {
-    check_grt(grt_op_i64_binary(
-                  ctx, xa, kNullGrtAddr, oa, static_cast<uint32_t>(idx.numel()),
-                  GRT_I64_WRAP_NEG, /*b_is_scalar=*/1u, dim_size, /*scalar_on_lhs=*/0u),
-              "grt_op_i64_binary(WrapNeg)");
-  } else {
-    check_grt(grt_op_i32_binary(
-                  ctx, xa, kNullGrtAddr, oa, static_cast<uint32_t>(idx.numel()),
-                  GRT_I32_WRAP_NEG, /*b_is_scalar=*/1u, static_cast<int32_t>(dim_size),
-                  /*scalar_on_lhs=*/0u),
-              "grt_op_i32_binary(WrapNeg)");
-  }
   const size_t nb = tensor_nbytes(out);
-  track_op(ctx, {{xa, nb}}, {{oa, nb}});
+  {
+    PreparedOpScope prep_op(ctx, {{xa, nb}}, {{oa, nb}});
+    if (idx.scalar_type() == at::kLong) {
+      check_grt(grt_op_i64_binary(
+                    ctx, xa, kNullGrtAddr, oa, static_cast<uint32_t>(idx.numel()),
+                    GRT_I64_WRAP_NEG, /*b_is_scalar=*/1u, dim_size, /*scalar_on_lhs=*/0u),
+                "grt_op_i64_binary(WrapNeg)");
+    } else {
+      check_grt(grt_op_i32_binary(
+                    ctx, xa, kNullGrtAddr, oa, static_cast<uint32_t>(idx.numel()),
+                    GRT_I32_WRAP_NEG, /*b_is_scalar=*/1u, static_cast<int32_t>(dim_size),
+                    /*scalar_on_lhs=*/0u),
+                "grt_op_i32_binary(WrapNeg)");
+    }
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -4045,15 +4211,17 @@ void launch_row_gather_tensor(int dev,
   const grt_addr_t sa = resolve_tensor_addr(dev, src_contig);
   const grt_addr_t ia = resolve_tensor_addr(dev, idx_1d);
   const grt_addr_t oa = resolve_tensor_addr(dev, out_contig);
-  check_grt(grt_op_row_gather(
-                ctx, sa, ia, oa,
-                num_out_rows, num_src_rows, eff_elems, dt,
-                idx_is_i64 ? 1u : 0u, /*skip_negative=*/0u,
-                /*src_col_stride=*/1u, /*src_row_stride=*/0u,
-                /*rshift_i32=*/0u, check_oob ? 1u : 0u),
-            "grt_op_row_gather");
-  track_op(ctx, {{sa, tensor_nbytes(src_contig)}, {ia, tensor_nbytes(idx_1d)}},
-           {{oa, tensor_nbytes(out_contig)}});
+  {
+    PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src_contig)}, {ia, tensor_nbytes(idx_1d)}}, {{oa, tensor_nbytes(out_contig)}});
+    check_grt(grt_op_row_gather(
+                  ctx, sa, ia, oa,
+                  num_out_rows, num_src_rows, eff_elems, dt,
+                  idx_is_i64 ? 1u : 0u, /*skip_negative=*/0u,
+                  /*src_col_stride=*/1u, /*src_row_stride=*/0u,
+                  /*rshift_i32=*/0u, check_oob ? 1u : 0u),
+              "grt_op_row_gather");
+    prep_op.commit();
+  }
 }
 
 // Returns true when `t` has contiguous inner rows (dims 1..ndim-1) and a positive outer
@@ -4133,14 +4301,17 @@ void launch_row_scatter_tensor(int dev,
     sa = resolve_tensor_addr(dev, *src_contig_opt);
     reads.push_back({sa, tensor_nbytes(*src_contig_opt)});
   }
-  check_grt(grt_op_row_scatter(
-                ctx, fill_zero ? kNullGrtAddr : sa, ia, da,
-                num_in_rows, num_dst_rows, eff_elems, dt,
-                idx_is_i64 ? 1u : 0u, fill_zero ? 1u : 0u,
-                (eff_stride == eff_elems) ? 0u : eff_stride,
-                check_oob ? 1u : 0u),
-            "grt_op_row_scatter");
-  track_op(ctx, reads, {{da, dst_span_bytes}});
+  {
+    PreparedOpScope prep_op(ctx, reads, {{da, dst_span_bytes}});
+    check_grt(grt_op_row_scatter(
+                  ctx, fill_zero ? kNullGrtAddr : sa, ia, da,
+                  num_in_rows, num_dst_rows, eff_elems, dt,
+                  idx_is_i64 ? 1u : 0u, fill_zero ? 1u : 0u,
+                  (eff_stride == eff_elems) ? 0u : eff_stride,
+                  check_oob ? 1u : 0u),
+              "grt_op_row_scatter");
+    prep_op.commit();
+  }
 }
 
 at::Tensor& gaudi_index_select_out(const at::Tensor& self, int64_t dim,
@@ -4184,12 +4355,15 @@ at::Tensor& gaudi_index_select_out(const at::Tensor& self, int64_t dim,
     const grt_addr_t sa = resolve_tensor_addr(dev, src);
     const grt_addr_t ia = resolve_tensor_addr(dev, idx_2d);
     const grt_addr_t oa = resolve_tensor_addr(dev, out);
-    check_grt(grt_op_gather_dim1(
-                  ctx, sa, ia, oa, rows, src_cols, out_cols,
-                  to_grt_dtype(src.scalar_type(), "gaudi::index_select"),
-                  (idx_2d.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
-              "grt_op_gather_dim1");
-    track_op(ctx, {{sa, tensor_nbytes(src)}, {ia, tensor_nbytes(idx_2d)}}, {{oa, tensor_nbytes(out)}});
+    {
+      PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}, {ia, tensor_nbytes(idx_2d)}}, {{oa, tensor_nbytes(out)}});
+      check_grt(grt_op_gather_dim1(
+                    ctx, sa, ia, oa, rows, src_cols, out_cols,
+                    to_grt_dtype(src.scalar_type(), "gaudi::index_select"),
+                    (idx_2d.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
+                "grt_op_gather_dim1");
+      prep_op.commit();
+    }
     return out;
   }
   // General dim `0 < d < ndim`: zero-transpose axis gather along `d` with exact per-slice bounds.
@@ -4215,13 +4389,16 @@ at::Tensor& gaudi_index_select_out(const at::Tensor& self, int64_t dim,
     const grt_addr_t sa = resolve_tensor_addr(dev, src);
     const grt_addr_t ia = resolve_tensor_addr(dev, idx_2d);
     const grt_addr_t oa = resolve_tensor_addr(dev, out);
-    check_grt(grt_op_gather_axis_block(
-                  ctx, sa, ia, oa,
-                  static_cast<uint32_t>(outer), static_cast<uint32_t>(dim_sz),
-                  static_cast<uint32_t>(k_sel), static_cast<uint32_t>(inner_bytes),
-                  (idx_2d.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
-              "grt_op_gather_axis_block");
-    track_op(ctx, {{sa, tensor_nbytes(src)}, {ia, tensor_nbytes(idx_2d)}}, {{oa, tensor_nbytes(out)}});
+    {
+      PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}, {ia, tensor_nbytes(idx_2d)}}, {{oa, tensor_nbytes(out)}});
+      check_grt(grt_op_gather_axis_block(
+                    ctx, sa, ia, oa,
+                    static_cast<uint32_t>(outer), static_cast<uint32_t>(dim_sz),
+                    static_cast<uint32_t>(k_sel), static_cast<uint32_t>(inner_bytes),
+                    (idx_2d.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
+                "grt_op_gather_axis_block");
+      prep_op.commit();
+    }
     return out;
   }
 
@@ -4545,14 +4722,16 @@ at::Tensor& gaudi_index_put_impl_(at::Tensor& self,
     const grt_addr_t sa = resolve_tensor_addr(dev, val_c);
     const grt_addr_t ia = resolve_tensor_addr(dev, flat_idx);
     const grt_addr_t da = resolve_tensor_addr(dev, self);
-    check_grt(grt_op_scatter_axis(
-                  ctx, sa, ia, da,
-                  static_cast<uint32_t>(outer), static_cast<uint32_t>(flat_idx.numel()),
-                  static_cast<uint32_t>(self.size(d)), static_cast<uint32_t>(inner_bytes),
-                  (flat_idx.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
-              "grt_op_scatter_axis");
-    track_op(ctx, {{sa, tensor_nbytes(val_c)}, {ia, tensor_nbytes(flat_idx)}},
-             {{da, tensor_nbytes(self)}});
+    {
+      PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(val_c)}, {ia, tensor_nbytes(flat_idx)}}, {{da, tensor_nbytes(self)}});
+      check_grt(grt_op_scatter_axis(
+                    ctx, sa, ia, da,
+                    static_cast<uint32_t>(outer), static_cast<uint32_t>(flat_idx.numel()),
+                    static_cast<uint32_t>(self.size(d)), static_cast<uint32_t>(inner_bytes),
+                    (flat_idx.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
+                "grt_op_scatter_axis");
+      prep_op.commit();
+    }
     return self;
   }
 
@@ -4718,14 +4897,16 @@ at::Tensor& gaudi_gather_out(const at::Tensor& self, int64_t dim, const at::Tens
         const grt_addr_t sa = resolve_tensor_addr(dev, src_c);
         const grt_addr_t ia = resolve_tensor_addr(dev, idx_2d);
         const grt_addr_t oa = resolve_tensor_addr(dev, out);
-        check_grt(grt_op_gather_axis_block(
-                      ctx, sa, ia, oa,
-                      static_cast<uint32_t>(outer), static_cast<uint32_t>(src_dim),
-                      static_cast<uint32_t>(out_dim), static_cast<uint32_t>(inner_bytes),
-                      (idx_2d.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
-                  "grt_op_gather_axis_block");
-        track_op(ctx, {{sa, tensor_nbytes(src_c)}, {ia, tensor_nbytes(idx_2d)}},
-                 {{oa, tensor_nbytes(out)}});
+        {
+          PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src_c)}, {ia, tensor_nbytes(idx_2d)}}, {{oa, tensor_nbytes(out)}});
+          check_grt(grt_op_gather_axis_block(
+                        ctx, sa, ia, oa,
+                        static_cast<uint32_t>(outer), static_cast<uint32_t>(src_dim),
+                        static_cast<uint32_t>(out_dim), static_cast<uint32_t>(inner_bytes),
+                        (idx_2d.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
+                    "grt_op_gather_axis_block");
+          prep_op.commit();
+        }
         return out;
       }
     }
@@ -4758,12 +4939,14 @@ at::Tensor& gaudi_gather_out(const at::Tensor& self, int64_t dim, const at::Tens
     const grt_addr_t sa = resolve_tensor_addr(dev, src_c);
     const grt_addr_t ia = resolve_tensor_addr(dev, idx_c);
     const grt_addr_t oa = resolve_tensor_addr(dev, out);
-    check_grt(grt_op_gather_axis_block(
-                  ctx, sa, ia, oa, rows, src_cols, out_cols, 8u,
-                  (idx_c.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
-              "grt_op_gather_axis_block");
-    track_op(ctx, {{sa, tensor_nbytes(src_c)}, {ia, tensor_nbytes(idx_c)}},
-             {{oa, tensor_nbytes(out)}});
+    {
+      PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src_c)}, {ia, tensor_nbytes(idx_c)}}, {{oa, tensor_nbytes(out)}});
+      check_grt(grt_op_gather_axis_block(
+                    ctx, sa, ia, oa, rows, src_cols, out_cols, 8u,
+                    (idx_c.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
+                "grt_op_gather_axis_block");
+      prep_op.commit();
+    }
     return out;
   }
   at::Tensor src = src_view.is_contiguous() ? src_view : src_view.contiguous();
@@ -4775,12 +4958,15 @@ at::Tensor& gaudi_gather_out(const at::Tensor& self, int64_t dim, const at::Tens
   const grt_addr_t sa = resolve_tensor_addr(dev, src);
   const grt_addr_t ia = resolve_tensor_addr(dev, idx);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  check_grt(grt_op_gather_dim1(
-                ctx, sa, ia, oa, rows, src_cols, out_cols,
-                to_grt_dtype(src.scalar_type(), "gaudi::gather"),
-                (idx.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
-            "grt_op_gather_dim1");
-  track_op(ctx, {{sa, tensor_nbytes(src)}, {ia, tensor_nbytes(idx)}}, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}, {ia, tensor_nbytes(idx)}}, {{oa, tensor_nbytes(out)}});
+    check_grt(grt_op_gather_dim1(
+                  ctx, sa, ia, oa, rows, src_cols, out_cols,
+                  to_grt_dtype(src.scalar_type(), "gaudi::gather"),
+                  (idx.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
+              "grt_op_gather_dim1");
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -4873,14 +5059,16 @@ at::Tensor& gaudi_index_copy_inplace(at::Tensor& self, int64_t dim,
     const grt_addr_t sa = resolve_tensor_addr(dev, src_c);
     const grt_addr_t ia = resolve_tensor_addr(dev, idx_1d);
     const grt_addr_t da = resolve_tensor_addr(dev, self);
-    check_grt(grt_op_scatter_axis(
-                  ctx, sa, ia, da,
-                  static_cast<uint32_t>(outer), static_cast<uint32_t>(idx_len),
-                  static_cast<uint32_t>(dim_size), static_cast<uint32_t>(inner_bytes),
-                  (idx_1d.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
-              "grt_op_scatter_axis");
-    track_op(ctx, {{sa, tensor_nbytes(src_c)}, {ia, tensor_nbytes(idx_1d)}},
-             {{da, tensor_nbytes(self)}});
+    {
+      PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src_c)}, {ia, tensor_nbytes(idx_1d)}}, {{da, tensor_nbytes(self)}});
+      check_grt(grt_op_scatter_axis(
+                    ctx, sa, ia, da,
+                    static_cast<uint32_t>(outer), static_cast<uint32_t>(idx_len),
+                    static_cast<uint32_t>(dim_size), static_cast<uint32_t>(inner_bytes),
+                    (idx_1d.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
+                "grt_op_scatter_axis");
+      prep_op.commit();
+    }
   }
   {
     ScopedContext ctx(dev);
@@ -4991,14 +5179,16 @@ at::Tensor& gaudi_searchsorted_tensor_out(
   const grt_addr_t sa = resolve_tensor_addr(dev, seq);
   const grt_addr_t qa = resolve_tensor_addr(dev, q);
   const grt_addr_t oa = resolve_tensor_addr(dev, dst);
-  check_grt(grt_op_searchsorted(
-                ctx, sa, qa, oa,
-                static_cast<uint32_t>(B), static_cast<uint32_t>(N), static_cast<uint32_t>(K),
-                seq_batched ? 1u : 0u, dt, data_is_i64 ? 1u : 0u,
-                is_right ? 1u : 0u, (out.scalar_type() == at::kLong) ? 1u : 0u),
-            "grt_op_searchsorted");
-  track_op(ctx, {{sa, tensor_nbytes(seq)}, {qa, tensor_nbytes(q)}},
-           {{oa, tensor_nbytes(dst)}});
+  {
+    PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(seq)}, {qa, tensor_nbytes(q)}}, {{oa, tensor_nbytes(dst)}});
+    check_grt(grt_op_searchsorted(
+                  ctx, sa, qa, oa,
+                  static_cast<uint32_t>(B), static_cast<uint32_t>(N), static_cast<uint32_t>(K),
+                  seq_batched ? 1u : 0u, dt, data_is_i64 ? 1u : 0u,
+                  is_right ? 1u : 0u, (out.scalar_type() == at::kLong) ? 1u : 0u),
+              "grt_op_searchsorted");
+    prep_op.commit();
+  }
   if (aliased) {
     gaudi_copy_from(dst, out, false);
   }
@@ -5143,13 +5333,16 @@ at::Tensor& gaudi_scatter_src_inplace(at::Tensor& self, int64_t dim,
   const grt_addr_t sa = resolve_tensor_addr(dev, s_c);
   const grt_addr_t ia = resolve_tensor_addr(dev, idx);
   const grt_addr_t da = resolve_tensor_addr(dev, dst_work);
-  check_grt(grt_op_scatter_dim1_v2(
-                ctx, sa, ia, da, rows, idx_cols, src_cols, dst_cols,
-                dt, data_is_i64 ? 1u : 0u,
-                (idx.scalar_type() == at::kLong) ? 1u : 0u,
-                /*fill_scalar=*/0u, 0ull, /*check_oob=*/1u),
-            "grt_op_scatter_dim1_v2");
-  track_op(ctx, {{sa, tensor_nbytes(s_c)}, {ia, tensor_nbytes(idx)}}, {{da, tensor_nbytes(dst_work)}});
+  {
+    PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(s_c)}, {ia, tensor_nbytes(idx)}}, {{da, tensor_nbytes(dst_work)}});
+    check_grt(grt_op_scatter_dim1_v2(
+                  ctx, sa, ia, da, rows, idx_cols, src_cols, dst_cols,
+                  dt, data_is_i64 ? 1u : 0u,
+                  (idx.scalar_type() == at::kLong) ? 1u : 0u,
+                  /*fill_scalar=*/0u, 0ull, /*check_oob=*/1u),
+              "grt_op_scatter_dim1_v2");
+    prep_op.commit();
+  }
   if (self_needs_copyback) {
     gaudi_copy_from(dst_work, self_sub, false);
   }
@@ -5209,13 +5402,16 @@ at::Tensor& gaudi_scatter_value_inplace(at::Tensor& self, int64_t dim,
   ScopedContext ctx(dev);
   const grt_addr_t ia = resolve_tensor_addr(dev, idx);
   const grt_addr_t da = resolve_tensor_addr(dev, dst_work);
-  check_grt(grt_op_scatter_dim1_v2(
-                ctx, kNullGrtAddr, ia, da, rows, idx_cols, idx_cols, dst_cols,
-                dt, data_is_i64 ? 1u : 0u,
-                (idx.scalar_type() == at::kLong) ? 1u : 0u,
-                /*fill_scalar=*/1u, bits64, /*check_oob=*/1u),
-            "grt_op_scatter_dim1_v2");
-  track_op(ctx, {{ia, tensor_nbytes(idx)}}, {{da, tensor_nbytes(dst_work)}});
+  {
+    PreparedOpScope prep_op(ctx, {{ia, tensor_nbytes(idx)}}, {{da, tensor_nbytes(dst_work)}});
+    check_grt(grt_op_scatter_dim1_v2(
+                  ctx, kNullGrtAddr, ia, da, rows, idx_cols, idx_cols, dst_cols,
+                  dt, data_is_i64 ? 1u : 0u,
+                  (idx.scalar_type() == at::kLong) ? 1u : 0u,
+                  /*fill_scalar=*/1u, bits64, /*check_oob=*/1u),
+              "grt_op_scatter_dim1_v2");
+    prep_op.commit();
+  }
   if (self_needs_copyback) {
     gaudi_copy_from(dst_work, self_sub, false);
   }
@@ -5320,15 +5516,17 @@ at::Tensor& gaudi_scatter_add_inplace(at::Tensor& self, int64_t dim,
   const grt_addr_t da = resolve_tensor_addr(dev, dst_sub);
   const grt_addr_t ia = resolve_tensor_addr(dev, idx_c);
   const grt_addr_t sa = resolve_tensor_addr(dev, src_c);
-  check_grt(grt_op_scatter_add_axis(
-                ctx, da, ia, sa,
-                static_cast<uint32_t>(outer), static_cast<uint32_t>(dst_dim),
-                static_cast<uint32_t>(src_dim), static_cast<uint32_t>(inner),
-                data_dt, data_is_i64 ? 1u : 0u,
-                (idx_c.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
-            "grt_op_scatter_add_axis");
-  track_op(ctx, {{ia, tensor_nbytes(idx_c)}, {sa, tensor_nbytes(src_c)}},
-           {{da, tensor_nbytes(dst_sub)}});
+  {
+    PreparedOpScope prep_op(ctx, {{ia, tensor_nbytes(idx_c)}, {sa, tensor_nbytes(src_c)}}, {{da, tensor_nbytes(dst_sub)}});
+    check_grt(grt_op_scatter_add_axis(
+                  ctx, da, ia, sa,
+                  static_cast<uint32_t>(outer), static_cast<uint32_t>(dst_dim),
+                  static_cast<uint32_t>(src_dim), static_cast<uint32_t>(inner),
+                  data_dt, data_is_i64 ? 1u : 0u,
+                  (idx_c.scalar_type() == at::kLong) ? 1u : 0u, /*check_oob=*/1u),
+              "grt_op_scatter_add_axis");
+    prep_op.commit();
+  }
   return self;
 }
 
@@ -5389,11 +5587,14 @@ void launch_scan_last_dim_tensor(int dev,
   const grt_addr_t sa = resolve_tensor_addr(dev, src_contig);
   const grt_addr_t oa = resolve_tensor_addr(dev, out_contig);
   size_t sram_bytes = 0u;
-  check_grt(grt_op_scan_last_dim(
-                ctx, sa, oa, rows, cols, dt, is_i64 ? 1u : 0u, op,
-                exclusive ? 1u : 0u, &sram_bytes),
-            "grt_op_scan_last_dim");
-  track_op(ctx, {{sa, tensor_nbytes(src_contig)}}, {{oa, tensor_nbytes(out_contig)}}, sram_bytes);
+  {
+    PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src_contig)}}, {{oa, tensor_nbytes(out_contig)}});
+    check_grt(grt_op_scan_last_dim(
+                  ctx, sa, oa, rows, cols, dt, is_i64 ? 1u : 0u, op,
+                  exclusive ? 1u : 0u, &sram_bytes),
+              "grt_op_scan_last_dim");
+    prep_op.commit(sram_bytes);
+  }
 }
 
 at::Tensor& dispatch_scan_along_dim_out(const at::Tensor& self, int64_t dim,
@@ -5494,12 +5695,15 @@ void launch_reduce_axis_tensor(int dev,
   const grt_addr_t sa = resolve_tensor_addr(dev, src_c);
   const grt_addr_t oa = resolve_tensor_addr(dev, dst);
   size_t sram_bytes = 0u;
-  check_grt(grt_op_reduce_axis(
-                ctx, sa, oa,
-                static_cast<uint32_t>(outer), static_cast<uint32_t>(reduce_dim),
-                static_cast<uint32_t>(inner), dt, is_i64 ? 1u : 0u, op, &sram_bytes),
-            "grt_op_reduce_axis");
-  track_op(ctx, {{sa, tensor_nbytes(src_c)}}, {{oa, tensor_nbytes(dst)}}, sram_bytes);
+  {
+    PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src_c)}}, {{oa, tensor_nbytes(dst)}});
+    check_grt(grt_op_reduce_axis(
+                  ctx, sa, oa,
+                  static_cast<uint32_t>(outer), static_cast<uint32_t>(reduce_dim),
+                  static_cast<uint32_t>(inner), dt, is_i64 ? 1u : 0u, op, &sram_bytes),
+              "grt_op_reduce_axis");
+    prep_op.commit(sram_bytes);
+  }
 
   if (!out_direct) {
     gaudi_copy_from(dst, out, false);
@@ -5645,11 +5849,13 @@ void gaudi_cummax_helper(const at::Tensor& self, at::Tensor& values, at::Tensor&
     const grt_addr_t sa = resolve_tensor_addr(dev, src);
     const grt_addr_t va = resolve_tensor_addr(dev, values);
     const grt_addr_t ia = resolve_tensor_addr(dev, idx_i32);
-    check_grt(grt_op_cummax_last_dim(
-                  ctx, sa, va, ia, rows, cols, to_grt_dtype(st, "gaudi::cummax")),
-              "grt_op_cummax_last_dim");
-    track_op(ctx, {{sa, tensor_nbytes(src)}},
-             {{va, tensor_nbytes(values)}, {ia, tensor_nbytes(idx_i32)}});
+    {
+      PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}}, {{va, tensor_nbytes(values)}, {ia, tensor_nbytes(idx_i32)}});
+      check_grt(grt_op_cummax_last_dim(
+                    ctx, sa, va, ia, rows, cols, to_grt_dtype(st, "gaudi::cummax")),
+                "grt_op_cummax_last_dim");
+      prep_op.commit();
+    }
   }
   if (indices.scalar_type() != at::kInt) {
     gaudi_copy_from(cast_i32_to_i64_device(idx_i32), indices, false);
@@ -5729,13 +5935,15 @@ std::tuple<at::Tensor&, at::Tensor&> gaudi_topk_values(
   const grt_addr_t va = resolve_tensor_addr(dev, val_w);
   const grt_addr_t ia = resolve_tensor_addr(dev, idx_i32);
   size_t workspace = 0u;
-  check_grt(grt_op_row_topk(
-                ctx, sa, va, ia, rows, cols, static_cast<uint32_t>(k),
-                to_grt_dtype(src_w.scalar_type(), "gaudi::topk"),
-                largest ? 1u : 0u, sorted ? 1u : 0u, &workspace),
-            "grt_op_row_topk");
-  track_op(ctx, {{sa, tensor_nbytes(src_w)}},
-           {{va, tensor_nbytes(val_w)}, {ia, tensor_nbytes(idx_i32)}}, workspace);
+  {
+    PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src_w)}}, {{va, tensor_nbytes(val_w)}, {ia, tensor_nbytes(idx_i32)}});
+    check_grt(grt_op_row_topk(
+                  ctx, sa, va, ia, rows, cols, static_cast<uint32_t>(k),
+                  to_grt_dtype(src_w.scalar_type(), "gaudi::topk"),
+                  largest ? 1u : 0u, sorted ? 1u : 0u, &workspace),
+              "grt_op_row_topk");
+    prep_op.commit(workspace);
+  }
 
   if (need_f32_cast) {
     gaudi_copy_from(gaudi_cast_same_device(val_w, values.scalar_type()), values, false);
@@ -5836,11 +6044,14 @@ at::Tensor& gaudi_arange_start_out(const at::Scalar& start,
     if (count == 0) return out;
     auto target = out.is_contiguous() ? out : at::empty({count}, out.options());
     const grt_addr_t oa = resolve_tensor_addr(dev, target);
-    check_grt(grt_op_integer_arange(
-                  ctx, oa, static_cast<uint32_t>(count),
-                  start.toLong(), stride, wide ? 1u : 0u),
-              "grt_op_integer_arange");
-    track_op(ctx, {}, {{oa, tensor_nbytes(target)}});
+    {
+      PreparedOpScope prep_op(ctx, {}, {{oa, tensor_nbytes(target)}});
+      check_grt(grt_op_integer_arange(
+                    ctx, oa, static_cast<uint32_t>(count),
+                    start.toLong(), stride, wide ? 1u : 0u),
+                "grt_op_integer_arange");
+      prep_op.commit();
+    }
     if (!target.is_same(out)) gaudi_copy_from(target, out, false);
     return out;
   }
@@ -5877,11 +6088,14 @@ at::Tensor& gaudi_arange_start_out(const at::Scalar& start,
   gaudi_fill_scalar_(tmp, step);
   const grt_addr_t ta = resolve_tensor_addr(dev, tmp);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
-  check_grt(grt_op_cumsum_last_dim(
-                ctx, ta, oa, 1u, static_cast<uint32_t>(n),
-                to_grt_dtype(st, "gaudi::arange"), /*exclusive=*/1u),
-            "grt_op_cumsum_last_dim");
-  track_op(ctx, {{ta, tensor_nbytes(tmp)}}, {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{ta, tensor_nbytes(tmp)}}, {{oa, tensor_nbytes(out)}});
+    check_grt(grt_op_cumsum_last_dim(
+                  ctx, ta, oa, 1u, static_cast<uint32_t>(n),
+                  to_grt_dtype(st, "gaudi::arange"), /*exclusive=*/1u),
+              "grt_op_cumsum_last_dim");
+    prep_op.commit();
+  }
   if (start.toDouble() != 0.0) {
     gaudi_add_scalar_inplace(out, start, at::Scalar(1));
   }
@@ -6050,6 +6264,18 @@ at::Tensor& gaudi_cat_out(const at::ITensorListRef& tensors_ref, int64_t dim, at
   std::vector<TensorSpan> reads;
   reads.reserve(tensors.size());
 
+  struct CatSlice {
+    grt_addr_t ta{};
+    size_t t_bytes = 0u;
+    int64_t row_bytes = 0;
+    int64_t dst_off = 0;
+    bool skip_same_fixed = false;
+  };
+  std::vector<CatSlice> slices;
+  slices.reserve(tensors.size());
+
+  // Pass 1: materialize casts/contiguous views and validate bounds BEFORE preparing/submitting
+  // the cat EDMA batch (avoids nesting PreparedOpScope with cast/contiguous ops).
   int64_t cat_off = 0;
   for (const at::Tensor& t_raw : tensors) {
     if (t_raw.dim() == 1 && t_raw.size(0) == 0 && ndim != 1) continue;
@@ -6066,33 +6292,42 @@ at::Tensor& gaudi_cat_out(const at::ITensorListRef& tensors_ref, int64_t dim, at
     }
     const grt_addr_t ta = resolve_tensor_addr(dev, t);
     const size_t t_bytes = tensor_nbytes(t);
-    reads.push_back({ta, t_bytes});
-
     const int64_t row_bytes = seg * inner_bytes;
     const int64_t dst_off = cat_off * inner_bytes;
-    if (outer == 1) {
-      const bool same_fixed = (oa.patch_id == 0u && ta.patch_id == 0u &&
-                               (oa.addr + static_cast<uint64_t>(dst_off)) == ta.addr);
-      if (!same_fixed) {
-        check_grt(grt_stream_edma_copy(ctx, grt_addr_offset(oa, dst_off), ta, t_bytes),
-                  "grt_stream_edma_copy");
-      }
-    } else {
+    if (outer != 1) {
       TORCH_CHECK(row_bytes <= std::numeric_limits<int32_t>::max() &&
                       outer <= std::numeric_limits<int32_t>::max(),
                   "gaudi::cat: 2D EDMA span exceeds INT32_MAX");
-      grt_edma_copy_2d_params_t ep{};
-      ep.dst = grt_addr_offset(oa, dst_off);
-      ep.src = ta;
-      ep.row_bytes = static_cast<uint32_t>(row_bytes);
-      ep.rows = static_cast<uint32_t>(outer);
-      ep.dst_stride = static_cast<uint32_t>(dst_stride);
-      ep.src_stride = static_cast<uint32_t>(row_bytes);
-      check_grt(grt_stream_edma_copy_2d(ctx, &ep), "grt_stream_edma_copy_2d");
     }
+    const bool same_fixed = (outer == 1 && oa.patch_id == 0u && ta.patch_id == 0u &&
+                             (oa.addr + static_cast<uint64_t>(dst_off)) == ta.addr);
+    reads.push_back({ta, t_bytes});
+    slices.push_back(CatSlice{ta, t_bytes, row_bytes, dst_off, same_fixed});
     cat_off += seg;
   }
-  track_op(ctx, reads, {{oa, tensor_nbytes(out)}});
+
+  // Pass 2: prepare retention once for all slices, emit all EDMA copies, then commit.
+  {
+    PreparedOpScope prep_op(ctx, reads, {{oa, tensor_nbytes(out)}});
+    for (const CatSlice& sl : slices) {
+      if (outer == 1) {
+        if (!sl.skip_same_fixed) {
+          check_grt(grt_stream_edma_copy(ctx, grt_addr_offset(oa, sl.dst_off), sl.ta, sl.t_bytes),
+                    "grt_stream_edma_copy");
+        }
+      } else {
+        grt_edma_copy_2d_params_t ep{};
+        ep.dst = grt_addr_offset(oa, sl.dst_off);
+        ep.src = sl.ta;
+        ep.row_bytes = static_cast<uint32_t>(sl.row_bytes);
+        ep.rows = static_cast<uint32_t>(outer);
+        ep.dst_stride = static_cast<uint32_t>(dst_stride);
+        ep.src_stride = static_cast<uint32_t>(sl.row_bytes);
+        check_grt(grt_stream_edma_copy_2d(ctx, &ep), "grt_stream_edma_copy_2d");
+      }
+    }
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -6483,13 +6718,15 @@ at::Tensor gaudi_embedding(const at::Tensor& weight,
   const grt_addr_t ia = resolve_tensor_addr(dev, idx_c);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
 
-  check_grt(grt_op_embedding(
-                ctx, wa, ia, oa,
-                static_cast<uint32_t>(num_tokens), vocab_size, hidden_dim,
-                is_i64 ? 1u : 0u, /*check_oob=*/1u),
-            "grt_op_embedding");
-  track_op(ctx, {{wa, tensor_nbytes(weight)}, {ia, tensor_nbytes(idx_c)}},
-           {{oa, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{wa, tensor_nbytes(weight)}, {ia, tensor_nbytes(idx_c)}}, {{oa, tensor_nbytes(out)}});
+    check_grt(grt_op_embedding(
+                  ctx, wa, ia, oa,
+                  static_cast<uint32_t>(num_tokens), vocab_size, hidden_dim,
+                  is_i64 ? 1u : 0u, /*check_oob=*/1u),
+              "grt_op_embedding");
+    prep_op.commit();
+  }
   return out;
 }
 
@@ -6660,8 +6897,6 @@ void launch_gaudi_gemm(const at::Tensor& a, const at::Tensor& b, at::Tensor& out
     gp.stride_c = -1;
   }
 
-  check_grt(grt_stream_gemm(ctx, &gp), "grt_stream_gemm");
-
   const size_t in_eb = static_cast<size_t>(a.element_size());
   const size_t out_eb = static_cast<size_t>(out.element_size());
   auto span_bytes = [&](uint32_t rows, uint32_t fcd, uint32_t ld_eff, int64_t st_b, size_t eb) -> size_t {
@@ -6672,7 +6907,11 @@ void launch_gaudi_gemm(const at::Tensor& a, const at::Tensor& b, at::Tensor& out
   const size_t a_bytes = span_bytes(M, K, lda, is_3d ? a.stride(0) : -1, in_eb);
   const size_t b_bytes = span_bytes(trans_b ? N : K, trans_b ? K : N, ldb, is_3d ? b.stride(0) : -1, in_eb);
   const size_t c_bytes = span_bytes(M, N, ldc, is_3d ? out.stride(0) : -1, out_eb);
-  track_op(ctx, {{a_addr, a_bytes}, {b_addr, b_bytes}}, {{c_addr, c_bytes}});
+  {
+    PreparedOpScope prep_op(ctx, {{a_addr, a_bytes}, {b_addr, b_bytes}}, {{c_addr, c_bytes}});
+    check_grt(grt_stream_gemm(ctx, &gp), "grt_stream_gemm");
+    prep_op.commit();
+  }
 }
 
 at::Tensor& gaudi_mm_out(const at::Tensor& self, const at::Tensor& mat2, at::Tensor& out) {
@@ -6715,13 +6954,15 @@ at::Tensor& gaudi_addmm_out(const at::Tensor& self, const at::Tensor& mat1, cons
   const grt_addr_t o_addr = resolve_tensor_addr(dev, out);
   const auto dt = to_grt_dtype(out.scalar_type(), "gaudi::addmm");
   const auto bdt = to_grt_dtype(self.scalar_type(), "gaudi::addmm");
-  check_grt(grt_op_bias_scale_residual_epilogue(
-                ctx, t_addr, kNullGrtAddr, kNullGrtAddr, b_addr, kNullGrtAddr, o_addr,
-                static_cast<uint32_t>(out.size(0)), static_cast<uint32_t>(out.size(1)),
-                dt, dt, bdt),
-            "grt_op_bias_scale_residual_epilogue");
-  track_op(ctx, {{t_addr, tensor_nbytes(tmp)}, {b_addr, tensor_nbytes(self)}},
-           {{o_addr, tensor_nbytes(out)}});
+  {
+    PreparedOpScope prep_op(ctx, {{t_addr, tensor_nbytes(tmp)}, {b_addr, tensor_nbytes(self)}}, {{o_addr, tensor_nbytes(out)}});
+    check_grt(grt_op_bias_scale_residual_epilogue(
+                  ctx, t_addr, kNullGrtAddr, kNullGrtAddr, b_addr, kNullGrtAddr, o_addr,
+                  static_cast<uint32_t>(out.size(0)), static_cast<uint32_t>(out.size(1)),
+                  dt, dt, bdt),
+              "grt_op_bias_scale_residual_epilogue");
+    prep_op.commit();
+  }
   return out;
 }
 
