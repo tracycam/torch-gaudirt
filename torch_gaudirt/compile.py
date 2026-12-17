@@ -1,27 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 """Formal `torch.compile(backend="gaudi")` AOTAutograd-to-VLIW compiler backend.
 
-First-principles 4-stage architecture:
+First-principles 4-stage domain compiler architecture:
   1. PyTorch `aot_autograd` (Functionalization) owns ALL Python semantics:
      in-place mutations, view/alias tracking, overlapping inputs, `out=` writes,
      and copy-back epilogues, producing a canonical functional ATen FX graph.
+     (Note on RNG: upstream `aot_autograd` eliminates unused random ops before
+     invoking `_gaudi_fw_compiler`; workloads requiring exact eager-identical
+     RNG counter advancement for dead random calls must use an execution path
+     that preserves them.)
   2. Stage 1 (`_build_semantic_graph`) constructs an immutable read-only
      `_SemanticGraph` with:
        - Access-annotated data edges (`Full`, `ColVec`, `RowVec`, `SplitHalf(0|1)`)
          so zero-copy views (`chunk`/`split`) are edge attributes rather than fake
          cluster nodes (eliminating escaping-view special cases).
-       - Unified dependency DAG `E = E_data ∪ E_ord`, where any unfunctionalized
-         mutable custom op's RAW/WAR/WAW constraints are first-class directed edges.
+       - Monotonic effect segment barriers (`seg_ids`): every node with observable
+         side effects (`node.is_impure()`, `schema.is_mutable`, `call_module`, or
+         `call_method`) sits alone in its own odd-numbered segment. Pure ops never
+         fuse or reorder across an effect barrier, eliminating ad-hoc alias
+         inference and pairwise ordering edges without inserting host syncs or L0
+         hardware barriers.
        - Hardware limits queried from GaudiRT C-ABI via `_C.codegen_limits()`.
   3. Stage 2 (`_plan_partitions`) produces a single partition map
-     `partition[node_id] = cluster_id` via incremental small-to-large clustering
-     (O(N) on chains, O((V+E) log^2 V) on general DAGs — zero full-heap `heapify`),
+     `partition[node_id] = cluster_id` within each pure segment via incremental
+     small-to-large clustering (O(N) on chains, O(1) high-fanout boundary merge),
      exact `D(v) = R(v) + max_{u in Pred(v) ∩ C} D(u)` reduction depth, and
      normalized logical liveness.
-  4. Stage 3 (`_emit_execution_graph`) contracts clusters over the unified DAG
-     `E_data ∪ E_ord`, runs Kahn topological sort, and emits a brand-new
-     `fx.GraphModule` keeping only live reachable nodes — mathematically
-     guaranteeing every ordering edge is preserved and original `gm` is untouched.
+  4. Stage 3 (`_emit_execution_graph`) keeps only nodes backwards-reachable from
+     `output` or `effectful_ids`, runs Kahn topological sort independently inside
+     each segment in ascending `seg_id` order, and emits a brand-new
+     `fx.GraphModule` without mutating the original graph.
 """
 
 from __future__ import annotations
@@ -198,68 +206,15 @@ def _has_mutable_schema(node: fx.Node) -> bool:
 
 
 def _is_effectful_node(node: fx.Node) -> bool:
-    """True for any node with observable side effects (assertions, mutations, RNG, modules)."""
+    """True for any node with observable or unknown side effects (barrier for fusion/reordering)."""
     if node.op in ("placeholder", "get_attr", "output"):
         return False
-    if node.op == "call_module" or _has_mutable_schema(node):
+    if node.op in ("call_module", "call_method") or _has_mutable_schema(node):
         return True
     try:
         return bool(node.is_impure())
     except Exception:
         return True
-
-
-def _schema_aliased_arg_nodes(node: fx.Node) -> List[fx.Node]:
-    """Return input FX nodes whose storage aliases `node`'s return value per PyTorch OpOverload schema."""
-    if node.op != "call_function":
-        return []
-    if node.target is operator.getitem and node.args and isinstance(node.args[0], fx.Node):
-        return [node.args[0]]
-    schema = getattr(node.target, "_schema", None)
-    if schema is None:
-        return []
-    try:
-        ret_sets: Set[str] = set()
-        for ret in schema.returns:
-            ai = getattr(ret, "alias_info", None)
-            if ai is not None:
-                ret_sets.update(getattr(ai, "before_set", ()))
-                ret_sets.update(getattr(ai, "after_set", ()))
-        if not ret_sets:
-            return []
-        aliased: List[fx.Node] = []
-        for idx, arg_spec in enumerate(schema.arguments):
-            ai = getattr(arg_spec, "alias_info", None)
-            if ai is None:
-                continue
-            arg_sets = set(getattr(ai, "before_set", ())) | set(getattr(ai, "after_set", ()))
-            if ret_sets & arg_sets:
-                if idx < len(node.args):
-                    aliased.extend(_extract_nodes(node.args[idx]))
-                elif arg_spec.name in node.kwargs:
-                    aliased.extend(_extract_nodes(node.kwargs[arg_spec.name]))
-        return aliased
-    except Exception:
-        return []
-
-
-def _schema_written_arg_nodes(node: fx.Node) -> List[fx.Node]:
-    """Return input FX nodes mutated by `node` per PyTorch OpOverload schema."""
-    schema = getattr(node.target, "_schema", None)
-    if schema is None:
-        return _extract_nodes(node.args) + _extract_nodes(node.kwargs)
-    written: List[fx.Node] = []
-    try:
-        for idx, arg_spec in enumerate(schema.arguments):
-            ai = getattr(arg_spec, "alias_info", None)
-            if ai is not None and getattr(ai, "is_write", False):
-                if idx < len(node.args):
-                    written.extend(_extract_nodes(node.args[idx]))
-                elif arg_spec.name in node.kwargs:
-                    written.extend(_extract_nodes(node.kwargs[arg_spec.name]))
-    except Exception:
-        pass
-    return written if written else (_extract_nodes(node.args) + _extract_nodes(node.kwargs))
 
 
 def _extract_nodes(obj: Any) -> List[fx.Node]:
@@ -644,7 +599,7 @@ def _classify_node(
 ) -> Optional[_NodeSpec]:
     if node.op != "call_function":
         return None
-    if _has_mutable_schema(node):
+    if _is_effectful_node(node):
         return None
     # Split-half views are edge access maps, NEVER fake compute nodes inside a cluster.
     if node in split_half_map:
@@ -1121,11 +1076,15 @@ def _classify_node(
 
 @dataclass(frozen=True)
 class _SemanticGraph:
-    """Immutable read-only unified dependency DAG `G = (V, E_data ∪ E_ord)`.
+    """Immutable read-only semantic IR segmented by observable effect barriers.
 
-    - `data_preds` / `data_users`: normalized logical value dependencies (determine live outputs).
-    - `all_preds` / `all_users`: `E_data ∪ E_ord` including RAW/WAR/WAW ordering edges for any
-      unfunctionalized mutable custom op (shared identically by planner, emitter, and verifier).
+    - `data_preds` / `data_users`: normalized logical value dependencies `E_data`.
+    - `effectful_ids`: nodes with observable/unknown side effects (`is_impure()`, mutable,
+      `call_module`, `call_method`).
+    - `seg_ids`: monotonically non-decreasing segment index. Pure ops share even segments
+      (`0, 2, 4, ...`); each effectful barrier occupies its own odd segment (`1, 3, 5, ...`).
+      Fusion and reordering occur strictly within a single pure segment (zero cross-barrier
+      alias inference, zero pairwise `E_ord` edges).
     """
 
     gm: fx.GraphModule
@@ -1135,10 +1094,8 @@ class _SemanticGraph:
     covered_parent_owner: Dict[int, int]
     data_preds: Tuple[Tuple[int, ...], ...]
     data_users: Tuple[Tuple[int, ...], ...]
-    all_preds: Tuple[Tuple[int, ...], ...]
-    all_users: Tuple[Tuple[int, ...], ...]
-    mutable_ids: Set[int]
     effectful_ids: Set[int]
+    seg_ids: Tuple[int, ...]
     max_tensors: int
     max_srfs: int
     max_reduce_stages: int
@@ -1170,36 +1127,31 @@ def _build_semantic_graph(gm: fx.GraphModule) -> _SemanticGraph:
             for cov in sp.covered_fx_nodes:
                 covered_parent_owner[node_to_id[cov]] = i
 
-    # 1. Build normalized logical data edges `E_data`, storage-alias classes (from PyTorch schema),
-    #    and observable effect set (`effectful_ids`: assertions, mutations, RNG, modules).
+    # Build normalized logical data edges `E_data` and assign monotonic effect segment barriers.
     data_preds_sets: List[Set[int]] = [set() for _ in range(n_nodes)]
     data_users_sets: List[Set[int]] = [set() for _ in range(n_nodes)]
-    mutable_ids: Set[int] = set()
     effectful_ids: Set[int] = set()
-    effectful_ordered: List[int] = []
-
-    uf_parent = list(range(n_nodes))
-
-    def uf_find(x: int) -> int:
-        r = x
-        while uf_parent[r] != r:
-            r = uf_parent[r]
-        while uf_parent[x] != r:
-            nxt = uf_parent[x]
-            uf_parent[x] = r
-            x = nxt
-        return r
-
-    def uf_union(a: int, b: int) -> None:
-        ra, rb = uf_find(a), uf_find(b)
-        if ra != rb:
-            uf_parent[ra] = rb
+    seg_ids: List[int] = [0] * n_nodes
+    cur_seg = 0
 
     for i, n in enumerate(nodes):
+        if n.op in ("placeholder", "get_attr"):
+            seg_ids[i] = -1
+            continue
+        if n.op == "output":
+            seg_ids[i] = 1 << 30
+            for arg in _extract_nodes(n.args) + _extract_nodes(n.kwargs):
+                pid = node_to_id.get(arg, -1)
+                if pid >= 0:
+                    data_preds_sets[i].add(pid)
+                    data_users_sets[pid].add(i)
+            continue
         if i in covered_parent_owner:
+            seg_ids[i] = cur_seg
             continue
         sp = specs.get(i)
         if sp is not None:
+            seg_ids[i] = cur_seg
             for op in sp.operands:
                 if op[0] in ("tensor", "split", "srf"):
                     pid = node_to_id[op[1]]
@@ -1211,61 +1163,31 @@ def _build_semantic_graph(gm: fx.GraphModule) -> _SemanticGraph:
                 if pid >= 0:
                     data_preds_sets[i].add(pid)
                     data_users_sets[pid].add(i)
-            for aliased_arg in _schema_aliased_arg_nodes(n):
-                pid = node_to_id.get(aliased_arg, -1)
-                if pid >= 0:
-                    uf_union(i, pid)
-            if _has_mutable_schema(n):
-                mutable_ids.add(i)
             if _is_effectful_node(n):
                 effectful_ids.add(i)
-                effectful_ordered.append(i)
+                cur_seg += 1
+                seg_ids[i] = cur_seg
+                cur_seg += 1
+            else:
+                seg_ids[i] = cur_seg
 
-    # 2. Materialize storage-aware RAW/WAR/WAW + effect-barrier ordering edges `E_ord` into the SAME DAG!
-    all_preds_sets: List[Set[int]] = [set(s) for s in data_preds_sets]
-    all_users_sets: List[Set[int]] = [set(s) for s in data_users_sets]
-
-    if mutable_ids:
-        # Group readers and mutations by storage equivalence class (so `z.view_as(z).copy_(w)`
-        # aliases `z` and orders properly against every reader/writer of `z`!).
-        readers_by_root: Dict[int, Set[int]] = {}
-        for pid in range(n_nodes):
-            if data_users_sets[pid]:
-                r_set = readers_by_root.setdefault(uf_find(pid), set())
-                r_set.update(data_users_sets[pid])
-
-        muts_by_root: Dict[int, List[int]] = {}
-        for m in sorted(mutable_ids):
-            written_roots: Set[int] = set()
-            for w_arg in _schema_written_arg_nodes(nodes[m]):
-                wid = node_to_id.get(w_arg, -1)
-                if wid >= 0:
-                    written_roots.add(uf_find(wid))
-            for root in written_roots:
-                muts_by_root.setdefault(root, []).append(m)
-
-        for root, muts in muts_by_root.items():
-            readers = readers_by_root.get(root, set())
-            for m in muts:
-                for r in readers:
-                    if r == m or nodes[r].op == "output":
-                        continue
-                    if m < r:
-                        all_preds_sets[r].add(m)
-                        all_users_sets[m].add(r)
-                    elif r < m:
-                        all_preds_sets[m].add(r)
-                        all_users_sets[r].add(m)
-            for idx_a in range(len(muts) - 1):
-                m1, m2 = muts[idx_a], muts[idx_a + 1]
-                all_preds_sets[m2].add(m1)
-                all_users_sets[m1].add(m2)
-
-    # Preserve strict relative order among all observable effectful ops (e.g. `_assert_async`, mutations).
-    for idx_e in range(len(effectful_ordered) - 1):
-        e1, e2 = effectful_ordered[idx_e], effectful_ordered[idx_e + 1]
-        all_preds_sets[e2].add(e1)
-        all_users_sets[e1].add(e2)
+    # Ensure covered wrapper parents inherit their owner's exact segment (and never cross a barrier).
+    for cov_id, owner_id in list(covered_parent_owner.items()):
+        if seg_ids[cov_id] != seg_ids[owner_id]:
+            # A barrier intervened between wrapper and getitem; decline macro normalization safely.
+            del covered_parent_owner[cov_id]
+            specs.pop(owner_id, None)
+            for old_pid in data_preds_sets[owner_id]:
+                data_users_sets[old_pid].discard(owner_id)
+            data_preds_sets[owner_id].clear()
+            data_preds_sets[owner_id].add(cov_id)
+            data_users_sets[cov_id].add(owner_id)
+            cov_n = nodes[cov_id]
+            for arg in _extract_nodes(cov_n.args) + _extract_nodes(cov_n.kwargs):
+                pid = node_to_id.get(arg, -1)
+                if pid >= 0:
+                    data_preds_sets[cov_id].add(pid)
+                    data_users_sets[pid].add(cov_id)
 
     return _SemanticGraph(
         gm=gm,
@@ -1275,10 +1197,8 @@ def _build_semantic_graph(gm: fx.GraphModule) -> _SemanticGraph:
         covered_parent_owner=covered_parent_owner,
         data_preds=tuple(tuple(sorted(s)) for s in data_preds_sets),
         data_users=tuple(tuple(sorted(s)) for s in data_users_sets),
-        all_preds=tuple(tuple(sorted(s)) for s in all_preds_sets),
-        all_users=tuple(tuple(sorted(s)) for s in all_users_sets),
-        mutable_ids=mutable_ids,
         effectful_ids=effectful_ids,
+        seg_ids=tuple(seg_ids),
         max_tensors=max_tensors,
         max_srfs=max_srfs,
         max_reduce_stages=max_reduce_stages,
@@ -1336,8 +1256,13 @@ def _verify_cluster_exact(
     members: Set[int],
     anchor_shape: Tuple[Any, ...],
 ) -> Optional[_ClusterFacts]:
-    """Authoritative full-recomputation oracle over unified DAG `E_data ∪ E_ord`."""
+    """Authoritative full-recomputation oracle for a single-segment pure cluster over `E_data`."""
+    if not members:
+        return None
     ordered = tuple(sorted(members))
+    seg = sg.seg_ids[ordered[0]]
+    if seg < 0 or any(sg.seg_ids[m] != seg or m in sg.effectful_ids for m in ordered):
+        return None
     depth_res = _compute_exact_reduce_depths(sg, ordered, members)
     if depth_res is None:
         return None
@@ -1384,16 +1309,16 @@ def _verify_cluster_exact(
                     ext_srf_set.add(sid)
                     ext_srf_list.append(sid)
 
-        # Convexity over ALL edges (`E_data ∪ E_ord`).
-        for pid in sg.all_preds[vid]:
+        for pid in sg.data_preds[vid]:
             if pid not in members and pid > max_in_topo:
                 max_in_topo = pid
-        for uid in sg.all_users[vid]:
-            if uid not in members and uid < min_out_topo:
-                min_out_topo = uid
-
-        # Value liveness over `E_data` only.
-        if any(uid not in members for uid in sg.data_users[vid]):
+        has_ext_u = False
+        for uid in sg.data_users[vid]:
+            if uid not in members:
+                has_ext_u = True
+                if uid < min_out_topo:
+                    min_out_topo = uid
+        if has_ext_u:
             ext_outs.append(vid)
 
     if not ext_outs or not has_2d_anchor_in:
@@ -1419,48 +1344,40 @@ def _verify_cluster_exact(
 
 @dataclass
 class _IncrementalCluster:
-    """Incremental cache over a partition entry (verifiable against `_verify_cluster_exact`)."""
+    """Incremental cache over a single-segment partition entry (verifiable against `_verify_cluster_exact`)."""
 
     cid: int
+    seg_id: int
     members: List[int]
     member_set: Set[int]
     anchor_shape: Tuple[Any, ...]
     node_stage: Dict[int, int]
     max_stage: int = 0
     ext_in_counts: Dict[Tuple[int, str], int] = field(default_factory=dict)
-    ext_in_reader_counts: Dict[int, int] = field(default_factory=dict)  # external pid -> # distinct E_data readers in cl
+    # Bounded by `max_tensors + max_srfs` (<= 36); also gives exact O(1) `max_in_topo`.
+    ext_in_reader_counts: Dict[int, int] = field(default_factory=dict)
     ext_srf_counts: Dict[int, int] = field(default_factory=dict)
     ext_out_user_counts: Dict[int, int] = field(default_factory=dict)  # vid -> # external E_data users
-    # Lazy heaps over unified `E_data ∪ E_ord` edges (small-to-large `heappush`, ZERO full `heapify`).
-    ext_pred_heap: List[Tuple[int, int]] = field(default_factory=list)  # (-pid, pid)
-    ext_succ_heap: List[Tuple[int, int, int]] = field(default_factory=list)  # (uid, vid, uid)
+    # Lazy min-heap over external `E_data` users (small-to-large `heappush`, ZERO full `heapify`).
+    ext_succ_heap: List[Tuple[int, int]] = field(default_factory=list)  # (uid, vid)
     full_in_count: int = 0
     row_scalar_ext_out_count: int = 0
     max_in_topo: int = -1
     min_out_topo: int = 1 << 30
     valid: bool = False
 
-    def peek_max_in_topo(self, extra_internal: Optional[Set[int]] = None) -> Tuple[int, List[Tuple[int, int]]]:
+    def peek_min_out_topo(
+        self,
+        excl_a: Optional[Set[int]] = None,
+        excl_b: Optional[Set[int]] = None,
+    ) -> Tuple[int, List[Tuple[int, int]]]:
         temp: List[Tuple[int, int]] = []
-        while self.ext_pred_heap:
-            neg_p, pid = self.ext_pred_heap[0]
-            if pid in self.member_set:
-                heapq.heappop(self.ext_pred_heap)
-                continue
-            if extra_internal is not None and pid in extra_internal:
-                temp.append(heapq.heappop(self.ext_pred_heap))
-                continue
-            return -neg_p, temp
-        return -1, temp
-
-    def peek_min_out_topo(self, extra_internal: Optional[Set[int]] = None) -> Tuple[int, List[Tuple[int, int, int]]]:
-        temp: List[Tuple[int, int, int]] = []
         while self.ext_succ_heap:
-            uid, vid, _ = self.ext_succ_heap[0]
+            uid, vid = self.ext_succ_heap[0]
             if uid in self.member_set:
                 heapq.heappop(self.ext_succ_heap)
                 continue
-            if extra_internal is not None and uid in extra_internal:
+            if (excl_a is not None and uid in excl_a) or (excl_b is not None and uid in excl_b):
                 temp.append(heapq.heappop(self.ext_succ_heap))
                 continue
             return uid, temp
@@ -1471,6 +1388,7 @@ def _make_singleton_cluster(sg: _SemanticGraph, cid: int, vid: int) -> _Incremen
     sp = sg.specs[vid]
     cl = _IncrementalCluster(
         cid=cid,
+        seg_id=sg.seg_ids[vid],
         members=[vid],
         member_set={vid},
         anchor_shape=sp.anchor_shape,
@@ -1508,24 +1426,16 @@ def _make_singleton_cluster(sg: _SemanticGraph, cid: int, vid: int) -> _Incremen
 
     for pid in sg.data_preds[vid]:
         cl.ext_in_reader_counts[pid] = 1
-
-    max_in = -1
-    for pid in sg.all_preds[vid]:
-        heapq.heappush(cl.ext_pred_heap, (-pid, pid))
-        if pid > max_in:
-            max_in = pid
-
-    min_out = 1 << 30
-    for uid in sg.all_users[vid]:
-        heapq.heappush(cl.ext_succ_heap, (uid, vid, uid))
-        if uid < min_out:
-            min_out = uid
+    max_in = max(cl.ext_in_reader_counts, default=-1)
 
     dusers = sg.data_users[vid]
+    min_out = dusers[0] if dusers else (1 << 30)
     if dusers:
         cl.ext_out_user_counts[vid] = len(dusers)
         if sp.is_row_scalar_out:
             cl.row_scalar_ext_out_count = 1
+        for uid in dusers:
+            heapq.heappush(cl.ext_succ_heap, (uid, vid))
 
     if (
         ok
@@ -1626,16 +1536,15 @@ def _try_extend_cluster(sg: _SemanticGraph, cl: _IncrementalCluster, vid: int) -
     if new_max_stage == 0 and new_row_scalar_out > 0:
         return False
 
-    # Convexity over unified `E_data ∪ E_ord` via lazy heaps (amortized O(deg(vid) log V)).
-    new_max_in, _ = cl.peek_max_in_topo()
-    for pid in sg.all_preds[vid]:
+    # Convexity over `E_data` (exact O(1) `max_in` from <=36 external inputs + lazy user min-heap).
+    new_max_in = max(cl.ext_in_reader_counts, default=-1)
+    for pid in sg.data_preds[vid]:
         if pid not in cl.member_set and pid > new_max_in:
             new_max_in = pid
 
     new_min_out, temp_succ = cl.peek_min_out_topo({vid})
-    ausers = sg.all_users[vid]
-    if ausers and ausers[0] < new_min_out:
-        new_min_out = ausers[0]
+    if dusers and dusers[0] < new_min_out:
+        new_min_out = dusers[0]
 
     if new_max_in >= new_min_out:
         for item in temp_succ:
@@ -1654,11 +1563,8 @@ def _try_extend_cluster(sg: _SemanticGraph, cl: _IncrementalCluster, vid: int) -
             cl.ext_in_reader_counts[pid] = cl.ext_in_reader_counts.get(pid, 0) + 1
     for sid in new_srfs:
         cl.ext_srf_counts[sid] = cl.ext_srf_counts.get(sid, 0) + 1
-    for pid in sg.all_preds[vid]:
-        if pid not in cl.member_set:
-            heapq.heappush(cl.ext_pred_heap, (-pid, pid))
-    for uid in ausers:
-        heapq.heappush(cl.ext_succ_heap, (uid, vid, uid))
+    for uid in dusers:
+        heapq.heappush(cl.ext_succ_heap, (uid, vid))
     for pid in internal_data_deps:
         if pid in cl.ext_out_user_counts:
             cnt = cl.ext_out_user_counts[pid] - 1
@@ -1799,45 +1705,22 @@ def _try_merge_clusters_with_node(
     if new_max_stage == 0 and row_scalar_out > 0:
         return None
 
-    # 4. Exact convexity over unified `E_data ∪ E_ord` via lazy heap peeks (ZERO full `heapify`!).
-    #    For `host`, peek skipping `extra_internal`; for `others` + `vid`, peek skipping `union`.
-    restored_preds: List[Tuple[_IncrementalCluster, List[Tuple[int, int]]]] = []
-    restored_succs: List[Tuple[_IncrementalCluster, List[Tuple[int, int, int]]]] = []
+    # 4. Exact convexity over `E_data` (O(1) `max_in` from <=36 merged inputs + zero-copy heap peeks).
+    max_in = max(merged_readers, default=-1)
 
-    max_in = -1
-    h_in, h_tp = host.peek_max_in_topo(extra_internal)
-    restored_preds.append((host, h_tp))
-    if h_in > max_in:
-        max_in = h_in
-    for c in others:
-        c_excl = host.member_set | extra_internal
-        c_in, c_tp = c.peek_max_in_topo(c_excl)
-        restored_preds.append((c, c_tp))
-        if c_in > max_in:
-            max_in = c_in
-    for pid in sg.all_preds[vid]:
-        if not in_union(pid) and pid > max_in:
-            max_in = pid
-
-    min_out = 1 << 30
+    restored_succs: List[Tuple[_IncrementalCluster, List[Tuple[int, int]]]] = []
+    min_out = dusers[0] if dusers else (1 << 30)
     h_out, h_ts = host.peek_min_out_topo(extra_internal)
     restored_succs.append((host, h_ts))
     if h_out < min_out:
         min_out = h_out
     for c in others:
-        c_excl = host.member_set | extra_internal
-        c_out, c_ts = c.peek_min_out_topo(c_excl)
+        c_out, c_ts = c.peek_min_out_topo(host.member_set, extra_internal)
         restored_succs.append((c, c_ts))
         if c_out < min_out:
             min_out = c_out
-    ausers = sg.all_users[vid]
-    if ausers and ausers[0] < min_out:
-        min_out = ausers[0]
 
     if max_in >= min_out:
-        for c, items in restored_preds:
-            for item in items:
-                heapq.heappush(c.ext_pred_heap, item)
         for c, items in restored_succs:
             for item in items:
                 heapq.heappush(c.ext_succ_heap, item)
@@ -1856,18 +1739,12 @@ def _try_merge_clusters_with_node(
         host.node_stage[vid] = my_stage
 
     for c in others:
-        for item in c.ext_pred_heap:
-            if item[1] not in host.member_set:
-                heapq.heappush(host.ext_pred_heap, item)
         for item in c.ext_succ_heap:
-            if item[2] not in host.member_set:
+            if item[0] not in host.member_set:
                 heapq.heappush(host.ext_succ_heap, item)
-    for pid in sg.all_preds[vid]:
-        if pid not in host.member_set:
-            heapq.heappush(host.ext_pred_heap, (-pid, pid))
-    for uid in ausers:
+    for uid in dusers:
         if uid not in host.member_set:
-            heapq.heappush(host.ext_succ_heap, (uid, vid, uid))
+            heapq.heappush(host.ext_succ_heap, (uid, vid))
 
     host.max_stage = new_max_stage
     host.ext_in_counts = merged_in
@@ -1929,6 +1806,7 @@ def _plan_partitions(sg: _SemanticGraph) -> Tuple[Dict[int, int], Dict[int, _Inc
         if sp is None:
             continue
 
+        v_seg = sg.seg_ids[vid]
         cand_cids: List[int] = []
         seen_cids: Set[int] = set()
         for op in sp.operands:
@@ -1937,7 +1815,7 @@ def _plan_partitions(sg: _SemanticGraph) -> Tuple[Dict[int, int], Dict[int, _Inc
                 cid = partition.get(pid, -1)
                 if cid >= 0 and cid not in seen_cids:
                     cl = active_clusters[cid]
-                    if _shape_eq(cl.anchor_shape, sp.anchor_shape):
+                    if cl.seg_id == v_seg and _shape_eq(cl.anchor_shape, sp.anchor_shape):
                         seen_cids.add(cid)
                         cand_cids.append(cid)
 
@@ -2217,6 +2095,7 @@ def _lower_cluster_to_kernel(
 @dataclass
 class _LoweredCluster:
     cid: int
+    seg_id: int
     kernel: Any
     in_ids: List[int]
     srf_ids: List[int]
@@ -2230,15 +2109,16 @@ class _LoweredCluster:
 def _emit_execution_graph(
     sg: _SemanticGraph,
     lowered: Dict[int, _LoweredCluster],
-) -> fx.GraphModule:
-    """Contract clusters over unified DAG `E_data ∪ E_ord` and emit a fresh `fx.GraphModule`.
+) -> Tuple[fx.GraphModule, Dict[int, fx.Node]]:
+    """Emit a fresh `fx.GraphModule` in ascending `seg_id` order with per-segment Kahn sort.
 
-    Only nodes reachable backwards from `output` or side-effecting (`mutable_ids`) nodes
-    are emitted — dead `split`/`getitem` views vanish automatically while escaping views
-    (e.g. `a, b = x.chunk(2, -1); return a * b, a`) remain live with zero special cases.
+    Only nodes reachable backwards from `output` or `effectful_ids` are emitted — dead
+    `split`/`getitem` views vanish automatically while escaping views remain live.
+    Returns `(new_gm, orig_to_new)` where `orig_to_new` maps each emitted original node id
+    to its emitted FX node (`call_module` for fused members) for independent verification.
     """
     if not lowered:
-        return sg.gm
+        return sg.gm, {i: n for i, n in enumerate(sg.nodes)}
 
     node_to_unit: Dict[int, Tuple[str, int]] = {}
     for cid, lc in lowered.items():
@@ -2253,8 +2133,7 @@ def _emit_execution_graph(
         if vid not in node_to_unit:
             node_to_unit[vid] = ("node", vid)
 
-    # Backwards reachability from `output` and mutable/opaque side-effecting ops determines
-    # exact live units (automatically keeping escaping `split`/`getitem` views and dropping dead ones).
+    # Backwards reachability from `output` and `effectful_ids` over `E_data`.
     live_units: Set[Tuple[str, int]] = set()
     worklist: List[Tuple[str, int]] = []
 
@@ -2277,7 +2156,7 @@ def _emit_execution_graph(
         if u[0] == "cluster":
             lc = lowered[u[1]]
             for vid in lc.member_set:
-                for pid in sg.all_preds[vid]:
+                for pid in sg.data_preds[vid]:
                     if pid not in lc.member_set:
                         mark_live(node_to_unit.get(pid))
         else:
@@ -2287,78 +2166,76 @@ def _emit_execution_graph(
                 pid = sg.node_to_id.get(arg, -1)
                 if pid >= 0:
                     mark_live(node_to_unit.get(pid))
-            for pid in sg.all_preds[vid]:
-                mark_live(node_to_unit.get(pid))
 
-    units: List[Tuple[str, int]] = list(live_units)
-    unit_orig_topo: Dict[Tuple[str, int], int] = {
-        u: (lowered[u[1]].first_topo if u[0] == "cluster" else u[1]) for u in units
-    }
+    # Group live units by monotonic `seg_id` and run Kahn sort independently inside each segment.
+    units_by_seg: Dict[int, List[Tuple[str, int]]] = {}
+    for u in live_units:
+        seg = lowered[u[1]].seg_id if u[0] == "cluster" else sg.seg_ids[u[1]]
+        units_by_seg.setdefault(seg, []).append(u)
 
-    # Contract unified `E_data ∪ E_ord` edges onto live units (mathematically lossless!).
-    unit_preds: Dict[Tuple[str, int], Set[Tuple[str, int]]] = {u: set() for u in units}
-    unit_users: Dict[Tuple[str, int], Set[Tuple[str, int]]] = {u: set() for u in units}
-
-    def add_edge(src_u: Optional[Tuple[str, int]], dst_u: Tuple[str, int]) -> None:
-        if src_u is not None and src_u != dst_u and src_u in unit_preds:
-            if src_u not in unit_preds[dst_u]:
-                unit_preds[dst_u].add(src_u)
-                unit_users[src_u].add(dst_u)
-
-    for u in units:
-        if u[0] == "cluster":
-            lc = lowered[u[1]]
-            for vid in lc.member_set:
-                for pid in sg.all_preds[vid]:
-                    if pid not in lc.member_set:
-                        add_edge(node_to_unit.get(pid), u)
-        else:
-            vid = u[1]
-            orig_n = sg.nodes[vid]
-            for arg in _extract_nodes(orig_n.args) + _extract_nodes(orig_n.kwargs):
-                pid = sg.node_to_id.get(arg, -1)
-                if pid >= 0:
-                    add_edge(node_to_unit.get(pid), u)
-            for pid in sg.all_preds[vid]:
-                add_edge(node_to_unit.get(pid), u)
-
-    # Kahn topological sort with min-heap tie-breaking on original topological position.
-    indeg: Dict[Tuple[str, int], int] = {u: len(ps) for u, ps in unit_preds.items()}
-    ready: List[Tuple[int, str, int]] = [
-        (unit_orig_topo[u], u[0], u[1]) for u, d in indeg.items() if d == 0
-    ]
-    heapq.heapify(ready)
     topo_units: List[Tuple[str, int]] = []
-    while ready:
-        _t, kind, uid = heapq.heappop(ready)
-        u = (kind, uid)
-        topo_units.append(u)
-        for nxt in unit_users[u]:
-            indeg[nxt] -= 1
-            if indeg[nxt] == 0:
-                heapq.heappush(ready, (unit_orig_topo[nxt], nxt[0], nxt[1]))
+    for seg in sorted(units_by_seg.keys()):
+        seg_units = units_by_seg[seg]
+        if len(seg_units) == 1:
+            topo_units.append(seg_units[0])
+            continue
+        seg_set = set(seg_units)
+        unit_orig_topo = {
+            u: (lowered[u[1]].first_topo if u[0] == "cluster" else u[1]) for u in seg_units
+        }
+        unit_preds: Dict[Tuple[str, int], Set[Tuple[str, int]]] = {u: set() for u in seg_units}
+        unit_users: Dict[Tuple[str, int], Set[Tuple[str, int]]] = {u: set() for u in seg_units}
 
-    if len(topo_units) != len(units):
-        raise RuntimeError("Contracted fusion DAG contains a cycle; aborting lowering")
+        def add_intra_edge(src_u: Optional[Tuple[str, int]], dst_u: Tuple[str, int]) -> None:
+            if src_u is not None and src_u != dst_u and src_u in seg_set:
+                if src_u not in unit_preds[dst_u]:
+                    unit_preds[dst_u].add(src_u)
+                    unit_users[src_u].add(dst_u)
+
+        for u in seg_units:
+            if u[0] == "cluster":
+                lc = lowered[u[1]]
+                for vid in lc.member_set:
+                    for pid in sg.data_preds[vid]:
+                        if pid not in lc.member_set:
+                            add_intra_edge(node_to_unit.get(pid), u)
+            else:
+                orig_n = sg.nodes[u[1]]
+                for arg in _extract_nodes(orig_n.args) + _extract_nodes(orig_n.kwargs):
+                    pid = sg.node_to_id.get(arg, -1)
+                    if pid >= 0:
+                        add_intra_edge(node_to_unit.get(pid), u)
+
+        indeg = {u: len(ps) for u, ps in unit_preds.items()}
+        ready: List[Tuple[int, str, int]] = [
+            (unit_orig_topo[u], u[0], u[1]) for u, d in indeg.items() if d == 0
+        ]
+        heapq.heapify(ready)
+        emitted_seg = 0
+        while ready:
+            _t, kind, uid = heapq.heappop(ready)
+            u = (kind, uid)
+            topo_units.append(u)
+            emitted_seg += 1
+            for nxt in unit_users[u]:
+                indeg[nxt] -= 1
+                if indeg[nxt] == 0:
+                    heapq.heappush(ready, (unit_orig_topo[nxt], nxt[0], nxt[1]))
+        if emitted_seg != len(seg_units):
+            raise RuntimeError(f"Contracted fusion DAG in segment {seg} contains a cycle; aborting lowering")
 
     # Emit brand-new fx.Graph cleanly from scratch.
     new_graph = fx.Graph()
     val_map: Dict[fx.Node, fx.Node] = {}
+    orig_to_new: Dict[int, fx.Node] = {}
     new_submodules: Dict[str, torch.nn.Module] = {}
-
-    # Track emitted unit position for every original node id to support end-to-end semantic verification.
-    emit_pos: Dict[int, int] = {}
-    emitted_unit_of: Dict[int, Tuple[str, int]] = {}
-    pos_cursor = 0
 
     for vid, n in enumerate(sg.nodes):
         if n.op in ("placeholder", "get_attr"):
             nn = new_graph.node_copy(n, lambda x: val_map[x])
             nn.meta = dict(n.meta)
             val_map[n] = nn
-            emit_pos[vid] = pos_cursor
-            emitted_unit_of[vid] = ("root", vid)
-            pos_cursor += 1
+            orig_to_new[vid] = nn
 
     kernel_idx = 0
     for kind, uid in topo_units:
@@ -2367,9 +2244,7 @@ def _emit_execution_graph(
             nn = new_graph.node_copy(orig_n, lambda x: val_map[x])
             nn.meta = dict(orig_n.meta)
             val_map[orig_n] = nn
-            emit_pos[uid] = pos_cursor
-            emitted_unit_of[uid] = (kind, uid)
-            pos_cursor += 1
+            orig_to_new[uid] = nn
         else:
             lc = lowered[uid]
             attr_name = f"_gaudi_codegen_{kernel_idx}"
@@ -2397,17 +2272,13 @@ def _emit_execution_graph(
                     gi.meta["example_value"] = _node_val(onode)
                     val_map[onode] = gi
             for vid in lc.member_set:
-                emit_pos[vid] = pos_cursor
-                emitted_unit_of[vid] = (kind, uid)
-            pos_cursor += 1
+                orig_to_new[vid] = val_map.get(sg.nodes[vid], fused_node)
 
     for vid, n in enumerate(sg.nodes):
         if n.op == "output":
             nn = new_graph.node_copy(n, lambda x: val_map[x])
             nn.meta = dict(n.meta)
-            emit_pos[vid] = pos_cursor
-            emitted_unit_of[vid] = ("out", vid)
-            pos_cursor += 1
+            orig_to_new[vid] = nn
 
     root_dict: Dict[str, Any] = dict(new_submodules)
     for n in sg.nodes:
@@ -2424,62 +2295,197 @@ def _emit_execution_graph(
                 root_dict[t] = obj
 
     new_gm = fx.GraphModule(root_dict, new_graph)
-    _verify_emitted_graph(sg, new_gm, emit_pos, emitted_unit_of)
-    return new_gm
+    _verify_emitted_graph(sg, new_gm, orig_to_new)
+    return new_gm, orig_to_new
+
+
+def _verify_node_args_match(
+    orig_obj: Any,
+    new_obj: Any,
+    node_to_id: Dict[fx.Node, int],
+    orig_to_new: Dict[int, fx.Node],
+    actual_pos: Dict[fx.Node, int],
+    consumer_pos: int,
+    label: str,
+) -> None:
+    """Recursively verify literal arguments match and mapped FX node arguments precede `consumer_pos`."""
+    if isinstance(orig_obj, fx.Node):
+        if not isinstance(new_obj, fx.Node):
+            raise AssertionError(f"Post-emit verifier: {label} replaced FX arg {orig_obj.name} with non-node")
+        if new_obj not in actual_pos or actual_pos[new_obj] >= consumer_pos:
+            raise AssertionError(f"Post-emit verifier: {label} arg {new_obj.name} does not precede consumer")
+        pid = node_to_id.get(orig_obj, -1)
+        if pid >= 0:
+            if pid not in orig_to_new:
+                raise AssertionError(f"Post-emit verifier: {label} arg {orig_obj.name} missing from provenance map")
+            expected_node = orig_to_new[pid]
+            if new_obj is not expected_node:
+                raise AssertionError(
+                    f"Post-emit verifier: {label} arg {orig_obj.name} provenance mismatch "
+                    f"(expected {expected_node.name}, got {new_obj.name})"
+                )
+    elif isinstance(orig_obj, (list, tuple)):
+        if type(orig_obj) is not type(new_obj) or len(orig_obj) != len(new_obj):
+            raise AssertionError(f"Post-emit verifier: {label} sequence arg structure changed")
+        for a, b in zip(orig_obj, new_obj):
+            _verify_node_args_match(a, b, node_to_id, orig_to_new, actual_pos, consumer_pos, label)
+    elif isinstance(orig_obj, dict):
+        if not isinstance(new_obj, dict) or set(orig_obj.keys()) != set(new_obj.keys()):
+            raise AssertionError(f"Post-emit verifier: {label} dict arg keys changed")
+        for k in orig_obj:
+            _verify_node_args_match(orig_obj[k], new_obj[k], node_to_id, orig_to_new, actual_pos, consumer_pos, label)
+    elif isinstance(orig_obj, float) and isinstance(new_obj, float) and math.isnan(orig_obj) and math.isnan(new_obj):
+        return
+    elif isinstance(orig_obj, torch.Tensor):
+        if orig_obj is not new_obj:
+            raise AssertionError(f"Post-emit verifier: {label} embedded tensor arg changed")
+    else:
+        if (isinstance(orig_obj, bool) != isinstance(new_obj, bool)) or orig_obj != new_obj:
+            raise AssertionError(f"Post-emit verifier: {label} literal arg changed ({orig_obj!r} -> {new_obj!r})")
 
 
 def _verify_emitted_graph(
     sg: _SemanticGraph,
     new_gm: fx.GraphModule,
-    emit_pos: Optional[Dict[int, int]] = None,
-    emitted_unit_of: Optional[Dict[int, Tuple[str, int]]] = None,
+    orig_to_new: Dict[int, fx.Node],
 ) -> None:
-    """Independent end-to-end semantic verifier comparing original `_SemanticGraph` vs emitted `new_gm`.
+    """Independent post-emit verifier recomputing actual execution positions directly from `new_gm`.
 
-    Verifies:
+    Never trusts emitter-reported positions or unit labels; checks:
       1. Every FX argument in `new_gm` is defined strictly before use.
-      2. Every observable effectful op in `sg.effectful_ids` (assertions, mutations, modules) is preserved.
-      3. Every `E_data ∪ E_ord` edge between distinct emitted units satisfies `emit_pos[u] < emit_pos[v]`.
-      4. Every emitted VLIW kernel satisfies GaudiRT hardware limits and has zero dead physical outputs.
+      2. Every emitted VLIW kernel satisfies GaudiRT hardware limits and has zero dead physical outputs.
+      3. Every observable effectful op in `sg.effectful_ids` exists in `new_gm` with identical op, target,
+         and argument provenance/literals.
+      4. Every unfused emitted node (including escaping views and `output`) preserves exact op, target,
+         and argument provenance/literals.
+      5. Every original `E_data` edge between distinct emitted nodes satisfies `actual_pos[u] < actual_pos[v]`.
+      6. Effect segment barriers are strictly respected: no emitted node shares a kernel across segments,
+         and `max_pos[s1] < min_pos[s2]` for all populated segments `s1 < s2`.
     """
     max_tensors, max_srfs, _max_stages = _get_codegen_limits()
-    seen: Set[fx.Node] = set()
-    for n in new_gm.graph.nodes:
+    actual_nodes = list(new_gm.graph.nodes)
+    actual_pos: Dict[fx.Node, int] = {}
+    for pos, n in enumerate(actual_nodes):
         for arg in _extract_nodes(n.args) + _extract_nodes(n.kwargs):
-            if arg not in seen:
+            if arg not in actual_pos:
                 raise AssertionError(f"Post-emit verifier: node {n.name} reads undefined {arg.name}")
-        seen.add(n)
+        actual_pos[n] = pos
         if n.op == "call_module" and str(n.target).startswith("_gaudi_codegen_"):
             runner = new_gm.get_submodule(str(n.target))
             k = runner._kernel
             if k is not None:
-                assert k.num_inputs + k.num_outputs <= max_tensors
-                assert k.num_srfs <= max_srfs
+                if k.num_inputs + k.num_outputs > max_tensors or k.num_srfs > max_srfs:
+                    raise AssertionError(f"Post-emit verifier: kernel {n.name} exceeds GaudiRT limits")
                 if k.num_outputs == 1:
-                    assert len(n.users) > 0, f"Post-emit verifier: dead single-output kernel {n.name}"
+                    if not n.users:
+                        raise AssertionError(f"Post-emit verifier: dead single-output kernel {n.name}")
                 else:
                     used_slots = {
-                        u.args[1] for u in n.users if u.target is operator.getitem and len(u.users) > 0
+                        u.args[1]
+                        for u in n.users
+                        if u.target is operator.getitem and len(u.args) >= 2 and u.users
                     }
-                    assert len(used_slots) == k.num_outputs, (
-                        f"Post-emit verifier: kernel {n.name} has {k.num_outputs} outputs, only {len(used_slots)} live"
-                    )
-
-    if emit_pos is not None and emitted_unit_of is not None:
-        for eid in sg.effectful_ids:
-            if eid not in emit_pos:
-                raise AssertionError(
-                    f"Post-emit verifier: effectful node {sg.nodes[eid].name} ({sg.nodes[eid].target}) was dropped"
-                )
-        for vid, vpos in emit_pos.items():
-            vu = emitted_unit_of[vid]
-            for pid in sg.all_preds[vid]:
-                if pid in emit_pos and emitted_unit_of[pid] != vu:
-                    if emit_pos[pid] >= vpos:
+                    if len(used_slots) != k.num_outputs:
                         raise AssertionError(
-                            f"Post-emit verifier: dependency {sg.nodes[pid].name} -> {sg.nodes[vid].name} "
-                            f"violated ({emit_pos[pid]} >= {vpos})"
+                            f"Post-emit verifier: kernel {n.name} has {k.num_outputs} outputs, only {len(used_slots)} live"
                         )
+
+    # Check every effectful node and every original output node is present and unaltered.
+    for eid in sg.effectful_ids:
+        if eid not in orig_to_new or orig_to_new[eid] not in actual_pos:
+            raise AssertionError(
+                f"Post-emit verifier: effectful node {sg.nodes[eid].name} ({sg.nodes[eid].target}) was dropped"
+            )
+    for vid, orig_n in enumerate(sg.nodes):
+        if orig_n.op == "output":
+            if vid not in orig_to_new or orig_to_new[vid] not in actual_pos:
+                raise AssertionError("Post-emit verifier: output node missing from emitted graph")
+
+    def _unit_node(nd: fx.Node) -> fx.Node:
+        if (
+            nd.target is operator.getitem
+            and nd.args
+            and isinstance(nd.args[0], fx.Node)
+            and nd.args[0].op == "call_module"
+            and str(nd.args[0].target).startswith("_gaudi_codegen_")
+        ):
+            return nd.args[0]
+        return nd
+
+    # Reject stray unmapped nodes (e.g. duplicated effectful ops injected by emitter);
+    # the only legitimate emitter-synthesized nodes are pure `float(sym)` SRF casts feeding a fused kernel.
+    mapped_nodes = set(orig_to_new.values())
+    mapped_units = {_unit_node(nd) for nd in mapped_nodes}
+    for n in actual_nodes:
+        if n in mapped_nodes or n in mapped_units:
+            continue
+        is_srf_cast = (
+            n.op == "call_function"
+            and n.target is float
+            and len(n.args) == 1
+            and not n.kwargs
+            and isinstance(n.args[0], fx.Node)
+            and n.args[0] in mapped_nodes
+            and bool(n.users)
+            and all(u in mapped_units and str(u.target).startswith("_gaudi_codegen_") for u in n.users)
+        )
+        if not is_srf_cast:
+            raise AssertionError(f"Post-emit verifier: unexpected unmapped node {n.name} in emitted graph")
+
+    # Verify unfused nodes (effectful, views, output, opaque) preserve op/target/args & literals.
+    seg_span: Dict[int, Tuple[int, int]] = {}
+    node_seg_owner: Dict[fx.Node, int] = {}
+    for vid, new_n in orig_to_new.items():
+        if new_n not in actual_pos:
+            raise AssertionError(f"Post-emit verifier: mapped node for {sg.nodes[vid].name} not in emitted graph")
+        vpos = actual_pos[new_n]
+        orig_n = sg.nodes[vid]
+        seg = sg.seg_ids[vid]
+        unit_n = _unit_node(new_n)
+        is_fused_kernel = unit_n.op == "call_module" and str(unit_n.target).startswith("_gaudi_codegen_") and vid in sg.specs
+        if seg >= 0 and orig_n.op != "output":
+            if unit_n in node_seg_owner and node_seg_owner[unit_n] != seg:
+                raise AssertionError(
+                    f"Post-emit verifier: emitted node {unit_n.name} fuses across segment barrier "
+                    f"({node_seg_owner[unit_n]} vs {seg})"
+                )
+            node_seg_owner[unit_n] = seg
+            upos = actual_pos[unit_n]
+            n_lo, n_hi = (upos, vpos) if upos <= vpos else (vpos, upos)
+            if seg in seg_span:
+                lo, hi = seg_span[seg]
+                seg_span[seg] = (min(lo, n_lo), max(hi, n_hi))
+            else:
+                seg_span[seg] = (n_lo, n_hi)
+        if not is_fused_kernel:
+            if new_n.op != orig_n.op or new_n.target != orig_n.target:
+                raise AssertionError(
+                    f"Post-emit verifier: unfused node {orig_n.name} changed ({orig_n.op}/{orig_n.target} -> {new_n.op}/{new_n.target})"
+                )
+            if orig_n.op not in ("placeholder", "get_attr"):
+                _verify_node_args_match(orig_n.args, new_n.args, sg.node_to_id, orig_to_new, actual_pos, vpos, orig_n.name)
+                _verify_node_args_match(orig_n.kwargs, new_n.kwargs, sg.node_to_id, orig_to_new, actual_pos, vpos, orig_n.name)
+
+    # Verify strict segment monotonicity across every populated segment boundary.
+    prev_hi = -1
+    for seg in sorted(seg_span.keys()):
+        lo, hi = seg_span[seg]
+        if lo <= prev_hi:
+            raise AssertionError(f"Post-emit verifier: segment {seg} (pos {lo}) crossed prior barrier (pos {prev_hi})")
+        prev_hi = hi
+
+    # Verify every original E_data edge between distinct execution units holds in actual_pos.
+    for vid, new_v in orig_to_new.items():
+        uv = _unit_node(new_v)
+        vpos = actual_pos[uv]
+        for pid in sg.data_preds[vid]:
+            new_p = orig_to_new.get(pid)
+            if new_p is not None:
+                up = _unit_node(new_p)
+                if up is not uv and actual_pos[up] >= vpos:
+                    raise AssertionError(
+                        f"Post-emit verifier: E_data edge {sg.nodes[pid].name} -> {sg.nodes[vid].name} violated"
+                    )
 
 
 def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[fx.GraphModule, int, int, int]:
@@ -2531,6 +2537,7 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[fx.GraphModule, in
 
         lowered[cl.cid] = _LoweredCluster(
             cid=cl.cid,
+            seg_id=cl.seg_id,
             kernel=kernel,
             in_ids=in_ids,
             srf_ids=srf_ids,
@@ -2548,7 +2555,7 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[fx.GraphModule, in
     if not lowered:
         return (gm, 0, 0, 0)
 
-    new_gm = _emit_execution_graph(sg, lowered)
+    new_gm, _orig_to_new = _emit_execution_graph(sg, lowered)
     return (new_gm, fused_kernels, nodes_fused, est_logical_bytes)
 
 

@@ -25,6 +25,15 @@ def _need_device() -> torch.device:
     return torch.device(f"gaudi:{idx}")
 
 
+def _target_devices() -> list[object]:
+    """Return `['cpu']` on host-only builds, or `['cpu', gaudi:N]` when device support is built."""
+    if not torch_gaudirt.has_device_support():
+        return ["cpu"]
+    idx = _dev_idx()
+    torch.gaudi.set_device(idx)
+    return ["cpu", torch.device(f"gaudi:{idx}")]
+
+
 def _randn(shape, dtype, dev: torch.device) -> torch.Tensor:
     return torch.randn(shape, dtype=dtype).to(dev)
 
@@ -440,8 +449,6 @@ def test_compiled_fusion_silicon_speedup_abba():
 
 def test_detach_preserves_metadata_isolation():
     """Verify compiled detach()/alias() never aliases metadata on escaping or mutated wrappers."""
-    dev = _need_device()
-
     def escaped_detach(x):
         return x.detach()
 
@@ -453,7 +460,7 @@ def test_detach_preserves_metadata_isolation():
     def pure_detach_compute(x):
         return x.detach() + 1.0
 
-    for target_dev in ("cpu", dev):
+    for target_dev in _target_devices():
         torch._dynamo.reset()
         c_esc = torch.compile(escaped_detach, backend="gaudi", fullgraph=True)
         x = torch.arange(6, dtype=torch.float32).reshape(2, 3).to(target_dev)
@@ -471,16 +478,15 @@ def test_detach_preserves_metadata_isolation():
         assert tuple(y2.shape) == (3, 2)
 
     # Non-escaping pure consumer still folds detach and produces exact output.
-    torch._dynamo.reset()
-    c_pure = torch.compile(pure_detach_compute, backend="gaudi", fullgraph=True)
-    xp = torch.arange(6, dtype=torch.float32).reshape(2, 3).to(dev)
-    torch.testing.assert_close(c_pure(xp).cpu(), xp.cpu() + 1.0)
+    for target_dev in _target_devices():
+        torch._dynamo.reset()
+        c_pure = torch.compile(pure_detach_compute, backend="gaudi", fullgraph=True)
+        xp = torch.arange(6, dtype=torch.float32).reshape(2, 3).to(target_dev)
+        torch.testing.assert_close(c_pure(xp).cpu(), xp.cpu() + 1.0)
 
 
 def test_clone_followed_by_inplace_operator_preserves_input():
     """Regression: `y = x.clone(); y += 2; return y - x` must NOT fold clone or mutate x."""
-    dev = _need_device()
-
     def fn_iadd(x):
         y = x.clone()
         y += 2.0
@@ -497,7 +503,7 @@ def test_clone_followed_by_inplace_operator_preserves_input():
         y[0] = 99.0
         return y - x
 
-    for target_dev in ("cpu", dev):
+    for target_dev in _target_devices():
         for fn, expected in (
             (fn_iadd, torch.tensor([2.0, 2.0, 2.0, 2.0])),
             (fn_imul_isub, torch.tensor([1.0, 3.0, 5.0, 7.0])),
@@ -514,8 +520,6 @@ def test_clone_followed_by_inplace_operator_preserves_input():
 
 def test_positional_copy_inplace_and_ieee754_signed_zero():
     """Regressions for positional copy/inplace args and IEEE-754 signed-zero preservation."""
-    dev = _need_device()
-
     def fn_pos_to_copy(x):
         y = x.to(x.dtype, False, True)
         y += 1.0
@@ -534,7 +538,7 @@ def test_positional_copy_inplace_and_ieee754_signed_zero():
     def fn_neg_zero_add(x):
         return 1.0 / (x + 0.0)
 
-    for target_dev in ("cpu", dev):
+    for target_dev in _target_devices():
         # 1. Positional `to(dtype, False, True)` forces fresh copy
         torch._dynamo.reset()
         c_to = torch.compile(fn_pos_to_copy, backend="gaudi", fullgraph=True)
@@ -563,8 +567,6 @@ def test_positional_copy_inplace_and_ieee754_signed_zero():
 
 def test_sound_by_default_alias_properties_and_indexing():
     """Verify getattr properties (.T, .real), getitem, and split preserve clone() isolation."""
-    dev = _need_device()
-
     def fn_prop_T(x):
         y = x.clone()
         y.T.add_(2.0)
@@ -581,7 +583,7 @@ def test_sound_by_default_alias_properties_and_indexing():
         parts[0].add_(3.0)
         return y - x
 
-    for target_dev in ("cpu", dev):
+    for target_dev in _target_devices():
         for fn, shape in (
             (fn_prop_T, (4, 3) if target_dev == "cpu" else (1, 6)),
             (fn_getitem, (4, 3)),
@@ -611,31 +613,25 @@ def test_sound_by_default_alias_properties_and_indexing():
 
 def test_overlapping_inputs_aten_split_and_reshape_as():
     """Regressions for overlapping input storage, aten.split.Tensor, reshape_as, and returned views."""
-    dev = _need_device()
-
-    # 1. Overlapping inputs `f(x, x[:, 1:])` on CPU and `f(x, x[1:])` on Gaudi2
+    # 1. Overlapping inputs `f(x, x[:, 1:])` on CPU (and `f(x, x[1:])` on Gaudi2 when built)
     def fn_overlap(x, z):
         y = x.clone()
         z.add_(10.0)
         return y * 2.0
 
-    torch._dynamo.reset()
-    c_ov_cpu = torch.compile(fn_overlap, backend="gaudi", fullgraph=True)
-    x_cpu = torch.arange(6.0).reshape(2, 3)
-    x_cpu_ref = x_cpu.clone()
-    ref_cpu = fn_overlap(x_cpu_ref, x_cpu_ref[:, 1:])
-    got_cpu = c_ov_cpu(x_cpu, x_cpu[:, 1:])
-    torch.testing.assert_close(got_cpu, ref_cpu)
-    torch.testing.assert_close(x_cpu, x_cpu_ref)
-
-    torch._dynamo.reset()
-    c_ov_dev = torch.compile(fn_overlap, backend="gaudi", fullgraph=True)
-    x_dev = torch.arange(6.0).reshape(2, 3).to(dev)
-    x_dev_ref = x_dev.clone()
-    ref_dev = fn_overlap(x_dev_ref, x_dev_ref[1:])
-    got_dev = c_ov_dev(x_dev, x_dev[1:])
-    torch.testing.assert_close(got_dev.cpu(), ref_dev.cpu())
-    torch.testing.assert_close(x_dev.cpu(), x_dev_ref.cpu())
+    for target_dev in _target_devices():
+        torch._dynamo.reset()
+        c_ov = torch.compile(fn_overlap, backend="gaudi", fullgraph=True)
+        x_t = torch.arange(6.0).reshape(2, 3).to(target_dev)
+        x_ref = x_t.clone()
+        if target_dev == "cpu":
+            ref_o = fn_overlap(x_ref, x_ref[:, 1:])
+            got_o = c_ov(x_t, x_t[:, 1:])
+        else:
+            ref_o = fn_overlap(x_ref, x_ref[1:])
+            got_o = c_ov(x_t, x_t[1:])
+        torch.testing.assert_close(got_o.cpu(), ref_o.cpu())
+        torch.testing.assert_close(x_t.cpu(), x_ref.cpu())
 
     # 2. Direct `torch.ops.aten.split.Tensor` + `reshape_as` + returned view alias preservation
     def fn_aten_split(x):
@@ -652,7 +648,7 @@ def test_overlapping_inputs_aten_split_and_reshape_as():
     def fn_return_view(x):
         return x.view(-1)
 
-    for target_dev in ("cpu", dev):
+    for target_dev in _target_devices():
         torch._dynamo.reset()
         c_sp = torch.compile(fn_aten_split, backend="gaudi", fullgraph=True)
         x0 = torch.arange(12.0).reshape(4, 3)
@@ -1046,19 +1042,22 @@ def test_escaping_split_half_views_zero_fallback():
 
 
 def test_residual_mutable_op_ordering_preserved_in_emitted_graph():
-    """Verify unified `E_data U E_ord` DAG preserves `copy_` before cluster on residual mutable ops."""
+    """Verify monotonic effect segment barriers isolate `copy_` while fusing pure segments on each side."""
     dev = _need_device()
     import torch.fx as fx
     import torch_gaudirt.compile as compile_mod
 
+    # Segment 0 (pure): (-x) * 2  |  Segment 1 (barrier): z.copy_(w)  |  Segment 2 (pure): (a + z) * 3
     g = fx.Graph()
     x_n = g.placeholder("x")
     z_n = g.placeholder("z")
     w_n = g.placeholder("w")
-    a_n = g.call_function(torch.ops.aten.neg.default, args=(x_n,))
-    c_n = g.call_function(torch.ops.aten.copy_.default, args=(z_n, w_n))
-    out_n = g.call_function(torch.ops.aten.add.Tensor, args=(a_n, z_n))
-    g.output(out_n)
+    a0 = g.call_function(torch.ops.aten.neg.default, args=(x_n,))
+    a1 = g.call_function(torch.ops.aten.mul.Scalar, args=(a0, 2.0))
+    _c_n = g.call_function(torch.ops.aten.copy_.default, args=(z_n, w_n))
+    o0 = g.call_function(torch.ops.aten.add.Tensor, args=(a1, z_n))
+    o1 = g.call_function(torch.ops.aten.mul.Scalar, args=(o0, 3.0))
+    g.output(o1)
     gm = fx.GraphModule(torch.nn.Module(), g)
 
     x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32, device=dev)
@@ -1068,17 +1067,15 @@ def test_residual_mutable_op_ordering_preserved_in_emitted_graph():
     compile_mod.reset_compile_stats()
     new_gm = compile_mod._gaudi_fw_compiler(gm, [x, z, w])
     st = compile_mod.get_compile_stats()
-    assert st["fused_kernels"] == 1 and st["graph_fallbacks"] == 0
+    assert st["fused_kernels"] == 2 and st["graph_fallbacks"] == 0
 
-    # Verify `copy_` strictly precedes `_gaudi_codegen_0` in emitted FX order!
     emitted_nodes = list(new_gm.graph.nodes)
     copy_pos = next(i for i, n in enumerate(emitted_nodes) if n.target is torch.ops.aten.copy_.default)
-    fused_pos = next(i for i, n in enumerate(emitted_nodes) if n.op == "call_module")
-    assert copy_pos < fused_pos, f"copy_ (pos={copy_pos}) must precede fused kernel (pos={fused_pos})"
+    fused_positions = [i for i, n in enumerate(emitted_nodes) if n.op == "call_module"]
+    assert len(fused_positions) == 2 and fused_positions[0] < copy_pos < fused_positions[1]
 
-    # Verify numerical execution on real Gaudi2: `-x + w`, NOT `-x + 0`!
     got = new_gm(x, z, w).cpu()
-    torch.testing.assert_close(got, (-x.cpu()) + w.cpu())
+    torch.testing.assert_close(got, ((-x.cpu()) * 2.0 + w.cpu()) * 3.0)
     torch.testing.assert_close(z.cpu(), w.cpu())
 
 
@@ -1128,17 +1125,12 @@ def test_repeated_diamond_dag_merges_subquadratic():
     assert ratio < 9.0, f"expected sub-quadratic (~4-5x) scaling, got {ratio:.2f}x"
 
 
-def test_impure_assert_async_preserved_under_fusion():
-    """Audit P0: impure ops (`torch._assert_async`) MUST be preserved even when their result is unused."""
-    dev = _need_device()
-    import torch_gaudirt.compile as compile_mod
-    from torch._dynamo.backends.common import aot_autograd
-
+def test_impure_assert_async_cpu_runtime():
+    """Pure-host CPU runtime contract: `torch._assert_async` raises RuntimeError on false condition."""
     def checked(x: torch.Tensor) -> torch.Tensor:
         torch._assert_async((x > 0).all(), "values must be positive")
         return (-x) * 2.0
 
-    # 1. CPU runtime execution: positive succeeds, negative raises RuntimeError.
     torch._dynamo.reset()
     cfn_cpu = torch.compile(checked, backend="gaudi", fullgraph=True)
     torch.testing.assert_close(
@@ -1148,7 +1140,18 @@ def test_impure_assert_async_preserved_under_fusion():
     with pytest.raises(RuntimeError, match="values must be positive"):
         cfn_cpu(torch.tensor([1.0, -2.0, 3.0], dtype=torch.float32))
 
-    # 2. Gaudi2 compilation with VLIW fusion: verify `(-x) * 2.0` fuses AND `_assert_async` survives in emitted graph!
+
+def test_impure_assert_async_preserved_in_gaudi_emitted_graph():
+    """Verify `_assert_async` survives in the Gaudi2 emitted graph alongside VLIW fusion;
+    also explicitly record that ATen `aten::_assert_async.msg` is not yet implemented on `gaudi`."""
+    dev = _need_device()
+    import torch_gaudirt.compile as compile_mod
+    from torch._dynamo.backends.common import aot_autograd
+
+    def checked(x: torch.Tensor) -> torch.Tensor:
+        torch._assert_async((x > 0).all(), "values must be positive")
+        return (-x) * 2.0
+
     emitted_graphs = []
 
     def spy_fw(gm, ex):
@@ -1160,11 +1163,8 @@ def test_impure_assert_async_preserved_under_fusion():
     compile_mod.reset_compile_stats()
     cfn_dev = torch.compile(checked, backend=aot_autograd(fw_compiler=spy_fw), fullgraph=True)
     x_dev = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32, device=dev)
-    try:
+    with pytest.raises(NotImplementedError):
         cfn_dev(x_dev)
-    except NotImplementedError:
-        # `aten::_assert_async.msg` has no PrivateUse1 kernel; reaching it proves it was NOT eliminated!
-        pass
     assert len(emitted_graphs) == 1
     emitted_targets = [n.target for n in emitted_graphs[0].graph.nodes if n.op == "call_function"]
     assert any("_assert_async" in str(t) for t in emitted_targets), (
@@ -1174,40 +1174,56 @@ def test_impure_assert_async_preserved_under_fusion():
     assert st["fused_kernels"] >= 1 and st["graph_fallbacks"] == 0
 
 
-def test_aliased_view_mutable_op_ordering_preserved():
-    """Audit P1: `z.view_as(z).copy_(w)` shares storage with `z` and MUST precede fused `(-x) + z`."""
+def test_aliased_view_and_list_view_mutations_isolated_by_segment_barrier():
+    """Verify segment barriers isolate `view_as`, `split`, and `unbind` aliased writes with zero alias guessing."""
     dev = _need_device()
+    import operator
     import torch.fx as fx
     import torch_gaudirt.compile as compile_mod
 
-    g = fx.Graph()
-    x_n = g.placeholder("x")
-    z_n = g.placeholder("z")
-    w_n = g.placeholder("w")
-    a_n = g.call_function(torch.ops.aten.neg.default, args=(x_n,))
-    v_n = g.call_function(torch.ops.aten.view_as.default, args=(z_n, z_n))
-    _c_n = g.call_function(torch.ops.aten.copy_.default, args=(v_n, w_n))
-    out_n = g.call_function(torch.ops.aten.add.Tensor, args=(a_n, z_n))
-    g.output(out_n)
-    gm = fx.GraphModule(torch.nn.Module(), g)
+    for mode in ("view_as", "split", "unbind"):
+        g = fx.Graph()
+        x_n = g.placeholder("x")
+        z_n = g.placeholder("z")
+        w_n = g.placeholder("w")
+        a0 = g.call_function(torch.ops.aten.neg.default, args=(x_n,))
+        a1 = g.call_function(torch.ops.aten.add.Scalar, args=(a0, 1.0))
+        if mode == "view_as":
+            v_n = g.call_function(torch.ops.aten.view_as.default, args=(z_n, z_n))
+            w_val = torch.tensor([[10.0, 20.0], [30.0, 40.0]], dtype=torch.float32, device=dev)
+        elif mode == "split":
+            parts = g.call_function(torch.ops.aten.split.Tensor, args=(z_n, 1, 0))
+            v_n = g.call_function(operator.getitem, args=(parts, 0))
+            w_val = torch.tensor([[10.0, 20.0]], dtype=torch.float32, device=dev)
+        else:
+            parts = g.call_function(torch.ops.aten.unbind.int, args=(z_n, 0))
+            v_n = g.call_function(operator.getitem, args=(parts, 0))
+            w_val = torch.tensor([10.0, 20.0], dtype=torch.float32, device=dev)
+        _c_n = g.call_function(torch.ops.aten.copy_.default, args=(v_n, w_n))
+        o0 = g.call_function(torch.ops.aten.add.Tensor, args=(a1, z_n))
+        o1 = g.call_function(torch.ops.aten.mul.Scalar, args=(o0, 2.0))
+        g.output(o1)
+        gm = fx.GraphModule(torch.nn.Module(), g)
 
-    x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32, device=dev)
-    z = torch.zeros((2, 2), dtype=torch.float32, device=dev)
-    w = torch.tensor([[10.0, 20.0], [30.0, 40.0]], dtype=torch.float32, device=dev)
+        x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32, device=dev)
+        z = torch.zeros((2, 2), dtype=torch.float32, device=dev)
+        compile_mod.reset_compile_stats()
+        new_gm = compile_mod._gaudi_fw_compiler(gm, [x, z, w_val])
+        st = compile_mod.get_compile_stats()
+        assert st["fused_kernels"] == 2 and st["graph_fallbacks"] == 0, f"mode={mode}: {st}"
 
-    compile_mod.reset_compile_stats()
-    new_gm = compile_mod._gaudi_fw_compiler(gm, [x, z, w])
-    st = compile_mod.get_compile_stats()
-    assert st["fused_kernels"] == 1 and st["graph_fallbacks"] == 0
+        emitted = list(new_gm.graph.nodes)
+        copy_pos = next(i for i, n in enumerate(emitted) if n.target is torch.ops.aten.copy_.default)
+        fused_pos = [i for i, n in enumerate(emitted) if n.op == "call_module"]
+        assert fused_pos[0] < copy_pos < fused_pos[1], f"mode={mode}: fused={fused_pos} copy={copy_pos}"
 
-    emitted_nodes = list(new_gm.graph.nodes)
-    copy_pos = next(i for i, n in enumerate(emitted_nodes) if n.target is torch.ops.aten.copy_.default)
-    fused_pos = next(i for i, n in enumerate(emitted_nodes) if n.op == "call_module")
-    assert copy_pos < fused_pos, f"aliased copy_ (pos={copy_pos}) must precede fused kernel (pos={fused_pos})"
-
-    got = new_gm(x, z, w).cpu()
-    torch.testing.assert_close(got, (-x.cpu()) + w.cpu())
-    torch.testing.assert_close(z.cpu(), w.cpu())
+        got = new_gm(x, z, w_val).cpu()
+        z_exp = torch.zeros((2, 2), dtype=torch.float32)
+        if mode == "view_as":
+            z_exp.copy_(w_val.cpu())
+        else:
+            z_exp[0].copy_(w_val.cpu().reshape(2))
+        torch.testing.assert_close(got, (((-x.cpu()) + 1.0) + z_exp) * 2.0)
 
 
 def test_high_fanout_shared_upstream_merges_linear():
@@ -1271,10 +1287,284 @@ def test_high_fanout_shared_upstream_merges_linear():
     assert ratio < 9.0, f"expected linear (~4-5x) scaling, got {ratio:.2f}x"
 
 
+def test_consecutive_writes_linear_zero_ordering_edges():
+    """R2: 1,024 consecutive writes on the same tensor build O(N) edges (not 523,776 pairwise edges)."""
+    import gc
+    import torch.fx as fx
+    import torch_gaudirt.compile as compile_mod
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    def bench_writes(n_writes: int) -> tuple[float, int]:
+        g = fx.Graph()
+        z = g.placeholder("z")
+        w = g.placeholder("w")
+        with FakeTensorMode():
+            fx_t = torch.empty((16, 64), dtype=torch.bfloat16, device="gaudi:0")
+        z.meta["val"] = fx_t
+        w.meta["val"] = fx_t
+        for _ in range(n_writes):
+            c = g.call_function(torch.ops.aten.copy_.default, args=(z, w))
+            c.meta["val"] = fx_t
+        g.output(z)
+        gm = fx.GraphModule(torch.nn.Module(), g)
+
+        best = 1e9
+        edge_count = 0
+        for _ in range(3):
+            gc.collect()
+            t0 = time.perf_counter()
+            sg = compile_mod._build_semantic_graph(gm)
+            best = min(best, (time.perf_counter() - t0) * 1e3)
+            edge_count = sum(len(ps) for ps in sg.data_preds)
+        return best, edge_count
+
+    _ = bench_writes(32)
+    t256, e256 = bench_writes(256)
+    t1024, e1024 = bench_writes(1024)
+    ratio = t1024 / max(t256, 1e-3)
+    print(f"[Consecutive Writes] N=256 ({e256} edges): {t256:.2f}ms, N=1024 ({e1024} edges): {t1024:.2f}ms, ratio={ratio:.2f}x")
+    assert e1024 == 2 * 1024 + 1, f"expected strictly linear 2N+1 data edges, got {e1024}"
+    assert t1024 < 60.0 and ratio < 9.0
 
 
+def test_independent_verifier_catches_all_five_injected_faults():
+    """R3 fault injection: independent post-emit verifier must reject all 5 injected corruptions."""
+    import operator
+    import types
+    import torch.fx as fx
+    import torch_gaudirt.compile as compile_mod
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    def make_sample():
+        g = fx.Graph()
+        x = g.placeholder("x")
+        cond = g.placeholder("cond")
+        with FakeTensorMode():
+            fx_t = torch.empty((4, 8), dtype=torch.float32, device="gaudi:0")
+            fx_h = torch.empty((4, 4), dtype=torch.float32, device="gaudi:0")
+            fx_c = torch.empty((), dtype=torch.bool, device="cpu")
+        x.meta["val"] = fx_t
+        cond.meta["val"] = fx_c
+        sp = g.call_function(torch.ops.aten.split.Tensor, args=(x, 4, -1))
+        a = g.call_function(operator.getitem, args=(sp, 0))
+        b = g.call_function(operator.getitem, args=(sp, 1))
+        a.meta["val"] = fx_h
+        b.meta["val"] = fx_h
+        p0 = g.call_function(torch.ops.aten.mul.Tensor, args=(a, b))
+        p0.meta["val"] = fx_h
+        aa = g.call_function(torch.ops.aten._assert_async.msg, args=(cond, "ok"))
+        p1 = g.call_function(torch.ops.aten.add.Scalar, args=(p0, 1.0))
+        p2 = g.call_function(torch.ops.aten.mul.Scalar, args=(p1, 2.0))
+        p1.meta["val"] = fx_h
+        p2.meta["val"] = fx_h
+        g.output((p2, a))
+        gm = fx.GraphModule(torch.nn.Module(), g)
+        sg = compile_mod._build_semantic_graph(gm)
+        _part, active = compile_mod._plan_partitions(sg)
+
+        lowered = {}
+        for cl in active.values():
+            ext_out = sorted(cl.ext_out_user_counts.keys())
+            is_prof, real_ops, _ = compile_mod._evaluate_cluster_profitability(sg, sorted(cl.members), set(ext_out))
+            if not is_prof:
+                continue
+            fk = types.SimpleNamespace(num_inputs=len(cl.ext_in_counts), num_outputs=len(ext_out), num_srfs=0)
+            in_ids = [pid for pid, _ in cl.ext_in_counts.keys()]
+            lowered[cl.cid] = compile_mod._LoweredCluster(
+                cid=cl.cid,
+                seg_id=cl.seg_id,
+                kernel=fk,
+                in_ids=in_ids,
+                srf_ids=[],
+                out_ids=ext_out,
+                member_set=cl.member_set,
+                covered_ids=set(),
+                first_topo=min(cl.members),
+                real_ops=real_ops,
+            )
+        new_gm, orig_to_new = compile_mod._emit_execution_graph(sg, lowered)
+        return sg, new_gm, orig_to_new
+
+    # Sanity: clean emitted graph passes.
+    sg, new_gm, o2n = make_sample()
+    compile_mod._verify_emitted_graph(sg, new_gm, o2n)
+
+    # Fault 1: delete `_assert_async`
+    sg, new_gm, o2n = make_sample()
+    aa_node = next(n for n in new_gm.graph.nodes if n.target is torch.ops.aten._assert_async.msg)
+    new_gm.graph.erase_node(aa_node)
+    with pytest.raises(AssertionError, match="dropped"):
+        compile_mod._verify_emitted_graph(sg, new_gm, o2n)
+
+    # Fault 2: swap `_assert_async` after segment-2 kernel (crosses barrier)
+    sg, new_gm, o2n = make_sample()
+    aa_node = next(n for n in new_gm.graph.nodes if n.target is torch.ops.aten._assert_async.msg)
+    k_nodes = [n for n in new_gm.graph.nodes if n.op == "call_module"]
+    k_nodes[-1].append(aa_node)
+    with pytest.raises(AssertionError, match="crossed prior barrier"):
+        compile_mod._verify_emitted_graph(sg, new_gm, o2n)
+
+    # Fault 3: drop a live output from `output` node (replace `(p2, a)` with `(p2, p2)` -> provenance mismatch)
+    sg, new_gm, o2n = make_sample()
+    out_n = next(n for n in new_gm.graph.nodes if n.op == "output")
+    p2_n, _a_n = out_n.args[0]
+    out_n.args = ((p2_n, p2_n),)
+    with pytest.raises(AssertionError, match="provenance mismatch"):
+        compile_mod._verify_emitted_graph(sg, new_gm, o2n)
+
+    # Fault 4: add an unused dummy output slot to a kernel
+    sg, new_gm, o2n = make_sample()
+    k0 = next(n for n in new_gm.graph.nodes if n.op == "call_module")
+    new_gm.get_submodule(str(k0.target))._kernel.num_outputs = 2
+    with pytest.raises(AssertionError, match="only .* live"):
+        compile_mod._verify_emitted_graph(sg, new_gm, o2n)
+
+    # Fault 5: alter escaping view source (`getitem(split, 0)` -> `getitem(split, 1)`)
+    sg, new_gm, o2n = make_sample()
+    gi_n = next(n for n in new_gm.graph.nodes if n.target is operator.getitem)
+    gi_n.args = (gi_n.args[0], 1)
+    with pytest.raises(AssertionError, match="literal arg changed"):
+        compile_mod._verify_emitted_graph(sg, new_gm, o2n)
 
 
+def test_rng_upstream_aot_autograd_contract():
+    """Document upstream PyTorch `aot_autograd` RNG dead-op elimination: Gaudi matches AOTAutograd identically."""
+    from torch._dynamo.backends.common import aot_autograd
+
+    def fn(x):
+        _unused = torch.rand(4)
+        return x + 1.0
+
+    x = torch.zeros(4)
+    torch._dynamo.reset()
+    torch.manual_seed(123)
+    c_aot = torch.compile(fn, backend=aot_autograd(fw_compiler=lambda gm, ex: gm))
+    c_aot(x)
+    r_aot = torch.rand(1).item()
+
+    torch._dynamo.reset()
+    torch.manual_seed(123)
+    c_gaudi = torch.compile(fn, backend="gaudi")
+    c_gaudi(x)
+    r_gaudi = torch.rand(1).item()
+
+    assert r_gaudi == r_aot, f"Gaudi must match upstream AOTAutograd RNG contract: {r_gaudi} vs {r_aot}"
 
 
+def test_randomized_dag_property_differential():
+    """R3 property test: 150 randomized DAGs (broadcasts, square [N,N]+[N], reductions, softmax,
+    chunk views, multi-outputs) verified against both eager execution and `_verify_cluster_exact` oracle."""
+    dev = _need_device()
+    import random
+    import torch_gaudirt.compile as compile_mod
+    from torch._dynamo.backends.common import aot_autograd
 
+    rng = random.Random(20261216)
+
+    def build_random_fn(seed: int):
+        r = random.Random(seed)
+        shape_mode = r.choice(["rect", "square"])
+        n_steps = r.randint(3, 10)
+        ops = []
+        # Pool entries: (idx, kind) where kind in {"2d", "row_keep", "row_nokeep", "col"}
+        for s in range(n_steps):
+            choice = r.choice(["unary", "bin_2d", "bin_bcast", "reduce_sum", "softmax", "split_use"])
+            ops.append((choice, r.randint(0, 100), r.randint(0, 100), r.choice([True, False]), r.uniform(-2.0, 2.0)))
+        n_outs = r.randint(1, 3)
+
+        def fn(x, b_col, b_row, gu):
+            vals_2d = [x]
+            vals_row_k = [b_row]
+            vals_col = [b_col]
+            all_outs = [x]
+            for kind, i0, i1, flag, sc in ops:
+                a = vals_2d[i0 % len(vals_2d)]
+                if kind == "unary":
+                    u = [lambda t: -t, lambda t: F.relu(t), lambda t: F.silu(t), lambda t: torch.sigmoid(t)][i1 % 4]
+                    v = u(a)
+                    vals_2d.append(v)
+                    all_outs.append(v)
+                elif kind == "bin_2d":
+                    b = vals_2d[i1 % len(vals_2d)]
+                    v = (a + b) if flag else (a - b * 0.5)
+                    vals_2d.append(v)
+                    all_outs.append(v)
+                elif kind == "bin_bcast":
+                    b = vals_col[i1 % len(vals_col)] if flag else vals_row_k[i1 % len(vals_row_k)]
+                    v = (a + b) * 0.5 + sc * 0.1
+                    vals_2d.append(v)
+                    all_outs.append(v)
+                elif kind == "reduce_sum":
+                    rs = a.sum(dim=-1, keepdim=flag) * 0.125
+                    all_outs.append(rs)
+                    if flag:
+                        vals_row_k.append(rs)
+                    elif shape_mode == "square":
+                        # Square [N, N] + [N] (`keepdim=False`) broadcasts along rows (ColVec)!
+                        v_sq = a + rs
+                        vals_2d.append(v_sq)
+                        all_outs.append(v_sq)
+                elif kind == "softmax":
+                    sm = F.softmax(a, dim=-1)
+                    vals_2d.append(sm)
+                    all_outs.append(sm)
+                elif kind == "split_use":
+                    h0, h1 = gu.chunk(2, dim=-1)
+                    v = h0 * h1 + a * 0.25
+                    vals_2d.append(v)
+                    all_outs.append(v)
+                    if flag:
+                        # Escaping split view alongside fused consumer!
+                        all_outs.append(h0)
+            chosen = tuple(all_outs[-(k % len(all_outs) + 1)] for k in range(n_outs))
+            return chosen[0] if len(chosen) == 1 else chosen
+
+        return fn, shape_mode
+
+    def oracle_fw(gm, ex):
+        sg = compile_mod._build_semantic_graph(gm)
+        _part, active = compile_mod._plan_partitions(sg)
+        for cl in active.values():
+            if not cl.valid:
+                continue
+            facts = compile_mod._verify_cluster_exact(sg, cl.member_set, cl.anchor_shape)
+            assert facts is not None
+            assert cl.max_stage == facts.max_stage
+            assert cl.node_stage == facts.node_stage
+            assert set(cl.ext_in_counts.keys()) == set(facts.ext_in_keys)
+            assert set(cl.ext_out_user_counts.keys()) == set(facts.ext_outs)
+            assert cl.max_in_topo == facts.max_in_topo
+            assert cl.min_out_topo == facts.min_out_topo
+        return compile_mod._gaudi_fw_compiler(gm, ex)
+
+    # Pre-allocate reusable input tensors for both rectangular and square shapes.
+    inputs_map = {}
+    for mode, (R, C) in [("rect", (6, 8)), ("square", (8, 8))]:
+        inputs_map[mode] = (
+            (_randn((R, C), torch.float32, dev) * 0.5),
+            (_randn((C,), torch.float32, dev) * 0.5),
+            (_randn((R, 1), torch.float32, dev) * 0.5),
+            (_randn((R, 2 * C), torch.float32, dev) * 0.5),
+        )
+
+    total_fused = 0
+    for trial in range(150):
+        fn, mode = build_random_fn(rng.randint(0, 10_000_000))
+        args = inputs_map[mode]
+        ref = fn(*args)
+        torch._dynamo.reset()
+        compile_mod.reset_compile_stats()
+        cfn = torch.compile(fn, backend=aot_autograd(fw_compiler=oracle_fw), fullgraph=True)
+        got = cfn(*args)
+        st = compile_mod.get_compile_stats()
+        assert st["graph_fallbacks"] == 0, f"trial {trial} graph fallback: {st}"
+        assert st["vliw_compile_fallbacks"] == 0, f"trial {trial} vliw fallback: {st}"
+        total_fused += st["fused_kernels"]
+        if isinstance(ref, tuple):
+            assert isinstance(got, tuple) and len(got) == len(ref)
+            for g_t, r_t in zip(got, ref):
+                torch.testing.assert_close(g_t.cpu(), r_t.cpu(), atol=5e-3, rtol=5e-3)
+        else:
+            torch.testing.assert_close(got.cpu(), ref.cpu(), atol=5e-3, rtol=5e-3)
+    assert total_fused > 0, "expected randomized DAG suite to exercise actual VLIW kernel fusion"
+    print(f"[Randomized DAG Differential] 150 trials passed, total_fused_kernels={total_fused}")
