@@ -2,9 +2,13 @@
 """Formal `torch.compile(backend="gaudi")` AOTAutograd-to-VLIW compiler backend.
 
 First-principles 4-stage domain compiler architecture:
-  1. PyTorch `aot_autograd` (Functionalization) owns ALL Python semantics:
-     in-place mutations, view/alias tracking, overlapping inputs, `out=` writes,
-     and copy-back epilogues, producing a canonical functional ATen FX graph.
+  1. PyTorch `aot_autograd` (`keep_inference_input_mutations=True`) owns ALL
+     Python semantics: in-place mutations, view/alias tracking, overlapping
+     inputs, `out=` writes, and copy-back epilogues, producing a canonical
+     functional ATen FX graph. Any `auto_functionalized*` higher-order custom
+     ops are reinplaced back to in-place calls via PyTorch's official
+     `reinplace_inplaceable_ops` + `decompose_auto_functionalized` passes so
+     large mutated buffers (e.g. multi-GB KV cache pools) are never cloned.
      (Note on RNG: upstream `aot_autograd` eliminates unused random ops before
      invoking `_gaudi_fw_compiler`; workloads requiring exact eager-identical
      RNG counter advancement for dead random calls must use an execution path
@@ -2563,26 +2567,105 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[fx.GraphModule, in
 # Formal PyTorch Dynamo Backend Registration (`torch.compile(backend="gaudi")`)
 # ---------------------------------------------------------------------------
 
+def _auto_functionalized_targets() -> Tuple[Any, ...]:
+    hop = getattr(torch.ops, "higher_order", None)
+    if hop is None:
+        return ()
+    return tuple(
+        t for t in (getattr(hop, "auto_functionalized", None), getattr(hop, "auto_functionalized_v2", None))
+        if t is not None
+    )
+
+
+def _clone_graph_module_shallow(gm: fx.GraphModule) -> fx.GraphModule:
+    """Clone `gm`'s FX graph and per-node metadata while sharing tensor parameters/buffers."""
+    new_graph = fx.Graph()
+    val_map: Dict[fx.Node, fx.Node] = {}
+    for n in gm.graph.nodes:
+        nn = new_graph.node_copy(n, lambda x: val_map[x])
+        nn.meta = dict(n.meta)
+        val_map[n] = nn
+    return fx.GraphModule(gm, new_graph)
+
+
+def _reinplace_auto_functionalized(gm: fx.GraphModule, af_targets: Tuple[Any, ...]) -> None:
+    """Reinplace PyTorch `auto_functionalized*` higher-order ops on a candidate `GraphModule`.
+
+    Without reinplacing, `auto_functionalized_v2_dense` clones every mutated base
+    tensor at runtime (e.g. cloning a multi-GB KV cache pool inside
+    `gaudi.kv_store_rows_`). Must be called ONLY on a cloned candidate graph so
+    the caller's original `gm` stays strictly read-only.
+
+    Internal PyTorch API boundary: relies on
+    `torch._inductor.fx_passes.reinplace.reinplace_inplaceable_ops(FakeTensorUpdater, Graph)`
+    and `torch._inductor.fx_passes.post_grad.decompose_auto_functionalized(Graph)`
+    (verified on PyTorch 2.9.1 and 2.11.0a0). If a future PyTorch version changes
+    these private symbols, `_gaudi_fw_compiler` catches the exception, leaves the
+    original `gm` untouched, logs the clone-risk warning, and falls back.
+    """
+    if not af_targets or not any(n.target in af_targets for n in gm.graph.nodes):
+        return
+    from torch._inductor.fx_passes.post_grad import decompose_auto_functionalized
+    from torch._inductor.fx_passes.reinplace import reinplace_inplaceable_ops
+    from torch._inductor.fx_utils import FakeTensorUpdater
+
+    reinplace_inplaceable_ops(FakeTensorUpdater(gm.graph), gm.graph)
+    decompose_auto_functionalized(gm.graph)
+    for n in list(gm.graph.nodes):
+        if (
+            n.target is torch.ops.aten.copy_.default
+            and not n.kwargs
+            and len(n.args) >= 2
+            and n.args[0] is n.args[1]
+        ):
+            n.replace_all_uses_with(n.args[0])
+            gm.graph.erase_node(n)
+    gm.graph.eliminate_dead_code()
+    gm.recompile()
+
+
 def _gaudi_fw_compiler(
     gm: fx.GraphModule, example_inputs: List[torch.Tensor]
 ) -> fx.GraphModule:
-    """Lower a PyTorch-functionalized canonical ATen FX graph to GaudiRT VLIW kernels."""
+    """Lower a PyTorch-functionalized canonical ATen FX graph to GaudiRT VLIW kernels.
+
+    Transactional contract: caller-supplied `gm` is NEVER mutated in place.
+    Metadata propagation and `auto_functionalized*` reinplacing run strictly on a
+    shallow-cloned candidate graph (sharing weights by reference). If reinplacing
+    succeeds and VLIW lowering fails, returns the reinplaced zero-clone candidate
+    graph (preserving the memory-lifetime contract while keeping `gm` untouched).
+    If reinplacing itself fails, returns untouched `gm` and warns that mutated
+    base buffers may be cloned at runtime.
+    """
     t0 = time.perf_counter()
+    has_meta = any(
+        "example_value" in n.meta or "val" in n.meta
+        for n in gm.graph.nodes
+        if n.op == "placeholder"
+    )
+    needs_fake_prop = (not has_meta) and bool(example_inputs)
+    af_targets = _auto_functionalized_targets()
+    has_af = bool(af_targets) and any(n.target in af_targets for n in gm.graph.nodes)
+
+    cand_gm = gm
+    reinplaced_gm: Optional[fx.GraphModule] = None
     try:
-        has_meta = any(
-            "example_value" in n.meta or "val" in n.meta
-            for n in gm.graph.nodes
-            if n.op == "placeholder"
-        )
-        if not has_meta and example_inputs:
-            from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+        if needs_fake_prop or has_af:
+            cand_gm = _clone_graph_module_shallow(gm)
+            if needs_fake_prop:
+                from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
-            FakeTensorProp(gm).propagate(*example_inputs)
+                FakeTensorProp(cand_gm).propagate(*example_inputs)
+            if has_af:
+                _reinplace_auto_functionalized(cand_gm, af_targets)
+                reinplaced_gm = cand_gm
 
-        new_gm, fused_k, fused_n, est_bytes = _partition_and_lower_codegen(gm)
-        if new_gm is not gm:
+        new_gm, fused_k, fused_n, est_bytes = _partition_and_lower_codegen(cand_gm)
+        if new_gm is not cand_gm:
             new_gm.graph.lint()
             new_gm.recompile()
+        elif reinplaced_gm is None:
+            new_gm = gm
         _COMPILE_STATS["graphs_compiled"] += 1
         _COMPILE_STATS["fused_kernels"] += fused_k
         _COMPILE_STATS["nodes_fused"] += fused_n
@@ -2592,10 +2675,26 @@ def _gaudi_fw_compiler(
     except Exception as exc:
         _COMPILE_STATS["graph_fallbacks"] += 1
         _COMPILE_STATS["compile_time_us"] += int((time.perf_counter() - t0) * 1e6)
-        logger.warning(
-            "torch.compile(backend='gaudi'): VLIW lowering failed (%s); falling back to unmodified FX graph",
-            exc,
-        )
+        if reinplaced_gm is not None:
+            logger.warning(
+                "torch.compile(backend='gaudi'): VLIW lowering failed (%s); "
+                "returning reinplaced (zero-clone) candidate FX graph without VLIW fusion "
+                "(original FX graph left untouched)",
+                exc,
+            )
+            return reinplaced_gm
+        if has_af:
+            logger.warning(
+                "torch.compile(backend='gaudi'): auto_functionalized reinplace failed (%s); "
+                "returning untouched original FX graph (mutated base buffers may be cloned at runtime)",
+                exc,
+            )
+        else:
+            logger.warning(
+                "torch.compile(backend='gaudi'): VLIW lowering failed (%s); "
+                "returning untouched original FX graph",
+                exc,
+            )
         return gm
 
 
@@ -2605,7 +2704,10 @@ def gaudi_compile_backend(
     """Formal `torch.compile(backend="gaudi")` compiler entry point."""
     from torch._dynamo.backends.common import aot_autograd
 
-    return aot_autograd(fw_compiler=_gaudi_fw_compiler)(gm, example_inputs)
+    return aot_autograd(
+        fw_compiler=_gaudi_fw_compiler,
+        keep_inference_input_mutations=True,
+    )(gm, example_inputs)
 
 
 _BACKEND_REGISTERED = False

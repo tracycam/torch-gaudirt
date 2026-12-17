@@ -1568,3 +1568,161 @@ def test_randomized_dag_property_differential():
             torch.testing.assert_close(got.cpu(), ref.cpu(), atol=5e-3, rtol=5e-3)
     assert total_fused > 0, "expected randomized DAG suite to exercise actual VLIW kernel fusion"
     print(f"[Randomized DAG Differential] 150 trials passed, total_fused_kernels={total_fused}")
+
+
+def test_auto_functionalized_custom_op_reinplaced_zero_clone():
+    """R4 regression: mutable custom ops (e.g. KV-pool writes) must be reinplaced with zero
+    `auto_functionalized*` wrappers and zero full-tensor `clone()`/`copy_()` allocations."""
+    import torch_gaudirt.compile as compile_mod
+    from torch._dynamo.backends.common import aot_autograd
+
+    @torch.library.custom_op("gaudi_test_r4::inplace_write", mutates_args={"dst"})
+    def _inplace_write(src: torch.Tensor, dst: torch.Tensor) -> None:
+        dst[: src.shape[0]].copy_(src)
+
+    @_inplace_write.register_fake
+    def _(src: torch.Tensor, dst: torch.Tensor) -> None:
+        return None
+
+    emitted: list[str] = []
+
+    def spy_fw(gm, ex):
+        out_gm = compile_mod._gaudi_fw_compiler(gm, ex)
+        emitted.append(out_gm.code)
+        return out_gm
+
+    def fn_cpu(src, dst):
+        h = (src + 1.0) * 2.0
+        _inplace_write(h, dst)
+        return (h - 0.5) * 3.0
+
+    src = torch.randn(4, 16)
+    dst = torch.zeros(1024, 16)
+    dst_ref = dst.clone()
+    ref = fn_cpu(src, dst_ref)
+    torch._dynamo.reset()
+    cfn = torch.compile(
+        fn_cpu,
+        backend=aot_autograd(fw_compiler=spy_fw, keep_inference_input_mutations=True),
+        fullgraph=True,
+    )
+    got = cfn(src, dst)
+    torch.testing.assert_close(got, ref)
+    torch.testing.assert_close(dst, dst_ref)
+    assert len(emitted) == 1
+    assert "auto_functionalized" not in emitted[0], emitted[0]
+    assert "clone" not in emitted[0], emitted[0]
+    assert "copy_" not in emitted[0], emitted[0]
+
+    # Also verify via formal `backend="gaudi"` on real Gaudi2 `kv_store_rows_` with zero KV-pool clone.
+    if torch_gaudirt.has_device_support():
+        dev = _need_device()
+
+        def fn_kv(s, slots, kv):
+            h = (s + 1.0) * 2.0
+            torch.ops.gaudi.kv_store_rows_(h, slots.to(torch.int32), kv, None, "bf16")
+            return (h - 0.5) * 3.0
+
+        s_d = torch.randn(4, 128, dtype=torch.bfloat16).to(dev)
+        slots_d = torch.tensor([0, 3, 7, 11], dtype=torch.int64).to(dev)
+        kv_d = torch.zeros(65536, 128, dtype=torch.bfloat16).to(dev)  # 16 MiB pool
+        kv_ref = kv_d.clone()
+        ref_d = fn_kv(s_d, slots_d, kv_ref)
+        torch.gaudi.synchronize(dev.index)
+
+        torch._dynamo.reset()
+        compile_mod.reset_compile_stats()
+        base_mem = torch.gaudi.memory_allocated(dev.index)
+        torch.gaudi.reset_peak_memory_stats(dev.index)
+        got_d = torch.compile(fn_kv, backend="gaudi", fullgraph=True)(s_d, slots_d, kv_d)
+        torch.gaudi.synchronize(dev.index)
+        peak_delta = torch.gaudi.max_memory_allocated(dev.index) - base_mem
+        st = compile_mod.get_compile_stats()
+        assert st["fused_kernels"] == 2 and st["graph_fallbacks"] == 0, st
+        assert peak_delta < kv_d.nbytes // 2, f"KV pool was unexpectedly cloned: peak_delta={peak_delta}"
+        torch.testing.assert_close(got_d.cpu(), ref_d.cpu(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(kv_d.cpu(), kv_ref.cpu())
+
+
+def test_fallback_preserves_original_graph_with_auto_functionalized(monkeypatch, caplog):
+    """Transactional fallback contract: `gm` passed to `_gaudi_fw_compiler` is NEVER mutated,
+    even when `auto_functionalized*` reinplacing runs before a failing VLIW lowering step."""
+    import logging
+    import torch_gaudirt.compile as compile_mod
+    from torch._dynamo.backends.common import aot_autograd
+
+    @torch.library.custom_op("gaudi_test_r4::inplace_write_tx", mutates_args={"dst"})
+    def _inplace_write_tx(src: torch.Tensor, dst: torch.Tensor) -> None:
+        dst[: src.shape[0]].copy_(src)
+
+    @_inplace_write_tx.register_fake
+    def _(src: torch.Tensor, dst: torch.Tensor) -> None:
+        return None
+
+    def fn(src, dst):
+        h = (src + 1.0) * 2.0
+        _inplace_write_tx(h, dst)
+        return (h - 0.5) * 3.0
+
+    # Case 1: reinplace succeeds, VLIW lowering fails -> `gm` untouched, returned graph reinplaced.
+    observed = {}
+
+    def spy_lowering_fail(gm, ex):
+        before_code = gm.code
+        assert "auto_functionalized" in before_code
+        compile_mod.reset_compile_stats()
+        with caplog.at_level(logging.WARNING, logger="torch_gaudirt.compile"):
+            ret = compile_mod._gaudi_fw_compiler(gm, ex)
+        observed["gm"] = gm
+        observed["ret"] = ret
+        observed["before_code"] = before_code
+        observed["after_code"] = gm.code
+        observed["stats"] = compile_mod.get_compile_stats()
+        return ret
+
+    def boom_lower(*_args, **_kwargs):
+        raise RuntimeError("injected lowering failure")
+
+    monkeypatch.setattr(compile_mod, "_partition_and_lower_codegen", boom_lower)
+    src = torch.randn(4, 8)
+    dst = torch.zeros(32, 8)
+    dst_ref = dst.clone()
+    ref = fn(src, dst_ref)
+    caplog.clear()
+    torch._dynamo.reset()
+    got = torch.compile(
+        fn,
+        backend=aot_autograd(fw_compiler=spy_lowering_fail, keep_inference_input_mutations=True),
+        fullgraph=True,
+    )(src, dst)
+    assert observed["ret"] is not observed["gm"]
+    assert observed["after_code"] == observed["before_code"]
+    assert "auto_functionalized" in observed["after_code"]
+    assert "auto_functionalized" not in observed["ret"].code
+    assert "clone" not in observed["ret"].code
+    assert observed["stats"]["graph_fallbacks"] == 1
+    assert "reinplaced (zero-clone)" in caplog.text
+    torch.testing.assert_close(got, ref)
+    torch.testing.assert_close(dst, dst_ref)
+
+    # Case 2: reinplace itself fails -> `gm` untouched, returns `gm` with clone-risk warning.
+    def boom_reinplace(*_args, **_kwargs):
+        raise RuntimeError("injected reinplace failure")
+
+    monkeypatch.setattr(compile_mod, "_reinplace_auto_functionalized", boom_reinplace)
+    observed.clear()
+    dst2 = torch.zeros(32, 8)
+    caplog.clear()
+    torch._dynamo.reset()
+    got2 = torch.compile(
+        fn,
+        backend=aot_autograd(fw_compiler=spy_lowering_fail, keep_inference_input_mutations=True),
+        fullgraph=True,
+    )(src, dst2)
+    assert observed["ret"] is observed["gm"]
+    assert observed["after_code"] == observed["before_code"]
+    assert "auto_functionalized" in observed["ret"].code
+    assert observed["stats"]["graph_fallbacks"] == 1
+    assert "may be cloned at runtime" in caplog.text
+    torch.testing.assert_close(got2, ref)
+    torch.testing.assert_close(dst2, dst_ref)
