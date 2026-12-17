@@ -818,23 +818,20 @@ def test_dynamic_scalar_srf_topological_order_and_telemetry():
 
 def test_partitioner_linear_scaling_on_long_chain():
     """Audit P1-3: incremental partitioner scales linearly (O(N)) on 1024-op chains."""
+    import gc
     import torch.fx as fx
     import torch_gaudirt.compile as compile_mod
 
     def bench_chain(n_ops: int) -> float:
         g = fx.Graph()
         x = g.placeholder("x")
-        fake_x = torch.empty((16, 64), dtype=torch.bfloat16, device="meta")
-        # Tag with gaudi FakeTensor-like object via meta proxy? Use real FakeTensor on gaudi if available.
         from torch._subclasses.fake_tensor import FakeTensorMode
 
-        with FakeTensorMode() as mode:
-            fx_t = mode.from_tensor(torch.empty((16, 64), dtype=torch.bfloat16, device="meta"))
-            # Move FakeTensor device metadata to gaudi without touching hardware.
+        with FakeTensorMode():
             fx_t = torch.empty((16, 64), dtype=torch.bfloat16, device="gaudi:0")
         x.meta["val"] = fx_t
         cur = x
-        for i in range(n_ops):
+        for _ in range(n_ops):
             cur = g.call_function(torch.ops.aten.add.Scalar, args=(cur, 1.0))
             cur.meta["val"] = fx_t
         g.output(cur)
@@ -848,9 +845,13 @@ def test_partitioner_linear_scaling_on_long_chain():
 
         compile_mod._lower_cluster_to_kernel = dummy_lower
         try:
-            t0 = time.perf_counter()
-            compile_mod._partition_and_lower_codegen(gm)
-            return (time.perf_counter() - t0) * 1e3
+            best = 1e9
+            for _ in range(3):
+                gc.collect()
+                t0 = time.perf_counter()
+                compile_mod._partition_and_lower_codegen(gm)
+                best = min(best, (time.perf_counter() - t0) * 1e3)
+            return best
         finally:
             compile_mod._lower_cluster_to_kernel = orig_lower
 
@@ -948,7 +949,7 @@ def test_layernorm_residual_single_physical_output_zero_dead_hbm():
     assert len(captured_kernels) == 1 and captured_kernels[0].num_outputs == 1, (
         f"expected 1 physical output for LayerNorm(x+r), got {[k.num_outputs for k in captured_kernels]}"
     )
-    assert torch_gaudirt.compile.get_compile_stats()["eliminated_hbm_bytes"] >= 2 * 32 * 512 * 2
+    assert torch_gaudirt.compile.get_compile_stats()["estimated_eliminated_logical_bytes"] >= 2 * 32 * 512 * 2
 
     # 2. Returning BOTH (LayerNorm(h), h) -> MUST have num_outputs == 2!
     captured_kernels.clear()
@@ -987,7 +988,9 @@ def test_incremental_planner_matches_exact_oracle():
             assert cl.max_in_topo == facts.max_in_topo
             assert cl.min_out_topo == facts.min_out_topo
             checked_clusters += 1
-        return compile_mod._gaudi_fw_compiler(gm, ex)
+        res = compile_mod._gaudi_fw_compiler(gm, ex)
+        compile_mod._verify_emitted_graph(res)
+        return res
 
     x = _randn((16, 256), torch.bfloat16, dev)
     r = _randn((16, 256), torch.bfloat16, dev)
@@ -1004,6 +1007,129 @@ def test_incremental_planner_matches_exact_oracle():
         torch.compile(fn, backend=aot_autograd(fw_compiler=verify_fw), fullgraph=True)(*args)
 
     assert checked_clusters >= 5
+
+
+def test_escaping_split_half_views_zero_fallback():
+    """Verify split-half views as edge AccessMaps never drop escaping views or trigger fallback."""
+    dev = _need_device()
+    import torch_gaudirt.compile as compile_mod
+    from torch._dynamo.backends.common import aot_autograd
+
+    x = _randn((16, 256), torch.bfloat16, dev)
+
+    def fn_ret_view(t):
+        a, b = t.chunk(2, dim=-1)
+        return a * b, a
+
+    def fn_ret_t(t):
+        a, b = t.chunk(2, dim=-1)
+        return a * b, a.T.contiguous()
+
+    def fn_ret_mm(t):
+        a, b = t.chunk(2, dim=-1)
+        return a * b, torch.mm(a, b.T)
+
+    def checked_fw(gm, ex):
+        res = compile_mod._gaudi_fw_compiler(gm, ex)
+        compile_mod._verify_emitted_graph(res)
+        return res
+
+    for fn in (fn_ret_view, fn_ret_t, fn_ret_mm):
+        torch._dynamo.reset()
+        compile_mod.reset_compile_stats()
+        cfn = torch.compile(fn, backend=aot_autograd(fw_compiler=checked_fw), fullgraph=True)
+        r0, r1 = fn(x)
+        o0, o1 = cfn(x)
+        torch.testing.assert_close(o0.cpu(), r0.cpu(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(o1.cpu(), r1.cpu(), atol=5e-2, rtol=5e-2)
+        st = compile_mod.get_compile_stats()
+        assert st["fused_kernels"] == 1, f"expected 1 SplitPair kernel for {fn.__name__}, got {st}"
+        assert st["graph_fallbacks"] == 0 and st["vliw_compile_fallbacks"] == 0, f"fallback on {fn.__name__}: {st}"
+
+
+def test_residual_mutable_op_ordering_preserved_in_emitted_graph():
+    """Verify unified `E_data U E_ord` DAG preserves `copy_` before cluster on residual mutable ops."""
+    dev = _need_device()
+    import torch.fx as fx
+    import torch_gaudirt.compile as compile_mod
+
+    g = fx.Graph()
+    x_n = g.placeholder("x")
+    z_n = g.placeholder("z")
+    w_n = g.placeholder("w")
+    a_n = g.call_function(torch.ops.aten.neg.default, args=(x_n,))
+    c_n = g.call_function(torch.ops.aten.copy_.default, args=(z_n, w_n))
+    out_n = g.call_function(torch.ops.aten.add.Tensor, args=(a_n, z_n))
+    g.output(out_n)
+    gm = fx.GraphModule(torch.nn.Module(), g)
+
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32, device=dev)
+    z = torch.zeros((2, 2), dtype=torch.float32, device=dev)
+    w = torch.tensor([[10.0, 20.0], [30.0, 40.0]], dtype=torch.float32, device=dev)
+
+    compile_mod.reset_compile_stats()
+    new_gm = compile_mod._gaudi_fw_compiler(gm, [x, z, w])
+    compile_mod._verify_emitted_graph(new_gm)
+    st = compile_mod.get_compile_stats()
+    assert st["fused_kernels"] == 1 and st["graph_fallbacks"] == 0
+
+    # Verify `copy_` strictly precedes `_gaudi_codegen_0` in emitted FX order!
+    emitted_nodes = list(new_gm.graph.nodes)
+    copy_pos = next(i for i, n in enumerate(emitted_nodes) if n.target is torch.ops.aten.copy_.default)
+    fused_pos = next(i for i, n in enumerate(emitted_nodes) if n.op == "call_module")
+    assert copy_pos < fused_pos, f"copy_ (pos={copy_pos}) must precede fused kernel (pos={fused_pos})"
+
+    # Verify numerical execution on real Gaudi2: `-x + w`, NOT `-x + 0`!
+    got = new_gm(x, z, w).cpu()
+    torch.testing.assert_close(got, (-x.cpu()) + w.cpu())
+    torch.testing.assert_close(z.cpu(), w.cpu())
+
+
+def test_repeated_diamond_dag_merges_subquadratic():
+    """Verify small-to-large heap merge eliminates O(N^2) heapify blowup on 512 repeated diamond merges."""
+    import gc
+    import torch.fx as fx
+    import torch_gaudirt.compile as compile_mod
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    def bench_diamonds(n_diamonds: int) -> float:
+        g = fx.Graph()
+        x = g.placeholder("x")
+        with FakeTensorMode():
+            fx_t = torch.empty((16, 64), dtype=torch.bfloat16, device="gaudi:0")
+        x.meta["val"] = fx_t
+        cur = x
+        for _ in range(n_diamonds):
+            l = g.call_function(torch.ops.aten.add.Scalar, args=(cur, 1.0))
+            l.meta["val"] = fx_t
+            r = g.call_function(torch.ops.aten.sub.Scalar, args=(cur, 1.0))
+            r.meta["val"] = fx_t
+            cur = g.call_function(torch.ops.aten.mul.Tensor, args=(l, r))
+            cur.meta["val"] = fx_t
+        g.output(cur)
+        gm = fx.GraphModule(torch.nn.Module(), g)
+
+        orig_lower = compile_mod._lower_cluster_to_kernel
+        compile_mod._lower_cluster_to_kernel = lambda sg, ordered, mset, ash, rr, kn: (None, [0], [], [ordered[-1]])
+        try:
+            best = 1e9
+            for _ in range(3):
+                gc.collect()
+                t0 = time.perf_counter()
+                compile_mod._partition_and_lower_codegen(gm)
+                best = min(best, (time.perf_counter() - t0) * 1e3)
+            return best
+        finally:
+            compile_mod._lower_cluster_to_kernel = orig_lower
+
+    _ = bench_diamonds(32)
+    t128 = bench_diamonds(128)
+    t512 = bench_diamonds(512)
+    ratio = t512 / max(t128, 1e-3)
+    print(f"[Diamond DAG Small-to-Large] D=128: {t128:.2f}ms, D=512: {t512:.2f}ms, ratio={ratio:.2f}x")
+    assert t512 < 100.0, f"expected <100ms for 512 diamonds, got {t512:.2f}ms"
+    assert ratio < 9.0, f"expected sub-quadratic (~4-5x) scaling, got {ratio:.2f}x"
+
 
 
 

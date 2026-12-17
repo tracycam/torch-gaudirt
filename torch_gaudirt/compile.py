@@ -1,23 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """Formal `torch.compile(backend="gaudi")` AOTAutograd-to-VLIW compiler backend.
 
-Strictly layered 4-stage architecture:
+First-principles 4-stage architecture:
   1. PyTorch `aot_autograd` (Functionalization) owns ALL Python semantics:
      in-place mutations, view/alias tracking, overlapping inputs, `out=` writes,
      and copy-back epilogues, producing a canonical functional ATen FX graph.
   2. Stage 1 (`_build_semantic_graph`) constructs an immutable read-only
-     `_SemanticGraph` with normalized logical ops (absorbing covered wrapper
-     nodes such as `native_layer_norm + getitem(0)`), exact ATen right-aligned
-     broadcasting, and logical producer/consumer liveness edges.
+     `_SemanticGraph` with:
+       - Access-annotated data edges (`Full`, `ColVec`, `RowVec`, `SplitHalf(0|1)`)
+         so zero-copy views (`chunk`/`split`) are edge attributes rather than fake
+         cluster nodes (eliminating escaping-view special cases).
+       - Unified dependency DAG `E = E_data ∪ E_ord`, where any unfunctionalized
+         mutable custom op's RAW/WAR/WAW constraints are first-class directed edges.
+       - Hardware limits queried from GaudiRT C-ABI via `_C.codegen_limits()`.
   3. Stage 2 (`_plan_partitions`) produces a single partition map
-     `partition[node_id] = cluster_id` via incremental O(N) chain / O((V+E) log V)
-     DAG clustering, exact `D(v) = R(v) + max_{u in Pred(v) ∩ C} D(u)` reduction
-     depth, logical live outputs, physical HBM/launch cost checks, and hardware
-     limits queried directly from `_C.codegen_limits()`.
-  4. Stage 3 (`_emit_execution_graph`) runs Kahn topological sort over the
-     contracted cluster DAG and emits a brand-new `fx.GraphModule` in a single
-     linear pass — zero in-place FX patching, zero mutation of the original
-     graph on fallback.
+     `partition[node_id] = cluster_id` via incremental small-to-large clustering
+     (O(N) on chains, O((V+E) log^2 V) on general DAGs — zero full-heap `heapify`),
+     exact `D(v) = R(v) + max_{u in Pred(v) ∩ C} D(u)` reduction depth, and
+     normalized logical liveness.
+  4. Stage 3 (`_emit_execution_graph`) contracts clusters over the unified DAG
+     `E_data ∪ E_ord`, runs Kahn topological sort, and emits a brand-new
+     `fx.GraphModule` keeping only live reachable nodes — mathematically
+     guaranteeing every ordering edge is preserved and original `gm` is untouched.
 """
 
 from __future__ import annotations
@@ -37,19 +41,18 @@ from . import _C
 
 logger = logging.getLogger(__name__)
 
+
 # ---------------------------------------------------------------------------
-# Authoritative Hardware Limits (single source of truth from C++ bridge)
+# Authoritative Hardware Limits (queried from GaudiRT C-ABI via _C)
 # ---------------------------------------------------------------------------
 
 def _get_codegen_limits() -> Tuple[int, int, int]:
-    if hasattr(_C, "codegen_limits"):
-        lim = _C.codegen_limits()
-        return (int(lim["max_tensors"]), int(lim["max_srfs"]), int(lim["max_reduce_stages"]))
-    return (16, 20, 2)
+    lim = _C.codegen_limits()
+    return (int(lim["max_tensors"]), int(lim["max_srfs"]), int(lim["max_reduce_stages"]))
 
 
 # ---------------------------------------------------------------------------
-# Compile Telemetry
+# Compile Telemetry (strictly distinguishing logical estimates from HW metrics)
 # ---------------------------------------------------------------------------
 
 _COMPILE_STATS: Dict[str, int] = {
@@ -59,7 +62,7 @@ _COMPILE_STATS: Dict[str, int] = {
     "clusters_rejected": 0,
     "vliw_compile_fallbacks": 0,
     "graph_fallbacks": 0,
-    "eliminated_hbm_bytes": 0,
+    "estimated_eliminated_logical_bytes": 0,
     "compile_time_us": 0,
 }
 
@@ -226,13 +229,7 @@ def _concrete_tensor_bytes(val: Any) -> Optional[int]:
 
 
 def _classify_bcast(tensor_shape: Sequence[Any], anchor_shape: Sequence[Any]) -> Optional[str]:
-    """Classify `tensor_shape` under exact ATen right-aligned broadcasting to `anchor_shape`.
-
-    PyTorch/ATen broadcasts by right-aligning shapes (left-padding the shorter shape with 1s):
-      - `Full2D`: `tensor_shape == anchor_shape`
-      - `ColVec`: left-padded shape is `(1, ..., 1, cols)` (e.g. `(cols,)` or `(1, cols)` vs `(R, cols)`)
-      - `RowVec`: left-padded shape is `(*lead, 1)` (e.g. `(R, 1)` vs `(R, cols)`)
-    """
+    """Classify `tensor_shape` under exact ATen right-aligned broadcasting to `anchor_shape`."""
     if len(tensor_shape) > len(anchor_shape):
         return None
     if len(anchor_shape) == 0:
@@ -252,7 +249,7 @@ def _classify_bcast(tensor_shape: Sequence[Any], anchor_shape: Sequence[Any]) ->
 
 
 # ---------------------------------------------------------------------------
-# Canonical ATen Op Dispatch & Semantic Normalization (Stage 1)
+# Canonical ATen Op Dispatch & Stage 1: Immutable SemanticGraph
 # ---------------------------------------------------------------------------
 
 def _build_aten_op_map() -> Dict[Any, str]:
@@ -379,17 +376,17 @@ class _NodeSpec:
     is_row_scalar_out: bool = False
     keepdim: bool = False
     reduce_stages: int = 0
-    # Operands: ("tensor", fx.Node) | ("const", float) | ("srf", fx.Node) | ("split", fx.Node, half_idx)
+    # Access-annotated operands:
+    #   ("tensor", fx.Node) | ("split", fx.Node, half_idx) | ("const", float) | ("srf", fx.Node)
     operands: List[Tuple[Any, ...]] = field(default_factory=list)
     extra: Dict[str, Any] = field(default_factory=dict)
     self_profitable: bool = False
     op_weight: int = 1
-    # Auxiliary raw FX nodes absorbed by this logical op (e.g. `native_layer_norm` parent).
     covered_fx_nodes: Tuple[fx.Node, ...] = ()
 
 
 def _detect_split_half(node: fx.Node) -> Optional[Tuple[fx.Node, int, Tuple[Any, ...], str]]:
-    """Detect `getitem(aten.split.Tensor(x, cols, -1), 0|1)` or `getitem(aten.chunk.default(x, 2, -1), 0|1)`."""
+    """Detect zero-copy half-split views `getitem(split(x, C, -1) | chunk(x, 2, -1), 0|1)`."""
     if node.op != "call_function" or node.target is not operator.getitem:
         return None
     if len(node.args) != 2 or not isinstance(node.args[0], fx.Node):
@@ -438,7 +435,33 @@ def _detect_split_half(node: fx.Node) -> Optional[Tuple[fx.Node, int, Tuple[Any,
     return (src_node, idx, tuple(out_v.shape), dt)
 
 
-def _detect_native_layer_norm_out(node: fx.Node) -> Optional[_NodeSpec]:
+def _make_operand(
+    arg: Any,
+    split_half_map: Dict[fx.Node, Tuple[fx.Node, int, Tuple[Any, ...], str]],
+    anchor_shape: Optional[Tuple[Any, ...]] = None,
+) -> Optional[Tuple[Any, ...]]:
+    """Convert an FX argument into an access-annotated operand (promoting split views to edges)."""
+    if _is_const_scalar(arg):
+        return ("const", float(arg))
+    if isinstance(arg, fx.Node):
+        if arg in split_half_map:
+            src_node, half_idx, half_shape, _half_dt = split_half_map[arg]
+            if anchor_shape is None or _shape_eq(half_shape, anchor_shape):
+                return ("split", src_node, half_idx)
+        v = _node_val(arg)
+        if _is_gaudi_tensor(v):
+            if _dtype_code(v.dtype) is None:
+                return None
+            return ("tensor", arg)
+        if _is_dynamic_scalar_node(arg):
+            return ("srf", arg)
+    return None
+
+
+def _detect_native_layer_norm_out(
+    node: fx.Node,
+    split_half_map: Dict[fx.Node, Tuple[fx.Node, int, Tuple[Any, ...], str]],
+) -> Optional[_NodeSpec]:
     """Normalize `getitem(aten.native_layer_norm.default(x, [C], w, b, eps), 0)` when mean/rstd unused."""
     if node.op != "call_function" or node.target is not operator.getitem:
         return None
@@ -475,7 +498,10 @@ def _detect_native_layer_norm_out(node: fx.Node) -> Optional[_NodeSpec]:
     eps = args[4] if len(args) >= 5 else kwargs.get("eps", 1e-5)
     if not _is_const_scalar(eps):
         return None
-    ops_list: List[Tuple[Any, ...]] = [("tensor", args[0])]
+    in_op = _make_operand(args[0], split_half_map, out_shape)
+    if in_op is None:
+        return None
+    ops_list: List[Tuple[Any, ...]] = [in_op]
     has_w = False
     has_b = False
     if weight is not None:
@@ -511,20 +537,6 @@ def _detect_native_layer_norm_out(node: fx.Node) -> Optional[_NodeSpec]:
     )
 
 
-def _make_operand(arg: Any) -> Optional[Tuple[Any, ...]]:
-    if _is_const_scalar(arg):
-        return ("const", float(arg))
-    if isinstance(arg, fx.Node):
-        v = _node_val(arg)
-        if _is_gaudi_tensor(v):
-            if _dtype_code(v.dtype) is None:
-                return None
-            return ("tensor", arg)
-        if _is_dynamic_scalar_node(arg):
-            return ("srf", arg)
-    return None
-
-
 def _propagate_row_scalar_anchor(
     spec: _NodeSpec,
     out_shape: Tuple[Any, ...],
@@ -534,7 +546,7 @@ def _propagate_row_scalar_anchor(
     if spec.is_row_scalar_out or spec.reduce_stages > 0 or spec.out_dtype == "fp8":
         return
     tensor_deps = [op[1] for op in spec.operands if op[0] == "tensor"]
-    if not tensor_deps:
+    if not tensor_deps or any(op[0] == "split" for op in spec.operands):
         return
     inherited_anchor: Optional[Tuple[Any, ...]] = None
     inherited_keepdim: Optional[bool] = None
@@ -569,20 +581,11 @@ def _classify_node(
         return None
     if _has_mutable_schema(node):
         return None
-
+    # Split-half views are edge access maps, NEVER fake compute nodes inside a cluster.
     if node in split_half_map:
-        src_node, half_idx, out_shape, out_dt = split_half_map[node]
-        return _NodeSpec(
-            node=node,
-            op_kind="split_half",
-            anchor_shape=out_shape,
-            out_dtype=out_dt,
-            operands=[("split", src_node, half_idx)],
-            self_profitable=False,
-            op_weight=0,
-        )
+        return None
 
-    ln_spec = _detect_native_layer_norm_out(node)
+    ln_spec = _detect_native_layer_norm_out(node, split_half_map)
     if ln_spec is not None:
         return ln_spec
 
@@ -614,12 +617,15 @@ def _classify_node(
             or in_v.dtype != out_val.dtype
         ):
             return None
+        op0 = _make_operand(args[0], split_half_map, out_shape)
+        if op0 is None:
+            return None
         return _NodeSpec(
             node=node,
             op_kind="identity",
             anchor_shape=out_shape,
             out_dtype=out_dt,
-            operands=[("tensor", args[0])],
+            operands=[op0],
             self_profitable=False,
             op_weight=0,
         )
@@ -627,10 +633,10 @@ def _classify_node(
     if op_name in _UNARY_OPS:
         if len(args) != 1 or kwargs:
             return None
-        op0 = _make_operand(args[0])
-        if op0 is None or op0[0] != "tensor":
+        op0 = _make_operand(args[0], split_half_map, out_shape)
+        if op0 is None or op0[0] not in ("tensor", "split"):
             return None
-        in_v = _node_val(op0[1])
+        in_v = _node_val(args[0])
         if not _is_gaudi_tensor(in_v) or not _shape_eq(in_v.shape, out_shape):
             return None
         if op_name != "logical_not" and in_v.dtype not in _FLOAT_DTYPES:
@@ -646,10 +652,10 @@ def _classify_node(
     if op_name == "gelu":
         if len(args) < 1 or len(args) > 2:
             return None
-        op0 = _make_operand(args[0])
-        if op0 is None or op0[0] != "tensor":
+        op0 = _make_operand(args[0], split_half_map, out_shape)
+        if op0 is None or op0[0] not in ("tensor", "split"):
             return None
-        in_v = _node_val(op0[1])
+        in_v = _node_val(args[0])
         if not _is_gaudi_tensor(in_v) or in_v.dtype not in _FLOAT_DTYPES:
             return None
         approx = args[1] if len(args) >= 2 else kwargs.get("approximate", "none")
@@ -672,10 +678,10 @@ def _classify_node(
             return None
         if float(beta) != 1.0 or float(threshold) != 20.0:
             return None
-        op0 = _make_operand(args[0])
-        if op0 is None or op0[0] != "tensor":
+        op0 = _make_operand(args[0], split_half_map, out_shape)
+        if op0 is None or op0[0] not in ("tensor", "split"):
             return None
-        in_v = _node_val(op0[1])
+        in_v = _node_val(args[0])
         if not _is_gaudi_tensor(in_v) or in_v.dtype not in _FLOAT_DTYPES:
             return None
         return _NodeSpec(
@@ -692,10 +698,10 @@ def _classify_node(
         exp_val = float(args[1])
         if exp_val not in (2.0, 0.5, -0.5, -1.0):
             return None
-        op0 = _make_operand(args[0])
-        if op0 is None or op0[0] != "tensor":
+        op0 = _make_operand(args[0], split_half_map, out_shape)
+        if op0 is None or op0[0] not in ("tensor", "split"):
             return None
-        in_v = _node_val(op0[1])
+        in_v = _node_val(args[0])
         if not _is_gaudi_tensor(in_v) or in_v.dtype not in _FLOAT_DTYPES:
             return None
         mapped = {2.0: "square", 0.5: "sqrt", -0.5: "rsqrt", -1.0: "rcp"}[exp_val]
@@ -710,10 +716,10 @@ def _classify_node(
     if op_name in ("clamp", "clamp_min", "clamp_max"):
         if len(args) < 1 or len(args) > 3:
             return None
-        op0 = _make_operand(args[0])
-        if op0 is None or op0[0] != "tensor":
+        op0 = _make_operand(args[0], split_half_map, out_shape)
+        if op0 is None or op0[0] not in ("tensor", "split"):
             return None
-        in_v = _node_val(op0[1])
+        in_v = _node_val(args[0])
         if not _is_gaudi_tensor(in_v) or in_v.dtype not in _FLOAT_DTYPES:
             return None
         if op_name == "clamp_min":
@@ -728,8 +734,8 @@ def _classify_node(
         if lo is None and hi is None:
             return None
         if lo is not None and hi is not None:
-            op_lo = _make_operand(lo)
-            op_hi = _make_operand(hi)
+            op_lo = _make_operand(lo, split_half_map, out_shape)
+            op_hi = _make_operand(hi, split_half_map, out_shape)
             if op_lo is None or op_hi is None:
                 return None
             return _NodeSpec(
@@ -740,7 +746,7 @@ def _classify_node(
                 operands=[op0, op_lo, op_hi],
             )
         if lo is not None:
-            op_lo = _make_operand(lo)
+            op_lo = _make_operand(lo, split_half_map, out_shape)
             if op_lo is None:
                 return None
             return _NodeSpec(
@@ -750,7 +756,7 @@ def _classify_node(
                 out_dtype=out_dt,
                 operands=[op0, op_lo],
             )
-        op_hi = _make_operand(hi)
+        op_hi = _make_operand(hi, split_half_map, out_shape)
         if op_hi is None:
             return None
         return _NodeSpec(
@@ -773,13 +779,16 @@ def _classify_node(
             return None
         if out_val.dtype not in _FLOAT_DTYPES and out_val.dtype is not torch.bool:
             return None
+        op0 = _make_operand(args[0], split_half_map, out_shape)
+        if op0 is None:
+            return None
         if in_v.dtype == out_val.dtype:
             return _NodeSpec(
                 node=node,
                 op_kind="identity",
                 anchor_shape=out_shape,
                 out_dtype=out_dt,
-                operands=[("tensor", args[0])],
+                operands=[op0],
                 self_profitable=False,
                 op_weight=0,
             )
@@ -788,7 +797,7 @@ def _classify_node(
             op_kind=f"cast_{out_dt}",
             anchor_shape=out_shape,
             out_dtype=out_dt,
-            operands=[("tensor", args[0])],
+            operands=[op0],
         )
 
     if op_name in _BINARY_OPS:
@@ -802,22 +811,22 @@ def _classify_node(
                 pass
             else:
                 return None
-        op0 = _make_operand(args[0])
-        op1 = _make_operand(args[1])
+        op0 = _make_operand(args[0], split_half_map, out_shape)
+        op1 = _make_operand(args[1], split_half_map, out_shape)
         if op0 is None or op1 is None:
             return None
         has_tensor = False
-        for op_x in (op0, op1):
-            if op_x[0] == "tensor":
+        for raw_arg, op_x in ((args[0], op0), (args[1], op1)):
+            if op_x[0] in ("tensor", "split"):
                 has_tensor = True
-                v = _node_val(op_x[1])
+                v = _node_val(raw_arg)
                 if op_name in ("logical_and", "logical_or") or op_name.startswith("cmp_"):
                     if v.dtype not in _FLOAT_DTYPES and v.dtype is not torch.bool:
                         return None
                 else:
                     if v.dtype not in _FLOAT_DTYPES:
                         return None
-                if _classify_bcast(v.shape, out_shape) is None:
+                if op_x[0] == "tensor" and _classify_bcast(v.shape, out_shape) is None:
                     return None
         if not has_tensor:
             return None
@@ -832,19 +841,19 @@ def _classify_node(
     if op_name == "where":
         if len(args) != 3 or kwargs:
             return None
-        op_c = _make_operand(args[0])
-        op_x = _make_operand(args[1])
-        op_y = _make_operand(args[2])
+        op_c = _make_operand(args[0], split_half_map, out_shape)
+        op_x = _make_operand(args[1], split_half_map, out_shape)
+        op_y = _make_operand(args[2], split_half_map, out_shape)
         if op_c is None or op_x is None or op_y is None:
             return None
         if out_val.dtype not in _FLOAT_DTYPES and out_val.dtype is not torch.bool:
             return None
-        for op_i in (op_c, op_x, op_y):
-            if op_i[0] == "tensor":
-                v = _node_val(op_i[1])
+        for raw_arg, op_i in ((args[0], op_c), (args[1], op_x), (args[2], op_y)):
+            if op_i[0] in ("tensor", "split"):
+                v = _node_val(raw_arg)
                 if v.dtype not in _FLOAT_DTYPES and v.dtype is not torch.bool:
                     return None
-                if _classify_bcast(v.shape, out_shape) is None:
+                if op_i[0] == "tensor" and _classify_bcast(v.shape, out_shape) is None:
                     return None
         return _NodeSpec(
             node=node,
@@ -871,6 +880,9 @@ def _classify_node(
         if "dtype" in kwargs and kwargs["dtype"] is not None:
             if kwargs["dtype"] not in _FLOAT_DTYPES:
                 return None
+        op0 = _make_operand(args[0], split_half_map, tuple(in_v.shape))
+        if op0 is None:
+            return None
         return _NodeSpec(
             node=node,
             op_kind=f"row_{op_name}",
@@ -879,7 +891,7 @@ def _classify_node(
             is_row_scalar_out=True,
             keepdim=keepdim,
             reduce_stages=1,
-            operands=[("tensor", args[0])],
+            operands=[op0],
         )
 
     if op_name == "softmax":
@@ -895,13 +907,16 @@ def _classify_node(
         dim = args[1] if len(args) >= 2 else kwargs.get("dim", -1)
         if not _norm_last_dim(dim, in_v.ndim):
             return None
+        op0 = _make_operand(args[0], split_half_map, out_shape)
+        if op0 is None:
+            return None
         return _NodeSpec(
             node=node,
             op_kind="softmax",
             anchor_shape=out_shape,
             out_dtype=out_dt,
             reduce_stages=2,
-            operands=[("tensor", args[0])],
+            operands=[op0],
             self_profitable=True,
         )
 
@@ -924,13 +939,16 @@ def _classify_node(
         eps = args[2] if len(args) >= 3 else kwargs.get("eps", 1e-6)
         if not _is_const_scalar(eps):
             return None
+        op0 = _make_operand(args[0], split_half_map, out_shape)
+        if op0 is None:
+            return None
         return _NodeSpec(
             node=node,
             op_kind="rms_norm",
             anchor_shape=out_shape,
             out_dtype=out_dt,
             reduce_stages=1,
-            operands=[("tensor", args[0]), ("tensor", args[1])],
+            operands=[op0, ("tensor", args[1])],
             extra={"eps": float(eps)},
             self_profitable=False,
         )
@@ -954,7 +972,10 @@ def _classify_node(
             eps = torch.finfo(in_v.dtype).eps
         if not _is_const_scalar(eps):
             return None
-        ops_list: List[Tuple[Any, ...]] = [("tensor", args[0])]
+        op0 = _make_operand(args[0], split_half_map, out_shape)
+        if op0 is None:
+            return None
+        ops_list: List[Tuple[Any, ...]] = [op0]
         if weight is not None:
             if not isinstance(weight, fx.Node):
                 return None
@@ -993,7 +1014,10 @@ def _classify_node(
         eps = args[4] if len(args) >= 5 else kwargs.get("eps", 1e-5)
         if not _is_const_scalar(eps):
             return None
-        ops_list = [("tensor", args[0])]
+        op0 = _make_operand(args[0], split_half_map, out_shape)
+        if op0 is None:
+            return None
+        ops_list = [op0]
         has_w = False
         has_b = False
         if weight is not None:
@@ -1032,20 +1056,23 @@ def _classify_node(
 
 @dataclass(frozen=True)
 class _SemanticGraph:
-    """Immutable read-only semantic IR built once from a functional ATen FX GraphModule.
+    """Immutable read-only unified dependency DAG `G = (V, E_data ∪ E_ord)`.
 
-    All fusion legality, liveness (`logical_users`), and reduction depth queries derive
-    exclusively from this graph — never from raw FX wrapper nodes like `native_layer_norm`.
+    - `data_preds` / `data_users`: normalized logical value dependencies (determine live outputs).
+    - `all_preds` / `all_users`: `E_data ∪ E_ord` including RAW/WAR/WAW ordering edges for any
+      unfunctionalized mutable custom op (shared identically by planner, emitter, and verifier).
     """
 
     gm: fx.GraphModule
     nodes: Tuple[fx.Node, ...]
     node_to_id: Dict[fx.Node, int]
     specs: Dict[int, _NodeSpec]
-    covered_parent_owner: Dict[int, int]  # covered FX wrapper id -> owning logical node id
-    logical_preds: Tuple[Tuple[int, ...], ...]
-    logical_users: Tuple[Tuple[int, ...], ...]
-    mutable_op_topos: Dict[int, Tuple[int, ...]]
+    covered_parent_owner: Dict[int, int]
+    data_preds: Tuple[Tuple[int, ...], ...]
+    data_users: Tuple[Tuple[int, ...], ...]
+    all_preds: Tuple[Tuple[int, ...], ...]
+    all_users: Tuple[Tuple[int, ...], ...]
+    mutable_ids: Set[int]
     max_tensors: int
     max_srfs: int
     max_reduce_stages: int
@@ -1053,6 +1080,7 @@ class _SemanticGraph:
 
 def _build_semantic_graph(gm: fx.GraphModule) -> _SemanticGraph:
     nodes = tuple(gm.graph.nodes)
+    n_nodes = len(nodes)
     node_to_id: Dict[fx.Node, int] = {n: i for i, n in enumerate(nodes)}
     max_tensors, max_srfs, max_reduce_stages = _get_codegen_limits()
 
@@ -1076,49 +1104,69 @@ def _build_semantic_graph(gm: fx.GraphModule) -> _SemanticGraph:
             for cov in sp.covered_fx_nodes:
                 covered_parent_owner[node_to_id[cov]] = i
 
-    # Build normalized logical producer/consumer edges (eliding covered wrappers such as
-    # `native_layer_norm` so their inputs' liveness reflects only real logical consumers).
-    preds_list: List[Tuple[int, ...]] = []
-    users_sets: List[Set[int]] = [set() for _ in range(len(nodes))]
-    mut_map: Dict[int, List[int]] = {}
+    # 1. Build normalized logical data edges `E_data`.
+    data_preds_sets: List[Set[int]] = [set() for _ in range(n_nodes)]
+    data_users_sets: List[Set[int]] = [set() for _ in range(n_nodes)]
+    mutable_ids: Set[int] = set()
+    mut_touched_args: Dict[int, List[int]] = {}  # tensor_id -> [mutable_op_ids...]
 
     for i, n in enumerate(nodes):
         if i in covered_parent_owner:
-            preds_list.append(())
             continue
         sp = specs.get(i)
         if sp is not None:
-            p_set: Set[int] = set()
             for op in sp.operands:
                 if op[0] in ("tensor", "split", "srf"):
                     pid = node_to_id[op[1]]
-                    p_set.add(pid)
-            p_tup = tuple(sorted(p_set))
+                    data_preds_sets[i].add(pid)
+                    data_users_sets[pid].add(i)
         else:
-            p_set = set()
             for arg in _extract_nodes(n.args) + _extract_nodes(n.kwargs):
                 pid = node_to_id.get(arg, -1)
                 if pid >= 0:
-                    p_set.add(pid)
-            p_tup = tuple(sorted(p_set))
+                    data_preds_sets[i].add(pid)
+                    data_users_sets[pid].add(i)
             if _has_mutable_schema(n):
-                for pid in p_tup:
-                    mut_map.setdefault(pid, []).append(i)
-        preds_list.append(p_tup)
-        for pid in p_tup:
-            users_sets[pid].add(i)
+                mutable_ids.add(i)
+                for pid in data_preds_sets[i]:
+                    mut_touched_args.setdefault(pid, []).append(i)
 
-    logical_users = tuple(tuple(sorted(us)) for us in users_sets)
-    mutable_op_topos = {k: tuple(v) for k, v in mut_map.items()}
+    # 2. Materialize explicit RAW / WAR / WAW ordering edges `E_ord` into the SAME DAG!
+    all_preds_sets: List[Set[int]] = [set(s) for s in data_preds_sets]
+    all_users_sets: List[Set[int]] = [set(s) for s in data_users_sets]
+
+    if mutable_ids:
+        for pid, muts in mut_touched_args.items():
+            readers = data_users_sets[pid]
+            for m in muts:
+                for r in readers:
+                    if r == m or nodes[r].op == "output":
+                        continue
+                    if m < r:
+                        # RAW: mutable op `m` must precede later reader `r`.
+                        all_preds_sets[r].add(m)
+                        all_users_sets[m].add(r)
+                    elif r < m:
+                        # WAR: earlier reader `r` must precede mutable op `m`.
+                        all_preds_sets[m].add(r)
+                        all_users_sets[r].add(m)
+            # WAW: preserve relative order among multiple mutations touching `pid`.
+            for idx_a in range(len(muts) - 1):
+                m1, m2 = muts[idx_a], muts[idx_a + 1]
+                all_preds_sets[m2].add(m1)
+                all_users_sets[m1].add(m2)
+
     return _SemanticGraph(
         gm=gm,
         nodes=nodes,
         node_to_id=node_to_id,
         specs=specs,
         covered_parent_owner=covered_parent_owner,
-        logical_preds=tuple(preds_list),
-        logical_users=logical_users,
-        mutable_op_topos=mutable_op_topos,
+        data_preds=tuple(tuple(sorted(s)) for s in data_preds_sets),
+        data_users=tuple(tuple(sorted(s)) for s in data_users_sets),
+        all_preds=tuple(tuple(sorted(s)) for s in all_preds_sets),
+        all_users=tuple(tuple(sorted(s)) for s in all_users_sets),
+        mutable_ids=mutable_ids,
         max_tensors=max_tensors,
         max_srfs=max_srfs,
         max_reduce_stages=max_reduce_stages,
@@ -1126,7 +1174,7 @@ def _build_semantic_graph(gm: fx.GraphModule) -> _SemanticGraph:
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: Authoritative Cluster Oracle + Incremental O(N) Fusion Planner
+# Stage 2: Exact Cluster Oracle + Incremental Small-to-Large Fusion Planner
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -1141,25 +1189,6 @@ class _ClusterFacts:
     max_in_topo: int
     min_out_topo: int
     node_stage: Dict[int, int]
-
-
-def _check_mutable_bounds(
-    read_span: Dict[int, Tuple[int, int]],
-    mutable_op_topos: Dict[int, Tuple[int, ...]],
-    max_in_topo: int,
-    min_out_topo: int,
-) -> Optional[Tuple[int, int]]:
-    for dep_id, (first_r, last_r) in read_span.items():
-        for mt in mutable_op_topos.get(dep_id, ()):
-            if first_r < mt < last_r:
-                return None
-            if mt < first_r:
-                max_in_topo = max(max_in_topo, mt)
-            elif mt > last_r:
-                min_out_topo = min(min_out_topo, mt)
-    if max_in_topo >= min_out_topo:
-        return None
-    return (max_in_topo, min_out_topo)
 
 
 def _compute_exact_reduce_depths(
@@ -1195,7 +1224,7 @@ def _verify_cluster_exact(
     members: Set[int],
     anchor_shape: Tuple[Any, ...],
 ) -> Optional[_ClusterFacts]:
-    """Authoritative full-recomputation oracle for cluster legality, liveness, and depths."""
+    """Authoritative full-recomputation oracle over unified DAG `E_data ∪ E_ord`."""
     ordered = tuple(sorted(members))
     depth_res = _compute_exact_reduce_depths(sg, ordered, members)
     if depth_res is None:
@@ -1207,17 +1236,9 @@ def _verify_cluster_exact(
     ext_srf_set: Set[int] = set()
     ext_srf_list: List[int] = []
     ext_outs: List[int] = []
-    read_span: Dict[int, Tuple[int, int]] = {}
     has_2d_anchor_in = False
     max_in_topo = -1
     min_out_topo = 1 << 30
-
-    def rec_read(pid: int, reader: int) -> None:
-        if pid in read_span:
-            lo, hi = read_span[pid]
-            read_span[pid] = (min(lo, reader), max(hi, reader))
-        else:
-            read_span[pid] = (reader, reader)
 
     for vid in ordered:
         sp = sg.specs[vid]
@@ -1236,10 +1257,6 @@ def _verify_cluster_exact(
                         ext_in_list.append(key)
                         if bcast == "full":
                             has_2d_anchor_in = True
-                    if pid > max_in_topo:
-                        max_in_topo = pid
-                    if sg.mutable_op_topos:
-                        rec_read(pid, vid)
             elif kind == "split":
                 pid = sg.node_to_id[op[1]]
                 if pid in members:
@@ -1249,41 +1266,31 @@ def _verify_cluster_exact(
                     ext_in_set.add(key)
                     ext_in_list.append(key)
                     has_2d_anchor_in = True
-                if pid > max_in_topo:
-                    max_in_topo = pid
-                if sg.mutable_op_topos:
-                    rec_read(pid, vid)
             elif kind == "srf":
                 sid = sg.node_to_id[op[1]]
                 if sid not in ext_srf_set:
                     ext_srf_set.add(sid)
                     ext_srf_list.append(sid)
-                if sid > max_in_topo:
-                    max_in_topo = sid
 
-        if sp.op_kind != "split_half":
-            has_ext_u = False
-            for uid in sg.logical_users[vid]:
-                if uid not in members:
-                    has_ext_u = True
-                    if uid < min_out_topo:
-                        min_out_topo = uid
-            if has_ext_u:
-                ext_outs.append(vid)
+        # Convexity over ALL edges (`E_data ∪ E_ord`).
+        for pid in sg.all_preds[vid]:
+            if pid not in members and pid > max_in_topo:
+                max_in_topo = pid
+        for uid in sg.all_users[vid]:
+            if uid not in members and uid < min_out_topo:
+                min_out_topo = uid
+
+        # Value liveness over `E_data` only.
+        if any(uid not in members for uid in sg.data_users[vid]):
+            ext_outs.append(vid)
 
     if not ext_outs or not has_2d_anchor_in:
+        return None
+    if max_in_topo >= min_out_topo:
         return None
     if len(ext_in_list) + len(ext_outs) > sg.max_tensors or len(ext_srf_list) > sg.max_srfs:
         return None
     if max_stage == 0 and any(sg.specs[o].is_row_scalar_out for o in ext_outs):
-        return None
-
-    if sg.mutable_op_topos:
-        mb = _check_mutable_bounds(read_span, sg.mutable_op_topos, max_in_topo, min_out_topo)
-        if mb is None:
-            return None
-        max_in_topo, min_out_topo = mb
-    elif max_in_topo >= min_out_topo:
         return None
 
     return _ClusterFacts(
@@ -1309,35 +1316,39 @@ class _IncrementalCluster:
     node_stage: Dict[int, int]
     max_stage: int = 0
     ext_in_counts: Dict[Tuple[int, str], int] = field(default_factory=dict)
-    ext_in_heap: List[Tuple[int, int]] = field(default_factory=list)  # (-pid, pid)
     ext_srf_counts: Dict[int, int] = field(default_factory=dict)
-    ext_out_user_counts: Dict[int, int] = field(default_factory=dict)  # vid -> # external logical users
-    ext_user_heap: List[Tuple[int, int, int]] = field(default_factory=list)  # (uid, vid, uid)
-    ext_read_span: Dict[int, Tuple[int, int]] = field(default_factory=dict)
+    ext_out_user_counts: Dict[int, int] = field(default_factory=dict)  # vid -> # external E_data users
+    # Lazy heaps over unified `E_data ∪ E_ord` edges (small-to-large `heappush`, ZERO full `heapify`).
+    ext_pred_heap: List[Tuple[int, int]] = field(default_factory=list)  # (-pid, pid)
+    ext_succ_heap: List[Tuple[int, int, int]] = field(default_factory=list)  # (uid, vid, uid)
     full_in_count: int = 0
     row_scalar_ext_out_count: int = 0
     max_in_topo: int = -1
     min_out_topo: int = 1 << 30
     valid: bool = False
 
-    def peek_max_in_topo(self) -> int:
-        while self.ext_in_heap:
-            neg_p, pid = self.ext_in_heap[0]
+    def peek_max_in_topo(self, extra_internal: Optional[Set[int]] = None) -> Tuple[int, List[Tuple[int, int]]]:
+        temp: List[Tuple[int, int]] = []
+        while self.ext_pred_heap:
+            neg_p, pid = self.ext_pred_heap[0]
             if pid in self.member_set:
-                heapq.heappop(self.ext_in_heap)
+                heapq.heappop(self.ext_pred_heap)
                 continue
-            return -neg_p
-        return -1
+            if extra_internal is not None and pid in extra_internal:
+                temp.append(heapq.heappop(self.ext_pred_heap))
+                continue
+            return -neg_p, temp
+        return -1, temp
 
-    def peek_min_out_topo(self, absorbed: int) -> Tuple[int, List[Tuple[int, int, int]]]:
+    def peek_min_out_topo(self, extra_internal: Optional[Set[int]] = None) -> Tuple[int, List[Tuple[int, int, int]]]:
         temp: List[Tuple[int, int, int]] = []
-        while self.ext_user_heap:
-            uid, vid, _ = self.ext_user_heap[0]
+        while self.ext_succ_heap:
+            uid, vid, _ = self.ext_succ_heap[0]
             if uid in self.member_set:
-                heapq.heappop(self.ext_user_heap)
+                heapq.heappop(self.ext_succ_heap)
                 continue
-            if uid == absorbed:
-                temp.append(heapq.heappop(self.ext_user_heap))
+            if extra_internal is not None and uid in extra_internal:
+                temp.append(heapq.heappop(self.ext_succ_heap))
                 continue
             return uid, temp
         return (1 << 30), temp
@@ -1354,7 +1365,6 @@ def _make_singleton_cluster(sg: _SemanticGraph, cid: int, vid: int) -> _Incremen
         max_stage=sp.reduce_stages,
     )
     ok = sp.reduce_stages <= sg.max_reduce_stages
-    max_in = -1
     for op in sp.operands:
         kind = op[0]
         if kind == "tensor":
@@ -1369,64 +1379,50 @@ def _make_singleton_cluster(sg: _SemanticGraph, cid: int, vid: int) -> _Incremen
                 cl.ext_in_counts[key] = 1
                 if bcast == "full":
                     cl.full_in_count += 1
-                heapq.heappush(cl.ext_in_heap, (-pid, pid))
             else:
                 cl.ext_in_counts[key] += 1
-            if pid > max_in:
-                max_in = pid
-            if sg.mutable_op_topos:
-                cl.ext_read_span[pid] = (vid, vid)
         elif kind == "split":
             pid = sg.node_to_id[op[1]]
             key = (pid, "split")
             if key not in cl.ext_in_counts:
                 cl.ext_in_counts[key] = 1
                 cl.full_in_count += 1
-                heapq.heappush(cl.ext_in_heap, (-pid, pid))
             else:
                 cl.ext_in_counts[key] += 1
-            if pid > max_in:
-                max_in = pid
-            if sg.mutable_op_topos:
-                cl.ext_read_span[pid] = (vid, vid)
         elif kind == "srf":
             sid = sg.node_to_id[op[1]]
-            if sid not in cl.ext_srf_counts:
-                cl.ext_srf_counts[sid] = 1
-                heapq.heappush(cl.ext_in_heap, (-sid, sid))
-            else:
-                cl.ext_srf_counts[sid] += 1
-            if sid > max_in:
-                max_in = sid
+            cl.ext_srf_counts[sid] = cl.ext_srf_counts.get(sid, 0) + 1
+
+    max_in = -1
+    for pid in sg.all_preds[vid]:
+        heapq.heappush(cl.ext_pred_heap, (-pid, pid))
+        if pid > max_in:
+            max_in = pid
 
     min_out = 1 << 30
-    lusers = sg.logical_users[vid]
-    if sp.op_kind != "split_half" and lusers:
-        cl.ext_out_user_counts[vid] = len(lusers)
+    for uid in sg.all_users[vid]:
+        heapq.heappush(cl.ext_succ_heap, (uid, vid, uid))
+        if uid < min_out:
+            min_out = uid
+
+    dusers = sg.data_users[vid]
+    if dusers:
+        cl.ext_out_user_counts[vid] = len(dusers)
         if sp.is_row_scalar_out:
             cl.row_scalar_ext_out_count = 1
-        for uid in lusers:
-            heapq.heappush(cl.ext_user_heap, (uid, vid, uid))
-            if uid < min_out:
-                min_out = uid
 
-    if ok and cl.ext_out_user_counts and cl.full_in_count > 0:
-        if sg.mutable_op_topos:
-            mb = _check_mutable_bounds(cl.ext_read_span, sg.mutable_op_topos, max_in, min_out)
-            if mb is None:
-                ok = False
-            else:
-                max_in, min_out = mb
-        if (
-            ok
-            and max_in < min_out
-            and len(cl.ext_in_counts) + len(cl.ext_out_user_counts) <= sg.max_tensors
-            and len(cl.ext_srf_counts) <= sg.max_srfs
-            and (cl.max_stage > 0 or cl.row_scalar_ext_out_count == 0)
-        ):
-            cl.max_in_topo = max_in
-            cl.min_out_topo = min_out
-            cl.valid = True
+    if (
+        ok
+        and cl.ext_out_user_counts
+        and cl.full_in_count > 0
+        and max_in < min_out
+        and len(cl.ext_in_counts) + len(cl.ext_out_user_counts) <= sg.max_tensors
+        and len(cl.ext_srf_counts) <= sg.max_srfs
+        and (cl.max_stage > 0 or cl.row_scalar_ext_out_count == 0)
+    ):
+        cl.max_in_topo = max_in
+        cl.min_out_topo = min_out
+        cl.valid = True
     return cl
 
 
@@ -1436,13 +1432,12 @@ def _try_extend_cluster(sg: _SemanticGraph, cl: _IncrementalCluster, vid: int) -
     in_stage = 0
     new_ext_keys: List[Tuple[int, str]] = []
     new_srfs: List[int] = []
-    internal_deps: Set[int] = set()
+    internal_data_deps: Set[int] = set()
     added_ext_in = 0
     added_full_in = 0
     added_srfs = 0
     seen_new_keys: Set[Tuple[int, str]] = set()
     seen_new_srfs: Set[int] = set()
-    new_max_in = cl.peek_max_in_topo()
 
     for op in sp.operands:
         kind = op[0]
@@ -1453,7 +1448,7 @@ def _try_extend_cluster(sg: _SemanticGraph, cl: _IncrementalCluster, vid: int) -
                 if dsp.is_row_scalar_out and not sp.is_row_scalar_out and not dsp.keepdim:
                     return False
                 in_stage = max(in_stage, cl.node_stage[pid])
-                internal_deps.add(pid)
+                internal_data_deps.add(pid)
             else:
                 dep_v = _node_val(op[1])
                 bcast = _classify_bcast(dep_v.shape, cl.anchor_shape)
@@ -1466,8 +1461,6 @@ def _try_extend_cluster(sg: _SemanticGraph, cl: _IncrementalCluster, vid: int) -
                     added_ext_in += 1
                     if bcast == "full":
                         added_full_in += 1
-                if pid > new_max_in:
-                    new_max_in = pid
         elif kind == "split":
             pid = sg.node_to_id[op[1]]
             if pid in cl.member_set:
@@ -1478,16 +1471,12 @@ def _try_extend_cluster(sg: _SemanticGraph, cl: _IncrementalCluster, vid: int) -
                 seen_new_keys.add(key)
                 added_ext_in += 1
                 added_full_in += 1
-            if pid > new_max_in:
-                new_max_in = pid
         elif kind == "srf":
             sid = sg.node_to_id[op[1]]
             new_srfs.append(sid)
             if sid not in cl.ext_srf_counts and sid not in seen_new_srfs:
                 seen_new_srfs.add(sid)
                 added_srfs += 1
-            if sid > new_max_in:
-                new_max_in = sid
 
     my_stage = in_stage + sp.reduce_stages
     if my_stage > sg.max_reduce_stages:
@@ -1496,22 +1485,23 @@ def _try_extend_cluster(sg: _SemanticGraph, cl: _IncrementalCluster, vid: int) -
 
     removed_out = 0
     removed_row_scalar_out = 0
-    for pid in internal_deps:
+    for pid in internal_data_deps:
         if cl.ext_out_user_counts.get(pid, 0) == 1:
             removed_out += 1
             if sg.specs[pid].is_row_scalar_out:
                 removed_row_scalar_out += 1
 
-    lusers = sg.logical_users[vid]
-    v_is_ext_out = sp.op_kind != "split_half" and len(lusers) > 0
-    added_out = 1 if v_is_ext_out else 0
-    added_row_scalar_out = 1 if (v_is_ext_out and sp.is_row_scalar_out) else 0
-
-    new_n_out = len(cl.ext_out_user_counts) - removed_out + added_out
+    dusers = sg.data_users[vid]
+    v_is_ext_out = len(dusers) > 0
+    new_n_out = len(cl.ext_out_user_counts) - removed_out + (1 if v_is_ext_out else 0)
     new_n_in = len(cl.ext_in_counts) + added_ext_in
     new_n_srfs = len(cl.ext_srf_counts) + added_srfs
     new_full_in = cl.full_in_count + added_full_in
-    new_row_scalar_out = cl.row_scalar_ext_out_count - removed_row_scalar_out + added_row_scalar_out
+    new_row_scalar_out = (
+        cl.row_scalar_ext_out_count
+        - removed_row_scalar_out
+        + (1 if (v_is_ext_out and sp.is_row_scalar_out) else 0)
+    )
 
     if new_n_out == 0 or new_full_in == 0:
         return False
@@ -1520,55 +1510,37 @@ def _try_extend_cluster(sg: _SemanticGraph, cl: _IncrementalCluster, vid: int) -
     if new_max_stage == 0 and new_row_scalar_out > 0:
         return False
 
-    heap_min_out, temp_popped = cl.peek_min_out_topo(vid)
-    new_min_out = heap_min_out
-    if v_is_ext_out and lusers[0] < new_min_out:
-        new_min_out = lusers[0]
+    # Convexity over unified `E_data ∪ E_ord` via lazy heaps (amortized O(deg(vid) log V)).
+    new_max_in, _ = cl.peek_max_in_topo()
+    for pid in sg.all_preds[vid]:
+        if pid not in cl.member_set and pid > new_max_in:
+            new_max_in = pid
 
-    if sg.mutable_op_topos:
-        tentative_span = dict(cl.ext_read_span)
-        for pid, _b in new_ext_keys:
-            if pid in tentative_span:
-                lo, hi = tentative_span[pid]
-                tentative_span[pid] = (min(lo, vid), max(hi, vid))
-            else:
-                tentative_span[pid] = (vid, vid)
-        mb = _check_mutable_bounds(tentative_span, sg.mutable_op_topos, new_max_in, new_min_out)
-        if mb is None:
-            for item in temp_popped:
-                heapq.heappush(cl.ext_user_heap, item)
-            return False
-        new_max_in, new_min_out = mb
-    elif new_max_in >= new_min_out:
-        for item in temp_popped:
-            heapq.heappush(cl.ext_user_heap, item)
+    new_min_out, temp_succ = cl.peek_min_out_topo({vid})
+    ausers = sg.all_users[vid]
+    if ausers and ausers[0] < new_min_out:
+        new_min_out = ausers[0]
+
+    if new_max_in >= new_min_out:
+        for item in temp_succ:
+            heapq.heappush(cl.ext_succ_heap, item)
         return False
 
-    # Commit in-place in O(deg(vid)).
+    # Commit in-place in O(deg(vid) log V).
     cl.members.append(vid)
     cl.member_set.add(vid)
     cl.node_stage[vid] = my_stage
     cl.max_stage = new_max_stage
     for key in new_ext_keys:
-        pid, _b = key
-        if key not in cl.ext_in_counts:
-            cl.ext_in_counts[key] = 1
-            heapq.heappush(cl.ext_in_heap, (-pid, pid))
-        else:
-            cl.ext_in_counts[key] += 1
-        if sg.mutable_op_topos:
-            if pid in cl.ext_read_span:
-                lo, hi = cl.ext_read_span[pid]
-                cl.ext_read_span[pid] = (min(lo, vid), max(hi, vid))
-            else:
-                cl.ext_read_span[pid] = (vid, vid)
+        cl.ext_in_counts[key] = cl.ext_in_counts.get(key, 0) + 1
     for sid in new_srfs:
-        if sid not in cl.ext_srf_counts:
-            cl.ext_srf_counts[sid] = 1
-            heapq.heappush(cl.ext_in_heap, (-sid, sid))
-        else:
-            cl.ext_srf_counts[sid] += 1
-    for pid in internal_deps:
+        cl.ext_srf_counts[sid] = cl.ext_srf_counts.get(sid, 0) + 1
+    for pid in sg.all_preds[vid]:
+        if pid not in cl.member_set:
+            heapq.heappush(cl.ext_pred_heap, (-pid, pid))
+    for uid in ausers:
+        heapq.heappush(cl.ext_succ_heap, (uid, vid, uid))
+    for pid in internal_data_deps:
         if pid in cl.ext_out_user_counts:
             cnt = cl.ext_out_user_counts[pid] - 1
             if cnt <= 0:
@@ -1576,9 +1548,7 @@ def _try_extend_cluster(sg: _SemanticGraph, cl: _IncrementalCluster, vid: int) -
             else:
                 cl.ext_out_user_counts[pid] = cnt
     if v_is_ext_out:
-        cl.ext_out_user_counts[vid] = len(lusers)
-        for uid in lusers:
-            heapq.heappush(cl.ext_user_heap, (uid, vid, uid))
+        cl.ext_out_user_counts[vid] = len(dusers)
     cl.full_in_count = new_full_in
     cl.row_scalar_ext_out_count = new_row_scalar_out
     cl.max_in_topo = new_max_in
@@ -1592,16 +1562,20 @@ def _try_merge_clusters_with_node(
     cl_group: List[_IncrementalCluster],
     vid: int,
 ) -> Optional[_IncrementalCluster]:
-    """Merge >=2 producer clusters + `vid` with exact cross-cluster reduction depth & small-to-large."""
+    """Merge >=2 producer clusters + `vid` with exact depth recurrence & small-to-large heap merge."""
     sp = sg.specs[vid]
     anchor_shape = sp.anchor_shape
     host = max(cl_group, key=lambda c: len(c.members))
     others = [c for c in cl_group if c is not host]
 
-    def in_union(nid: int) -> bool:
-        return nid == vid or any(nid in c.member_set for c in cl_group)
+    extra_internal: Set[int] = {vid}
+    for c in others:
+        extra_internal.update(c.member_set)
 
-    # 1. Check `vid` operands & tentative reduction depth.
+    def in_union(nid: int) -> bool:
+        return nid in host.member_set or nid in extra_internal
+
+    # 1. Check `vid` operands & local reduction depth.
     in_stage = 0
     v_ext_keys: List[Tuple[int, str]] = []
     v_srfs: List[int] = []
@@ -1638,7 +1612,7 @@ def _try_merge_clusters_with_node(
         return None
     new_max_stage = max(my_stage, *(c.max_stage for c in cl_group))
 
-    # 2. Union O(1)-size boundary inputs (<= max_tensors) & detect inter-cluster internal edges.
+    # 2. Union O(1)-size boundary inputs & detect cross-cluster internal edges.
     merged_in: Dict[Tuple[int, str], int] = {}
     has_cross_cluster_edge = False
     for c in cl_group:
@@ -1659,13 +1633,9 @@ def _try_merge_clusters_with_node(
     if full_in == 0:
         return None
 
-    # Exact cross-cluster reduction depth recurrence whenever inter-cluster edges become internal
-    # AND combined reduction stages could exceed `max_reduce_stages` (fixes `a=S(x); a+S(a)`!).
     exact_node_stage: Optional[Dict[int, int]] = None
     if has_cross_cluster_edge and (sum(c.max_stage for c in cl_group) + sp.reduce_stages > sg.max_reduce_stages):
-        union_set: Set[int] = {vid}
-        for c in cl_group:
-            union_set.update(c.member_set)
+        union_set = host.member_set | extra_internal
         depth_res = _compute_exact_reduce_depths(sg, sorted(union_set), union_set)
         if depth_res is None:
             return None
@@ -1680,24 +1650,16 @@ def _try_merge_clusters_with_node(
     if len(merged_srfs) > sg.max_srfs:
         return None
 
-    # 3. Union O(1)-size boundary outputs using normalized logical users.
+    # 3. Union O(1)-size boundary value outputs (`E_data`).
     merged_out: Dict[int, int] = {}
-    min_out = 1 << 30
     for c in cl_group:
         for m in c.ext_out_user_counts:
-            ext_u = 0
-            for uid in sg.logical_users[m]:
-                if not in_union(uid):
-                    ext_u += 1
-                    if uid < min_out:
-                        min_out = uid
+            ext_u = sum(1 for uid in sg.data_users[m] if not in_union(uid))
             if ext_u > 0:
                 merged_out[m] = ext_u
-    lusers = sg.logical_users[vid]
-    if sp.op_kind != "split_half" and lusers:
-        merged_out[vid] = len(lusers)
-        if lusers[0] < min_out:
-            min_out = lusers[0]
+    dusers = sg.data_users[vid]
+    if dusers:
+        merged_out[vid] = len(dusers)
 
     if not merged_out or len(merged_in) + len(merged_out) > sg.max_tensors:
         return None
@@ -1705,61 +1667,80 @@ def _try_merge_clusters_with_node(
     if new_max_stage == 0 and row_scalar_out > 0:
         return None
 
-    max_in = -1
-    for pid, _b in merged_in:
-        if pid > max_in:
-            max_in = pid
-    for sid in merged_srfs:
-        if sid > max_in:
-            max_in = sid
+    # 4. Exact convexity over unified `E_data ∪ E_ord` via lazy heap peeks (ZERO full `heapify`!).
+    #    For `host`, peek skipping `extra_internal`; for `others` + `vid`, peek skipping `union`.
+    restored_preds: List[Tuple[_IncrementalCluster, List[Tuple[int, int]]]] = []
+    restored_succs: List[Tuple[_IncrementalCluster, List[Tuple[int, int, int]]]] = []
 
-    merged_span: Dict[int, Tuple[int, int]] = {}
-    if sg.mutable_op_topos:
-        for c in cl_group:
-            for pid, (lo, hi) in c.ext_read_span.items():
-                if in_union(pid):
-                    continue
-                if pid in merged_span:
-                    p_lo, p_hi = merged_span[pid]
-                    merged_span[pid] = (min(p_lo, lo), max(p_hi, hi))
-                else:
-                    merged_span[pid] = (lo, hi)
-        for pid, _b in v_ext_keys:
-            if pid in merged_span:
-                p_lo, p_hi = merged_span[pid]
-                merged_span[pid] = (min(p_lo, vid), max(p_hi, vid))
-            else:
-                merged_span[pid] = (vid, vid)
-        mb = _check_mutable_bounds(merged_span, sg.mutable_op_topos, max_in, min_out)
-        if mb is None:
-            return None
-        max_in, min_out = mb
-    elif max_in >= min_out:
+    max_in = -1
+    h_in, h_tp = host.peek_max_in_topo(extra_internal)
+    restored_preds.append((host, h_tp))
+    if h_in > max_in:
+        max_in = h_in
+    for c in others:
+        c_excl = host.member_set | extra_internal
+        c_in, c_tp = c.peek_max_in_topo(c_excl)
+        restored_preds.append((c, c_tp))
+        if c_in > max_in:
+            max_in = c_in
+    for pid in sg.all_preds[vid]:
+        if not in_union(pid) and pid > max_in:
+            max_in = pid
+
+    min_out = 1 << 30
+    h_out, h_ts = host.peek_min_out_topo(extra_internal)
+    restored_succs.append((host, h_ts))
+    if h_out < min_out:
+        min_out = h_out
+    for c in others:
+        c_excl = host.member_set | extra_internal
+        c_out, c_ts = c.peek_min_out_topo(c_excl)
+        restored_succs.append((c, c_ts))
+        if c_out < min_out:
+            min_out = c_out
+    ausers = sg.all_users[vid]
+    if ausers and ausers[0] < min_out:
+        min_out = ausers[0]
+
+    if max_in >= min_out:
+        for c, items in restored_preds:
+            for item in items:
+                heapq.heappush(c.ext_pred_heap, item)
+        for c, items in restored_succs:
+            for item in items:
+                heapq.heappush(c.ext_succ_heap, item)
         return None
 
-    # 4. Commit via small-to-large absorption into `host`.
+    # 5. Commit via small-to-large absorption: push ONLY smaller clusters' live heap items into `host`!
     for c in others:
         host.members.extend(c.members)
         host.member_set.update(c.member_set)
         host.node_stage.update(c.node_stage)
-        host.ext_user_heap.extend(c.ext_user_heap)
     host.members.append(vid)
     host.member_set.add(vid)
     if exact_node_stage is not None:
         host.node_stage = exact_node_stage
     else:
         host.node_stage[vid] = my_stage
+
+    for c in others:
+        for item in c.ext_pred_heap:
+            if item[1] not in host.member_set:
+                heapq.heappush(host.ext_pred_heap, item)
+        for item in c.ext_succ_heap:
+            if item[2] not in host.member_set:
+                heapq.heappush(host.ext_succ_heap, item)
+    for pid in sg.all_preds[vid]:
+        if pid not in host.member_set:
+            heapq.heappush(host.ext_pred_heap, (-pid, pid))
+    for uid in ausers:
+        if uid not in host.member_set:
+            heapq.heappush(host.ext_succ_heap, (uid, vid, uid))
+
     host.max_stage = new_max_stage
     host.ext_in_counts = merged_in
-    host.ext_in_heap = [(-pid, pid) for pid, _b in merged_in] + [(-sid, sid) for sid in merged_srfs]
-    heapq.heapify(host.ext_in_heap)
     host.ext_srf_counts = merged_srfs
     host.ext_out_user_counts = merged_out
-    if sp.op_kind != "split_half":
-        for uid in lusers:
-            host.ext_user_heap.append((uid, vid, uid))
-    heapq.heapify(host.ext_user_heap)
-    host.ext_read_span = merged_span
     host.full_in_count = full_in
     host.row_scalar_ext_out_count = row_scalar_out
     host.max_in_topo = max_in
@@ -1773,26 +1754,26 @@ def _evaluate_cluster_profitability(
     members: Sequence[int],
     ext_out_set: Set[int],
 ) -> Tuple[bool, int, int]:
-    """Physical cost check: returns `(is_profitable, real_ops, eliminated_hbm_bytes)`."""
+    """Return `(is_profitable, real_ops, estimated_eliminated_logical_bytes)`."""
     real_ops = 0
     has_split = False
     self_prof = False
     eliminated_intermediates = 0
-    eliminated_hbm_bytes = 0
+    est_logical_bytes = 0
 
     for vid in members:
         sp = sg.specs[vid]
         real_ops += sp.op_weight
-        if sp.op_kind == "split_half":
+        if any(op[0] == "split" for op in sp.operands):
             has_split = True
         if sp.self_profitable:
             self_prof = True
-        if vid not in ext_out_set and sp.op_kind not in ("split_half", "identity"):
+        if vid not in ext_out_set and sp.op_kind != "identity":
             eliminated_intermediates += 1
             b = _concrete_tensor_bytes(_node_val(sg.nodes[vid]))
             if b is not None:
-                # Eliminating an intermediate tensor saves 1 HBM write + 1 HBM read.
-                eliminated_hbm_bytes += 2 * b
+                # Logical estimate: 1 intermediate tensor avoided = 1 write + 1 read.
+                est_logical_bytes += 2 * b
 
     eliminated_launches = max(0, real_ops - 1)
     is_profitable = (
@@ -1801,14 +1782,13 @@ def _evaluate_cluster_profitability(
         or (has_split and real_ops >= 1)
         or self_prof
     )
-    return is_profitable, real_ops, eliminated_hbm_bytes
+    return is_profitable, real_ops, est_logical_bytes
 
 
 def _plan_partitions(sg: _SemanticGraph) -> Tuple[Dict[int, int], Dict[int, _IncrementalCluster]]:
     """Produce single-source-of-truth `partition[node_id] = cluster_id` over read-only `sg`."""
     partition: Dict[int, int] = {}
     active_clusters: Dict[int, _IncrementalCluster] = {}
-    split_src_to_cid: Dict[int, int] = {}
     next_cid = 0
 
     for vid in range(len(sg.nodes)):
@@ -1828,15 +1808,6 @@ def _plan_partitions(sg: _SemanticGraph) -> Tuple[Dict[int, int], Dict[int, _Inc
                         seen_cids.add(cid)
                         cand_cids.append(cid)
 
-        if sp.op_kind == "split_half":
-            src_id = sg.node_to_id[sp.operands[0][1]]
-            sib_cid = split_src_to_cid.get(src_id, -1)
-            if sib_cid >= 0 and sib_cid not in seen_cids and sib_cid in active_clusters:
-                cl = active_clusters[sib_cid]
-                if _shape_eq(cl.anchor_shape, sp.anchor_shape):
-                    seen_cids.add(sib_cid)
-                    cand_cids.append(sib_cid)
-
         chosen_cid = -1
         if len(cand_cids) == 1:
             cl = active_clusters[cand_cids[0]]
@@ -1852,8 +1823,6 @@ def _plan_partitions(sg: _SemanticGraph) -> Tuple[Dict[int, int], Dict[int, _Inc
                         active_clusters.pop(c.cid, None)
                         for m in c.members:
                             partition[m] = host.cid
-                            if sg.specs[m].op_kind == "split_half":
-                                split_src_to_cid[sg.node_to_id[sg.specs[m].operands[0][1]]] = host.cid
                 partition[vid] = host.cid
                 chosen_cid = host.cid
             else:
@@ -1871,10 +1840,6 @@ def _plan_partitions(sg: _SemanticGraph) -> Tuple[Dict[int, int], Dict[int, _Inc
             new_cl = _make_singleton_cluster(sg, cid, vid)
             active_clusters[cid] = new_cl
             partition[vid] = cid
-            chosen_cid = cid
-
-        if sp.op_kind == "split_half":
-            split_src_to_cid[sg.node_to_id[sp.operands[0][1]]] = chosen_cid
 
     return partition, active_clusters
 
@@ -1892,7 +1857,7 @@ def _lower_cluster_to_kernel(
     kernel_name: str,
 ) -> Tuple[Any, List[int], List[int], List[int]]:
     """Build `_C.CodegenKernel` from a validated cluster using normalized logical liveness."""
-    phys_inputs: List[Tuple[int, str, str]] = []  # (pid, dtype, bcast)
+    phys_inputs: List[Tuple[int, str, str]] = []
     phys_idx_map: Dict[Tuple[int, str], int] = {}
     val_for_input: Dict[Tuple[int, str, int], int] = {}
 
@@ -1981,24 +1946,31 @@ def _lower_cluster_to_kernel(
     for vid in ordered_members:
         sp = sg.specs[vid]
         ok = sp.op_kind
-        if ok in ("split_half", "identity"):
+        if ok == "identity":
             node_val_id[vid] = resolve_op(sp.operands[0])
         elif ok == "square":
             a = resolve_op(sp.operands[0])
             node_val_id[vid] = emit("mul", a, a)
         elif ok == "logical_not":
-            a = resolve_op(sp.operands[0])
-            node_val_id[vid] = emit("cmp_eq", a, emit_const(0.0))
+            node_val_id[vid] = emit("cmp_eq", resolve_op(sp.operands[0]), emit_const(0.0))
         elif ok == "logical_and":
-            a = resolve_op(sp.operands[0])
-            b = resolve_op(sp.operands[1])
             z = emit_const(0.0)
-            node_val_id[vid] = emit("mul", emit("cmp_ne", a, z), emit("cmp_ne", b, z))
+            node_val_id[vid] = emit(
+                "mul",
+                emit("cmp_ne", resolve_op(sp.operands[0]), z),
+                emit("cmp_ne", resolve_op(sp.operands[1]), z),
+            )
         elif ok == "logical_or":
-            a = resolve_op(sp.operands[0])
-            b = resolve_op(sp.operands[1])
             z = emit_const(0.0)
-            node_val_id[vid] = emit("cmp_ne", emit("add", emit("cmp_ne", a, z), emit("cmp_ne", b, z)), z)
+            node_val_id[vid] = emit(
+                "cmp_ne",
+                emit(
+                    "add",
+                    emit("cmp_ne", resolve_op(sp.operands[0]), z),
+                    emit("cmp_ne", resolve_op(sp.operands[1]), z),
+                ),
+                z,
+            )
         elif ok in (
             "neg",
             "abs",
@@ -2081,12 +2053,11 @@ def _lower_cluster_to_kernel(
         else:
             raise ValueError(f"Unsupported op_kind in lowering: {ok}")
 
-    # Physical outputs are uniquely determined by normalized logical liveness!
+    # Physical outputs are uniquely determined by normalized logical data liveness.
     out_ids: List[int] = [
         vid
         for vid in ordered_members
-        if sg.specs[vid].op_kind != "split_half"
-        and any(uid not in member_set for uid in sg.logical_users[vid])
+        if any(uid not in member_set for uid in sg.data_users[vid])
     ]
     out_specs = [
         (node_val_id[vid], sg.specs[vid].out_dtype, sg.specs[vid].is_row_scalar_out, sg.specs[vid].keepdim)
@@ -2107,7 +2078,7 @@ def _lower_cluster_to_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Stage 3: One-Shot Kahn Topological Execution Graph Emitter
+# Stage 3: One-Shot Kahn Topological Emitter Over Contracted Unified DAG
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -2127,94 +2098,96 @@ def _emit_execution_graph(
     sg: _SemanticGraph,
     lowered: Dict[int, _LoweredCluster],
 ) -> fx.GraphModule:
-    """Emit a brand-new `fx.GraphModule` in exact Kahn topological order of the contracted DAG."""
+    """Contract clusters over unified DAG `E_data ∪ E_ord` and emit a fresh `fx.GraphModule`.
+
+    Only nodes reachable backwards from `output` or side-effecting (`mutable_ids`) nodes
+    are emitted — dead `split`/`getitem` views vanish automatically while escaping views
+    (e.g. `a, b = x.chunk(2, -1); return a * b, a`) remain live with zero special cases.
+    """
     if not lowered:
         return sg.gm
 
-    # Map every node id to its execution unit:
-    #   ("cluster", cid) for fused members & their covered wrappers
-    #   ("node", vid)    for unfused non-placeholder / non-output FX nodes
     node_to_unit: Dict[int, Tuple[str, int]] = {}
-    elided_ids: Set[int] = set()
     for cid, lc in lowered.items():
         for vid in lc.member_set:
             node_to_unit[vid] = ("cluster", cid)
         for cov_id in lc.covered_ids:
             node_to_unit[cov_id] = ("cluster", cid)
-            elided_ids.add(cov_id)
-
-    # Also elide pure `split`/`chunk` parents whose every user is a fused `split_half`!
-    for vid, n in enumerate(sg.nodes):
-        if vid in node_to_unit or n.op in ("placeholder", "get_attr", "output"):
-            continue
-        if n.op == "call_function" and n.target in (
-            torch.ops.aten.split.Tensor,
-            torch.ops.aten.chunk.default,
-        ):
-            if n.users and all(
-                sg.node_to_id[u] in node_to_unit
-                and sg.specs.get(sg.node_to_id[u]) is not None
-                and sg.specs[sg.node_to_id[u]].op_kind == "split_half"
-                for u in n.users
-            ):
-                elided_ids.add(vid)
-
-    units: List[Tuple[str, int]] = []
-    unit_orig_topo: Dict[Tuple[str, int], int] = {}
-    for cid, lc in lowered.items():
-        u = ("cluster", cid)
-        units.append(u)
-        unit_orig_topo[u] = lc.first_topo
 
     for vid, n in enumerate(sg.nodes):
         if n.op in ("placeholder", "get_attr", "output"):
             continue
-        if vid in node_to_unit or vid in elided_ids:
-            continue
-        u = ("node", vid)
-        node_to_unit[vid] = u
-        units.append(u)
-        unit_orig_topo[u] = vid
+        if vid not in node_to_unit:
+            node_to_unit[vid] = ("node", vid)
 
-    # Build contracted DAG dependencies between units (including mutable-op ordering edges).
+    # Backwards reachability from `output` and mutable/opaque side-effecting ops determines
+    # exact live units (automatically keeping escaping `split`/`getitem` views and dropping dead ones).
+    live_units: Set[Tuple[str, int]] = set()
+    worklist: List[Tuple[str, int]] = []
+
+    def mark_live(u: Optional[Tuple[str, int]]) -> None:
+        if u is not None and u not in live_units:
+            live_units.add(u)
+            worklist.append(u)
+
+    for vid, n in enumerate(sg.nodes):
+        if n.op == "output":
+            for arg in _extract_nodes(n.args) + _extract_nodes(n.kwargs):
+                pid = sg.node_to_id.get(arg, -1)
+                if pid >= 0:
+                    mark_live(node_to_unit.get(pid))
+        elif vid in sg.mutable_ids or n.op == "call_module":
+            mark_live(node_to_unit.get(vid))
+
+    while worklist:
+        u = worklist.pop()
+        if u[0] == "cluster":
+            lc = lowered[u[1]]
+            for vid in lc.member_set:
+                for pid in sg.all_preds[vid]:
+                    if pid not in lc.member_set:
+                        mark_live(node_to_unit.get(pid))
+        else:
+            vid = u[1]
+            orig_n = sg.nodes[vid]
+            for arg in _extract_nodes(orig_n.args) + _extract_nodes(orig_n.kwargs):
+                pid = sg.node_to_id.get(arg, -1)
+                if pid >= 0:
+                    mark_live(node_to_unit.get(pid))
+            for pid in sg.all_preds[vid]:
+                mark_live(node_to_unit.get(pid))
+
+    units: List[Tuple[str, int]] = list(live_units)
+    unit_orig_topo: Dict[Tuple[str, int], int] = {
+        u: (lowered[u[1]].first_topo if u[0] == "cluster" else u[1]) for u in units
+    }
+
+    # Contract unified `E_data ∪ E_ord` edges onto live units (mathematically lossless!).
     unit_preds: Dict[Tuple[str, int], Set[Tuple[str, int]]] = {u: set() for u in units}
     unit_users: Dict[Tuple[str, int], Set[Tuple[str, int]]] = {u: set() for u in units}
 
-    def add_edge(src_u: Tuple[str, int], dst_u: Tuple[str, int]) -> None:
-        if src_u != dst_u and src_u in unit_preds and dst_u in unit_preds:
+    def add_edge(src_u: Optional[Tuple[str, int]], dst_u: Tuple[str, int]) -> None:
+        if src_u is not None and src_u != dst_u and src_u in unit_preds:
             if src_u not in unit_preds[dst_u]:
                 unit_preds[dst_u].add(src_u)
                 unit_users[src_u].add(dst_u)
 
-    for cid, lc in lowered.items():
-        dst_u = ("cluster", cid)
-        for pid in lc.in_ids + lc.srf_ids:
-            src_u = node_to_unit.get(pid)
-            if src_u is not None:
-                add_edge(src_u, dst_u)
-        # Preserve ordering relative to any unfunctionalized mutable custom op touching inputs.
-        if sg.mutable_op_topos:
-            first_m = min(lc.member_set)
-            last_m = max(lc.member_set)
-            for pid in lc.in_ids:
-                for mt in sg.mutable_op_topos.get(pid, ()):
-                    mut_u = node_to_unit.get(mt)
-                    if mut_u is not None:
-                        if mt < first_m:
-                            add_edge(mut_u, dst_u)
-                        elif mt > last_m:
-                            add_edge(dst_u, mut_u)
-
-    for vid, n in enumerate(sg.nodes):
-        dst_u = node_to_unit.get(vid)
-        if dst_u is None or dst_u[0] != "node":
-            continue
-        for arg in _extract_nodes(n.args) + _extract_nodes(n.kwargs):
-            pid = sg.node_to_id.get(arg, -1)
-            if pid >= 0:
-                src_u = node_to_unit.get(pid)
-                if src_u is not None:
-                    add_edge(src_u, dst_u)
+    for u in units:
+        if u[0] == "cluster":
+            lc = lowered[u[1]]
+            for vid in lc.member_set:
+                for pid in sg.all_preds[vid]:
+                    if pid not in lc.member_set:
+                        add_edge(node_to_unit.get(pid), u)
+        else:
+            vid = u[1]
+            orig_n = sg.nodes[vid]
+            for arg in _extract_nodes(orig_n.args) + _extract_nodes(orig_n.kwargs):
+                pid = sg.node_to_id.get(arg, -1)
+                if pid >= 0:
+                    add_edge(node_to_unit.get(pid), u)
+            for pid in sg.all_preds[vid]:
+                add_edge(node_to_unit.get(pid), u)
 
     # Kahn topological sort with min-heap tie-breaking on original topological position.
     indeg: Dict[Tuple[str, int], int] = {u: len(ps) for u, ps in unit_preds.items()}
@@ -2240,14 +2213,12 @@ def _emit_execution_graph(
     val_map: Dict[fx.Node, fx.Node] = {}
     new_submodules: Dict[str, torch.nn.Module] = {}
 
-    # 1. Emit placeholders and get_attr nodes first in original order.
     for n in sg.nodes:
         if n.op in ("placeholder", "get_attr"):
             nn = new_graph.node_copy(n, lambda x: val_map[x])
             nn.meta = dict(n.meta)
             val_map[n] = nn
 
-    # 2. Emit every unit in verified Kahn topological order.
     kernel_idx = 0
     for kind, uid in topo_units:
         if kind == "node":
@@ -2282,14 +2253,11 @@ def _emit_execution_graph(
                     gi.meta["example_value"] = _node_val(onode)
                     val_map[onode] = gi
 
-    # 3. Emit output node.
     for n in sg.nodes:
         if n.op == "output":
             nn = new_graph.node_copy(n, lambda x: val_map[x])
             nn.meta = dict(n.meta)
 
-    # Assemble root dict with existing referenced modules/attrs + new VLIW runners so
-    # `fx.GraphModule` never mutates `sg.gm` and resolves every `call_module` / `get_attr`.
     root_dict: Dict[str, Any] = dict(new_submodules)
     for n in sg.nodes:
         if n.op == "call_module":
@@ -2307,8 +2275,31 @@ def _emit_execution_graph(
     return fx.GraphModule(root_dict, new_graph)
 
 
+def _verify_emitted_graph(new_gm: fx.GraphModule) -> None:
+    """Independent post-emit verifier checking topological validity, HW limits, and zero dead outputs."""
+    max_tensors, max_srfs, _max_stages = _get_codegen_limits()
+    seen: Set[fx.Node] = set()
+    for n in new_gm.graph.nodes:
+        for arg in _extract_nodes(n.args) + _extract_nodes(n.kwargs):
+            if arg not in seen:
+                raise AssertionError(f"Post-emit verifier: node {n.name} reads undefined {arg.name}")
+        seen.add(n)
+        if n.op == "call_module" and str(n.target).startswith("_gaudi_codegen_"):
+            runner = new_gm.get_submodule(str(n.target))
+            k = runner._kernel
+            assert k.num_inputs + k.num_outputs <= max_tensors
+            assert k.num_srfs <= max_srfs
+            if k.num_outputs == 1:
+                assert len(n.users) > 0, f"Post-emit verifier: dead single-output kernel {n.name}"
+            else:
+                used_slots = {u.args[1] for u in n.users if u.target is operator.getitem and len(u.users) > 0}
+                assert len(used_slots) == k.num_outputs, (
+                    f"Post-emit verifier: kernel {n.name} has {k.num_outputs} outputs, only {len(used_slots)} live"
+                )
+
+
 def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[fx.GraphModule, int, int, int]:
-    """Run Stage 1 (Semantic IR) -> Stage 2 (Partition) -> Stage 3 (Kahn DAG Emit)."""
+    """Run Stage 1 (Unified Semantic IR) -> Stage 2 (Partition) -> Stage 3 (Kahn DAG Emit)."""
     sg = _build_semantic_graph(gm)
     if not sg.specs:
         return (gm, 0, 0, 0)
@@ -2323,12 +2314,12 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[fx.GraphModule, in
     lowered: Dict[int, _LoweredCluster] = {}
     fused_kernels = 0
     nodes_fused = 0
-    eliminated_hbm_bytes = 0
+    est_logical_bytes = 0
     k_seq = 0
 
     for cl in clusters:
         ext_out_set = set(cl.ext_out_user_counts.keys())
-        is_prof, real_ops, elim_bytes = _evaluate_cluster_profitability(sg, cl.members, ext_out_set)
+        is_prof, real_ops, est_bytes = _evaluate_cluster_profitability(sg, cl.members, ext_out_set)
         if not is_prof:
             continue
         if not cl.valid or cl.max_in_topo >= cl.min_out_topo or cl.max_in_topo < 0:
@@ -2368,13 +2359,13 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[fx.GraphModule, in
         k_seq += 1
         fused_kernels += 1
         nodes_fused += real_ops
-        eliminated_hbm_bytes += elim_bytes
+        est_logical_bytes += est_bytes
 
     if not lowered:
         return (gm, 0, 0, 0)
 
     new_gm = _emit_execution_graph(sg, lowered)
-    return (new_gm, fused_kernels, nodes_fused, eliminated_hbm_bytes)
+    return (new_gm, fused_kernels, nodes_fused, est_logical_bytes)
 
 
 # ---------------------------------------------------------------------------
@@ -2397,14 +2388,14 @@ def _gaudi_fw_compiler(
 
             FakeTensorProp(gm).propagate(*example_inputs)
 
-        new_gm, fused_k, fused_n, elim_bytes = _partition_and_lower_codegen(gm)
+        new_gm, fused_k, fused_n, est_bytes = _partition_and_lower_codegen(gm)
         if new_gm is not gm:
             new_gm.graph.lint()
             new_gm.recompile()
         _COMPILE_STATS["graphs_compiled"] += 1
         _COMPILE_STATS["fused_kernels"] += fused_k
         _COMPILE_STATS["nodes_fused"] += fused_n
-        _COMPILE_STATS["eliminated_hbm_bytes"] += elim_bytes
+        _COMPILE_STATS["estimated_eliminated_logical_bytes"] += est_bytes
         _COMPILE_STATS["compile_time_us"] += int((time.perf_counter() - t0) * 1e6)
         return new_gm
     except Exception as exc:

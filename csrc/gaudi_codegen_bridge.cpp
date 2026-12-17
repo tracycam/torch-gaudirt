@@ -181,9 +181,17 @@ void add_inputs_and_srfs(
 }
 #endif
 
-constexpr uint32_t kMaxCodegenTensors = 16u;
-constexpr uint32_t kMaxCodegenSrfs = 20u;
-constexpr uint32_t kMaxCodegenReduceStages = 2u;
+grt_codegen_limits_t query_codegen_limits() {
+  grt_codegen_limits_t lim{};
+#if TORCH_GAUDIRT_WITH_DEVICE
+  grt_codegen_get_limits(&lim);
+#else
+  lim.max_tensors = GRT_CODEGEN_MAX_TENSORS;
+  lim.max_srfs = GRT_CODEGEN_MAX_SRFS;
+  lim.max_reduce_stages = GRT_CODEGEN_MAX_REDUCE_STAGES;
+#endif
+  return lim;
+}
 
 // Immutable compiled VLIW kernel handle owned directly by a compiled FX GraphModule.
 // Built and VLIW-verified once at compile time; zero per-call IR parsing on hot path.
@@ -212,10 +220,11 @@ class CompiledCodegenKernel {
     if (outputs.empty()) {
       throw std::invalid_argument("CodegenKernel: requires at least one output");
     }
-    if (inputs.size() + outputs.size() > kMaxCodegenTensors) {
+    const grt_codegen_limits_t limits = query_codegen_limits();
+    if (inputs.size() + outputs.size() > limits.max_tensors) {
       throw std::invalid_argument("CodegenKernel: exceeds hardware tensor limit");
     }
-    if (num_srfs_ > kMaxCodegenSrfs) {
+    if (num_srfs_ > limits.max_srfs) {
       throw std::invalid_argument("CodegenKernel: exceeds direct VLIW SRF limit");
     }
 
@@ -506,10 +515,11 @@ class CompiledCodegenKernel {
 
 void register_codegen_bindings(py::module_& m) {
   m.def("codegen_limits", []() {
+    const grt_codegen_limits_t lim = query_codegen_limits();
     py::dict d;
-    d["max_tensors"] = kMaxCodegenTensors;
-    d["max_srfs"] = kMaxCodegenSrfs;
-    d["max_reduce_stages"] = kMaxCodegenReduceStages;
+    d["max_tensors"] = lim.max_tensors;
+    d["max_srfs"] = lim.max_srfs;
+    d["max_reduce_stages"] = lim.max_reduce_stages;
     return d;
   });
 
