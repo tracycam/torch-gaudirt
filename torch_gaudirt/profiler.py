@@ -147,7 +147,11 @@ def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> s
             )
         else:
             known_m = int(mme.get("known_mme_ops") or 0)
-            unk_m = int(mme.get("predicated_unknown_mme_ops") or 0) + int(mme.get("unknown_dtype_mme_ops") or 0)
+            unk_m = (
+                int(mme.get("predicated_unknown_mme_ops") or 0)
+                + int(mme.get("unknown_dtype_mme_ops") or 0)
+                + int(mme.get("unaccounted_mme_ops") or 0)
+            )
             lines.append(
                 f"  MME : UNKNOWN (incomplete: {known_m}/{known_m + unk_m} ops known, "
                 f"cov={_fmt(mme.get('coverage_pct'), '5.1f')}%; "
@@ -197,9 +201,10 @@ def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> s
         for c in cats:
             if not c:
                 continue
+            cat_name = str(c.get("category") if c.get("category") is not None else "unknown")
             lines.append(
-                f"  {c['category']:<8s} hw={_fmt(c.get('hw_ms'), '8.3f')} ms ({_fmt(c.get('time_share_pct'), '5.1f')}% time) "
-                f"disp={c['dispatches']:5d} mme={c['mme_ops']:5d} tpc={c['tpc_ops']:5d} "
+                f"  {cat_name:<8s} hw={_fmt(c.get('hw_ms'), '8.3f')} ms ({_fmt(c.get('time_share_pct'), '5.1f')}% time) "
+                f"disp={int(c.get('dispatches') or 0):5d} mme={int(c.get('mme_ops') or 0):5d} tpc={int(c.get('tpc_ops') or 0):5d} "
                 f"eff_tf={_fmt(c.get('effective_tflops'), '6.2f')} hbm={_fmt(c.get('hbm_gbs'), '6.1f')} GB/s"
             )
     gr = data.get("graph_replays") or {}
@@ -226,11 +231,15 @@ def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> s
                 pe = int(st.get("pred_exec_mme_ops") or 0)
                 ps = int(st.get("pred_skip_mme_ops") or 0)
                 ptag = f" pred={pe}/{pe + ps}" if (pe + ps) > 0 else ""
+                gid = st.get("graph_id")
+                gid_str = str(gid) if gid is not None else "?"
+                step_val = st.get("step")
+                step_str = f"{int(step_val):<3d}" if step_val is not None else "N/A"
                 lines.append(
-                    f"    g{st.get('graph_id')}:s{st.get('step'):<3d} {lbl[:24]:<24s} "
-                    f"avg={_fmt(st.get('avg_hw_ms'), '7.3f')} ms x{st.get('count') or 0} "
-                    f"mme={st.get('mme_ops') or 0} tpc={st.get('tpc_ops') or 0} "
-                    f"edma={st.get('edma_ops') or 0}{ptag}"
+                    f"    g{gid_str}:s{step_str} {lbl[:24]:<24s} "
+                    f"avg={_fmt(st.get('avg_hw_ms'), '7.3f')} ms x{int(st.get('count') or 0)} "
+                    f"mme={int(st.get('mme_ops') or 0)} tpc={int(st.get('tpc_ops') or 0)} "
+                    f"edma={int(st.get('edma_ops') or 0)}{ptag}"
                 )
     scopes = (data.get("scopes") or [])[:top_k]
     if scopes:
@@ -239,8 +248,9 @@ def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> s
         for sc in scopes:
             if not sc:
                 continue
+            sc_name = str(sc.get("name") if sc.get("name") is not None else "unnamed")
             lines.append(
-                f"  {sc['name'][:42]:<42s} {sc['calls']:6d} {_fmt(sc.get('self_hw_ms'), '9.3f')} "
+                f"  {sc_name[:42]:<42s} {int(sc.get('calls') or 0):6d} {_fmt(sc.get('self_hw_ms'), '9.3f')} "
                 f"{_fmt(sc.get('self_pct'), '5.1f')}% {_fmt(sc.get('incl_hw_ms'), '9.3f')} "
                 f"{_fmt(sc.get('tflops'), '7.2f')} {_fmt(sc.get('hbm_gbs'), '9.1f')}"
             )

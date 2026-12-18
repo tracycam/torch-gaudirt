@@ -34,17 +34,19 @@ void register_codegen_bindings(py::module_& m);
 
 namespace {
 
+struct GrtStringGuard {
+  char* ptr = nullptr;
+  ~GrtStringGuard() { grt_profiler_free_string(ptr); }
+};
+
 std::string canonical_empty_profiler_json() {
-  char* raw = nullptr;
-  if (grt_profiler_empty_report_json(&raw) != GRT_OK || !raw) {
-    grt_profiler_free_string(raw);
+  GrtStringGuard raw;
+  if (grt_profiler_empty_report_json(&raw.ptr) != GRT_OK || !raw.ptr) {
     const char* msg = grt_last_error();
     throw std::runtime_error(
         std::string("grt_profiler_empty_report_json failed: ") + (msg ? msg : "unknown"));
   }
-  std::string out(raw);
-  grt_profiler_free_string(raw);
-  return out;
+  return std::string(raw.ptr);
 }
 
 #if TORCH_GAUDIRT_WITH_DEVICE
@@ -123,20 +125,18 @@ void update_thread_local_profiler_callback(bool want_installed) {
 
 void reconcile_profiler_callbacks_after_shutdown() noexcept {
   try {
-    bool any = false;
-    {
-      std::lock_guard<std::mutex> lk(g_prof_cb_mu);
-      int cnt = 0;
-      for (int i = 0; i < kMaxGaudiDevices; ++i) {
-        ContextLease lease = acquire_context_lease(i);
-        if (lease && grt_profiler_is_enabled(lease.get()) != 0) {
-          ++cnt;
-        }
+    std::lock_guard<std::mutex> lk(g_prof_cb_mu);
+    int cnt = 0;
+    for (int i = 0; i < kMaxGaudiDevices; ++i) {
+      ContextLease lease = acquire_context_lease(i);
+      if (lease && grt_profiler_is_enabled(lease.get()) != 0) {
+        ++cnt;
       }
-      g_prof_enabled_devices.store(cnt, std::memory_order_release);
-      any = (cnt > 0);
     }
-    update_thread_local_profiler_callback(any);
+    g_prof_enabled_devices.store(cnt, std::memory_order_release);
+    // Note: PyTorch TLS callback removal only applies to the calling thread; other threads
+    // short-circuit immediately on `g_prof_enabled_devices <= 0`.
+    update_thread_local_profiler_callback(cnt > 0);
   } catch (...) {
   }
 }
@@ -396,6 +396,7 @@ PYBIND11_MODULE(_C, m) {
 
   m.def("borrow_grt_context", [](int dev, uint64_t raw_ptr) {
     borrow_context(resolve_dev(dev), reinterpret_cast<grt_context_t*>(raw_ptr));
+    reconcile_profiler_callbacks_after_shutdown();
   }, py::arg("device"), py::arg("grt_handle"));
 
   m.def("context_id", [](int dev) -> uint64_t {
@@ -863,7 +864,6 @@ PYBIND11_MODULE(_C, m) {
   m.def("profiler_set_enabled", [](int dev, bool enabled) {
     const int d = resolve_dev(dev);
     int32_t rc = GRT_OK;
-    bool any_on = false;
     {
       std::lock_guard<std::mutex> lk(g_prof_cb_mu);
       ContextLease lease = enabled ? acquire_or_create_context_lease(d) : acquire_context_lease(d);
@@ -877,9 +877,9 @@ PYBIND11_MODULE(_C, m) {
           g_prof_enabled_devices.store(cur, std::memory_order_release);
         }
       }
-      any_on = (g_prof_enabled_devices.load(std::memory_order_acquire) > 0);
+      const bool any_on = (g_prof_enabled_devices.load(std::memory_order_acquire) > 0);
+      update_thread_local_profiler_callback(any_on);
     }
-    update_thread_local_profiler_callback(any_on);
     check_grt(rc, "grt_profiler_set_enabled");
   }, py::arg("device") = -1, py::arg("enabled") = true);
 
@@ -927,11 +927,9 @@ PYBIND11_MODULE(_C, m) {
     if (!lease) {
       return canonical_empty_profiler_json();
     }
-    char* raw = nullptr;
-    check_grt(grt_profiler_export_json(lease.get(), &raw), "grt_profiler_export_json");
-    std::string out = raw ? std::string(raw) : canonical_empty_profiler_json();
-    grt_profiler_free_string(raw);
-    return out;
+    GrtStringGuard raw;
+    check_grt(grt_profiler_export_json(lease.get(), &raw.ptr), "grt_profiler_export_json");
+    return raw.ptr ? std::string(raw.ptr) : canonical_empty_profiler_json();
   }, py::arg("device") = -1);
 
   register_comm_bindings(m);

@@ -1995,6 +1995,14 @@ def test_e4_profiler_predicated_mme_accounting_gate(module):
     tbl_nulls = gprof.format_table({"summary": None, "roofline": None, "categories": None,
                                     "graph_replays": None, "scopes": None})
     assert "Wall=N/A" in tbl_nulls
+    tbl_null_items = gprof.format_table({
+        "summary": {},
+        "roofline": {"mme": {"flops_accounting_complete": False, "known_mme_ops": 0, "unaccounted_mme_ops": 3}},
+        "categories": [{"category": None, "dispatches": None, "mme_ops": None, "tpc_ops": None}],
+        "graph_replays": {"replays": 1, "steps": [{"graph_id": None, "step": None, "kind": None, "count": None}]},
+        "scopes": [{"name": None, "calls": None}],
+    })
+    assert "0/3 ops known" in tbl_null_items and "g?:sN/A" in tbl_null_items
     # 3c. Uninitialized-device export_json matches initialized-empty context JSON verbatim (single source).
     uninit_dev = 7 if int(module) != 7 else 6
     if not torch.gaudi.is_initialized(uninit_dev):
