@@ -733,12 +733,12 @@ class GaudiWork final : public c10d::Work {
     if (needs_stream_join_ && ev_ != nullptr && device_idx_ >= 0) {
       grt_context_t* ctx = get_context(device_idx_);
       const char* wait_name = "comm::async_wait";
-      if (op_type_ == c10d::OpType::ALLREDUCE) wait_name = "comm::all_reduce_wait";
-      else if (op_type_ == c10d::OpType::_ALLGATHER_BASE || op_type_ == c10d::OpType::ALLGATHER)
+      if (opType_ == c10d::OpType::ALLREDUCE) wait_name = "comm::all_reduce_wait";
+      else if (opType_ == c10d::OpType::_ALLGATHER_BASE || opType_ == c10d::OpType::ALLGATHER)
         wait_name = "comm::all_gather_v_wait";
-      else if (op_type_ == c10d::OpType::_REDUCE_SCATTER_BASE || op_type_ == c10d::OpType::REDUCE_SCATTER)
+      else if (opType_ == c10d::OpType::_REDUCE_SCATTER_BASE || opType_ == c10d::OpType::REDUCE_SCATTER)
         wait_name = "comm::reduce_scatter_v_wait";
-      else if (op_type_ == c10d::OpType::ALLTOALL_BASE || op_type_ == c10d::OpType::ALLTOALL)
+      else if (opType_ == c10d::OpType::ALLTOALL_BASE || opType_ == c10d::OpType::ALLTOALL)
         wait_name = "comm::all_to_all_v_wait";
       ScopedProfScope prof_guard(ctx, wait_name, GRT_PROF_COMM, 0u, 0u, 0u);
       const int32_t rc = grt_stream_wait_event(ctx, ev_);
