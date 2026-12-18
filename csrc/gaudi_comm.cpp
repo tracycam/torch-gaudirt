@@ -732,6 +732,15 @@ class GaudiWork final : public c10d::Work {
     joined_ = true;
     if (needs_stream_join_ && ev_ != nullptr && device_idx_ >= 0) {
       grt_context_t* ctx = get_context(device_idx_);
+      const char* wait_name = "comm::async_wait";
+      if (op_type_ == c10d::OpType::ALLREDUCE) wait_name = "comm::all_reduce_wait";
+      else if (op_type_ == c10d::OpType::_ALLGATHER_BASE || op_type_ == c10d::OpType::ALLGATHER)
+        wait_name = "comm::all_gather_v_wait";
+      else if (op_type_ == c10d::OpType::_REDUCE_SCATTER_BASE || op_type_ == c10d::OpType::REDUCE_SCATTER)
+        wait_name = "comm::reduce_scatter_v_wait";
+      else if (op_type_ == c10d::OpType::ALLTOALL_BASE || op_type_ == c10d::OpType::ALLTOALL)
+        wait_name = "comm::all_to_all_v_wait";
+      ScopedProfScope prof_guard(ctx, wait_name, GRT_PROF_COMM, 0u, 0u, 0u);
       const int32_t rc = grt_stream_wait_event(ctx, ev_);
       if (rc != GRT_OK) {
         failed_ = true;
@@ -1406,6 +1415,9 @@ class ProcessGroupGaudi final : public c10d::Backend {
       return recv;
     }
     if (send_c.scalar_type() == at::kBFloat16 && red_op == c10d::ReduceOp::SUM) {
+      grt_context_t* ctx = get_context(state_->device_idx);
+      ScopedProfScope prof_guard(ctx, "comm::outplace_all_reduce", GRT_PROF_COMM, 0u, 0u,
+                                 tensor_nbytes(send_c));
       return comm_all_reduce_bf16_impl(
           require_comm(), state_->device_idx, send_c, recv, /*on_comm_stream=*/false, where);
     }
@@ -1429,6 +1441,9 @@ class ProcessGroupGaudi final : public c10d::Backend {
       }
       return recv;
     }
+    grt_context_t* ctx = get_context(state_->device_idx);
+    ScopedProfScope prof_guard(ctx, "comm::all_gather_v", GRT_PROF_COMM, 0u, 0u,
+                               tensor_nbytes(recv));
     return comm_all_gather_v_impl(
         require_comm(), state_->device_idx, static_cast<uint32_t>(rank_),
         static_cast<uint32_t>(size_), send, recv, counts, on_comm_stream, slice_slot,
@@ -1448,6 +1463,9 @@ class ProcessGroupGaudi final : public c10d::Backend {
       }
       return recv;
     }
+    grt_context_t* ctx = get_context(state_->device_idx);
+    ScopedProfScope prof_guard(ctx, "comm::reduce_scatter_v", GRT_PROF_COMM, 0u, 0u,
+                               tensor_nbytes(send));
     return comm_reduce_scatter_v_impl(
         require_comm(), state_->device_idx, static_cast<uint32_t>(rank_),
         static_cast<uint32_t>(size_), send, recv, recv_counts,
@@ -1468,6 +1486,9 @@ class ProcessGroupGaudi final : public c10d::Backend {
       }
       return recv;
     }
+    grt_context_t* ctx = get_context(state_->device_idx);
+    ScopedProfScope prof_guard(ctx, "comm::all_to_all_v", GRT_PROF_COMM, 0u, 0u,
+                               tensor_nbytes(send));
     return comm_all_to_all_v_impl(
         require_comm(), state_->device_idx, static_cast<uint32_t>(rank_),
         static_cast<uint32_t>(size_), send, recv, send_counts, recv_counts,
@@ -1490,6 +1511,8 @@ class ProcessGroupGaudi final : public c10d::Backend {
       }
       return make_work(ctx, capturing, {recv}, c10d::OpType::_ALLGATHER_BASE, {send_c, recv});
     }
+    ScopedProfScope prof_guard(ctx, "comm::all_gather_v_async", GRT_PROF_COMM, 0u, 0u,
+                               tensor_nbytes(recv));
     grt_event_t* ev_join = nullptr;
     (void)comm_all_gather_v_impl(
         require_comm(), state_->device_idx, static_cast<uint32_t>(rank_),
@@ -1516,6 +1539,8 @@ class ProcessGroupGaudi final : public c10d::Backend {
       }
       return make_work(ctx, capturing, {recv}, c10d::OpType::_REDUCE_SCATTER_BASE, {send_c, recv});
     }
+    ScopedProfScope prof_guard(ctx, "comm::reduce_scatter_v_async", GRT_PROF_COMM, 0u, 0u,
+                               tensor_nbytes(send_c));
     grt_event_t* ev_join = nullptr;
     (void)comm_reduce_scatter_v_impl(
         require_comm(), state_->device_idx, static_cast<uint32_t>(rank_),
@@ -1544,6 +1569,8 @@ class ProcessGroupGaudi final : public c10d::Backend {
       }
       return make_work(ctx, capturing, {recv}, c10d::OpType::ALLTOALL_BASE, {send_c, recv});
     }
+    ScopedProfScope prof_guard(ctx, "comm::all_to_all_v_async", GRT_PROF_COMM, 0u, 0u,
+                               tensor_nbytes(send_c));
     grt_event_t* ev_join = nullptr;
     (void)comm_all_to_all_v_impl(
         require_comm(), state_->device_idx, static_cast<uint32_t>(rank_),
@@ -1567,13 +1594,18 @@ class ProcessGroupGaudi final : public c10d::Backend {
     grt_comm_t* comm = require_comm();
     grt_context_t* ctx = get_context(state_->device_idx);
     const bool capturing = (grt_context_is_capturing(ctx) == 1);
+    ScopedProfScope prof_guard(ctx, "comm::all_reduce_async", GRT_PROF_COMM, 0u, 0u,
+                               tensor_nbytes(tensor));
     if (tensor.scalar_type() == at::kBFloat16 && red_op == c10d::ReduceOp::SUM) {
       const grt_addr_t addr = resolve_tensor_addr(state_->device_idx, tensor);
-      pin_or_defer_addr(state_->device_idx, capturing, /*on_comm_stream=*/true, addr);
+      // Keep <=256 KiB payloads on 1-RTT Direct-Inbox instead of forcing 3-RTT RS+AG;
+      // larger payloads fork onto comm_stream for full Compute || NIC overlap.
+      const uint32_t force_comm = (tensor_nbytes(tensor) > 256u * 1024u) ? 1u : 0u;
+      pin_or_defer_addr(state_->device_idx, capturing, /*on_comm_stream=*/force_comm != 0u, addr);
       grt_event_t* ev_join = nullptr;
       const int32_t rc = grt_comm_all_reduce_bf16_sum_async(
           comm, ctx, addr, addr, static_cast<size_t>(tensor.numel()),
-          /*force_comm_stream=*/1u, &ev_join);
+          force_comm, &ev_join);
       check_grt(rc, where);
       if (ev_join != nullptr) {
         return make_work_from_join(ev_join, capturing, {tensor}, {tensor}, c10d::OpType::ALLREDUCE);
