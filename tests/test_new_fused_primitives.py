@@ -246,3 +246,89 @@ def test_logits_bias_sample_parity(base_dt, step_dt):
     nan_mask = torch.isnan(ref_logits)
     assert torch.equal(torch.isnan(got_logits), nan_mask)
     assert torch.equal(got_logits[~nan_mask], ref_logits[~nan_mask])
+
+
+@pytest.mark.parametrize("num_experts,scoring", [(256, "sigmoid"), (160, "sqrtsoftplus")])
+@pytest.mark.parametrize("vr_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("valid_val", [0, 3, 8, 12, -5])
+def test_moe_router_topk_masked_parity(num_experts, scoring, vr_dtype, valid_val):
+    dev = torch.device("gaudi:0")
+    gen = torch.Generator().manual_seed(42)
+    T, K = 8, 8
+    logits_cpu = torch.randn((T, num_experts), generator=gen, dtype=torch.float32)
+    bias_cpu = torch.randn((num_experts,), generator=gen, dtype=torch.float32) * 0.1
+    logits_g = logits_cpu.to(dev)
+    bias_g = bias_cpu.to(dev)
+    vr_g = torch.tensor([valid_val], dtype=vr_dtype, device=dev)
+
+    ref_w = torch.empty((T, K), dtype=torch.float32, device=dev)
+    ref_ids = torch.empty((T, K), dtype=torch.int32, device=dev)
+    torch.ops.gaudi.moe_router_topk_out(
+        logits_g, ref_w, ref_ids, K, bias_g, scoring, True, 2.5
+    )
+    got_w = torch.empty((T, K), dtype=torch.float32, device=dev)
+    got_ids = torch.empty((T, K), dtype=torch.int32, device=dev)
+    torch.ops.gaudi.moe_router_topk_out(
+        logits_g, got_w, got_ids, K, bias_g, scoring, True, 2.5, vr_g
+    )
+    torch.gaudi.synchronize(0)
+
+    eff = max(0, min(T, valid_val))
+    rw, ri = ref_w.cpu(), ref_ids.cpu()
+    gw, gi = got_w.cpu(), got_ids.cpu()
+    if eff > 0:
+        assert torch.equal(gw[:eff], rw[:eff])
+        assert torch.equal(gi[:eff], ri[:eff])
+    if eff < T:
+        assert torch.equal(gw[eff:], torch.zeros((T - eff, K), dtype=torch.float32))
+        assert torch.equal(gi[eff:], torch.full((T - eff, K), -1, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.bfloat16, torch.float32])
+def test_sort_and_topk_direct_output_parity(dtype):
+    dev = torch.device("gaudi:0")
+    gen = torch.Generator().manual_seed(99)
+    if dtype == torch.int32:
+        x_cpu = torch.randint(-1000, 1000, (5, 37), generator=gen, dtype=torch.int32)
+    else:
+        x_cpu = torch.randn((5, 37), generator=gen, dtype=torch.float32).to(dtype)
+    x_g = x_cpu.to(dev)
+    sv_g, si_g = torch.sort(x_g, dim=-1, descending=False)
+    tv_g, ti_g = torch.topk(x_g, k=8, dim=-1, largest=True, sorted=True)
+    # 0-length boundary
+    empty_g = torch.empty((0, 16), dtype=dtype, device=dev)
+    ev_g, ei_g = torch.sort(empty_g, dim=-1)
+    torch.gaudi.synchronize(0)
+
+    sv_ref, _ = torch.sort(x_cpu, dim=-1, descending=False)
+    tv_ref, _ = torch.topk(x_cpu, k=8, dim=-1, largest=True, sorted=True)
+    assert torch.equal(sv_g.cpu(), sv_ref)
+    assert torch.equal(x_cpu.gather(-1, si_g.cpu()), sv_ref)
+    assert torch.equal(tv_g.cpu(), tv_ref)
+    assert torch.equal(x_cpu.gather(-1, ti_g.cpu()), tv_ref)
+    assert ev_g.shape == (0, 16) and ei_g.shape == (0, 16) and ei_g.dtype == torch.int64
+
+
+@pytest.mark.parametrize("M,K,N,trans_b", [(1, 128, 64, True), (7, 20, 33, True), (4, 64, 48, False), (0, 64, 32, True)])
+def test_mm_bf16_out_dtype_fp32_parity(M, K, N, trans_b):
+    dev = torch.device("gaudi:0")
+    gen = torch.Generator().manual_seed(123)
+    a_cpu = torch.randn((M, K), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+    b_raw = torch.randn((N, K) if trans_b else (K, N), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+    a_g = a_cpu.to(dev)
+    b_g = b_raw.to(dev).t() if trans_b else b_raw.to(dev)
+
+    out_g = torch.mm(a_g, b_g, out_dtype=torch.float32)
+    out_buf = torch.empty((M, N), dtype=torch.float32, device=dev)
+    torch.mm(a_g, b_g, out_dtype=torch.float32, out=out_buf)
+    torch.gaudi.synchronize(0)
+
+    b_ref = b_raw.float().t() if trans_b else b_raw.float()
+    ref = torch.mm(a_cpu.float(), b_ref)
+    assert out_g.dtype == torch.float32
+    assert out_buf.dtype == torch.float32
+    if M > 0:
+        torch.testing.assert_close(out_g.cpu(), ref, atol=2e-2, rtol=1e-2)
+        torch.testing.assert_close(out_buf.cpu(), ref, atol=2e-2, rtol=1e-2)
+    else:
+        assert out_g.shape == (0, N) and out_buf.shape == (0, N)

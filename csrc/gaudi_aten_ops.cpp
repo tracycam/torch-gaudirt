@@ -1162,11 +1162,14 @@ at::Scalar gaudi_local_scalar_dense(const at::Tensor& self) {
 // Tier 2 Device Dtype Cast (`_to_copy` — VLIW + 5xEDMA INT64 <-> INT32)
 // -----------------------------------------------------------------------------
 
-at::Tensor cast_index_width(const at::Tensor& input, at::ScalarType dtype) {
+void cast_index_width_into(const at::Tensor& input, at::Tensor& out) {
   const int dev = require_gaudi_device(input, "gaudi::index_cast");
-  const auto src = input.contiguous();
-  auto out = at::empty(src.sizes(), src.options().dtype(dtype));
-  if (src.numel() == 0) return out;
+  require_gaudi_device(out, "gaudi::index_cast out", dev);
+  TORCH_CHECK(out.is_contiguous() && out.numel() == input.numel() &&
+                  (out.scalar_type() == at::kLong || out.scalar_type() == at::kInt),
+              "gaudi::index_cast: contiguous matching-numel int32/int64 output required");
+  const auto src = input.is_contiguous() ? input : input.contiguous();
+  if (src.numel() == 0) return;
   TORCH_CHECK(src.numel() <= 0x3fffffff, "gaudi::index_cast: too many words");
   ScopedContext ctx(dev);
   const auto sa = resolve_tensor_addr(dev, src);
@@ -1175,10 +1178,16 @@ at::Tensor cast_index_width(const at::Tensor& input, at::ScalarType dtype) {
     PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
     check_grt(grt_op_index_cast(
                   ctx, sa, oa, static_cast<uint32_t>(src.numel()),
-                  (dtype == at::kLong) ? 1u : 0u),
+                  (out.scalar_type() == at::kLong) ? 1u : 0u),
               "grt_op_index_cast");
     prep_op.commit();
   }
+}
+
+at::Tensor cast_index_width(const at::Tensor& input, at::ScalarType dtype) {
+  require_gaudi_device(input, "gaudi::index_cast");
+  auto out = at::empty(input.sizes(), input.options().dtype(dtype));
+  cast_index_width_into(input, out);
   return out;
 }
 
@@ -1279,6 +1288,7 @@ at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st)
 
   require_codegen_dtype(src.scalar_type(), "gaudi::_to_copy");
   require_codegen_dtype(dst_st, "gaudi::_to_copy");
+  at::Tensor out = at::empty(src.sizes(), src.options().dtype(dst_st));
   const auto in_dt = to_grt_dtype(src.scalar_type(), "gaudi::_to_copy");
   const auto out_dt = to_grt_dtype(dst_st, "gaudi::_to_copy");
   const bool to_bool = (dst_st == at::kBool);
@@ -1294,7 +1304,6 @@ at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st)
     return b.build();
   });
 
-  at::Tensor out = at::empty(src.sizes(), src.options().dtype(dst_st));
   ScopedContext ctx(dev);
   const grt_addr_t sa = resolve_tensor_addr(dev, src);
   const grt_addr_t oa = resolve_tensor_addr(dev, out);
@@ -1305,6 +1314,61 @@ at::Tensor gaudi_cast_same_device(const at::Tensor& self, at::ScalarType dst_st)
     prep_op.commit();
   }
   return out;
+}
+
+void gaudi_cast_same_device_into(const at::Tensor& self, at::Tensor& out) {
+  const int dev = require_gaudi_device(self, "gaudi::_to_copy_into");
+  require_gaudi_device(out, "gaudi::_to_copy_into out", dev);
+  TORCH_CHECK(out.is_contiguous() && out.sizes() == self.sizes(),
+              "gaudi::_to_copy_into: contiguous matching-shape output required");
+  if (self.numel() == 0) return;
+  const at::ScalarType dst_st = out.scalar_type();
+  if (self.scalar_type() == dst_st) {
+    gaudi_copy_from(self, out, false);
+    return;
+  }
+  at::Tensor src = self.is_contiguous() ? self : self.contiguous();
+  if (src.scalar_type() == at::kInt && dst_st == at::kLong) {
+    cast_index_width_into(src, out);
+    return;
+  }
+  if (src.scalar_type() == at::kLong && dst_st == at::kInt) {
+    cast_index_width_into(src, out);
+    return;
+  }
+  if (dst_st == at::kLong) {
+    cast_index_width_into(gaudi_cast_same_device(src, at::kInt), out);
+    return;
+  }
+  if (src.scalar_type() != at::kFloat8_e4m3fn && dst_st != at::kFloat8_e4m3fn &&
+      src.scalar_type() != at::kLong) {
+    require_codegen_dtype(src.scalar_type(), "gaudi::_to_copy_into");
+    require_codegen_dtype(dst_st, "gaudi::_to_copy_into");
+    const auto in_dt = to_grt_dtype(src.scalar_type(), "gaudi::_to_copy_into");
+    const auto out_dt = to_grt_dtype(dst_st, "gaudi::_to_copy_into");
+    const bool to_bool = (dst_st == at::kBool);
+    uint32_t rows = 0u, cols = 0u;
+    flatten_2d_shape(src, rows, cols);
+    const std::string key = "aten_cast_" + aten_dt_tag(in_dt) + "_to_" +
+                            (to_bool ? std::string("bool") : aten_dt_tag(out_dt));
+    const auto* spec = get_cached_aten_spec(key, [&]() {
+      PointwiseBuilderC b(key);
+      auto x = b.input(in_dt);
+      auto y = to_bool ? b.cmp_ne(x, b.constant(0.0f)) : x;
+      b.output(y, out_dt);
+      return b.build();
+    });
+    ScopedContext ctx(dev);
+    const grt_addr_t sa = resolve_tensor_addr(dev, src);
+    const grt_addr_t oa = resolve_tensor_addr(dev, out);
+    {
+      PreparedOpScope prep_op(ctx, {{sa, tensor_nbytes(src)}}, {{oa, tensor_nbytes(out)}});
+      launch_codegen_c(ctx, spec, {sa}, {oa}, rows, cols);
+      prep_op.commit();
+    }
+    return;
+  }
+  gaudi_copy_from(gaudi_cast_same_device(src, dst_st), out, false);
 }
 
 at::Tensor gaudi_to_copy(const at::Tensor& self,
@@ -6054,9 +6118,9 @@ std::tuple<at::Tensor&, at::Tensor&> gaudi_topk_values(
   }
 
   if (need_f32_cast) {
-    gaudi_copy_from(gaudi_cast_same_device(val_w, values.scalar_type()), values, false);
+    gaudi_cast_same_device_into(val_w, values);
   }
-  gaudi_copy_from(cast_i32_to_i64_device(idx_i32), indices, false);
+  cast_index_width_into(idx_i32, indices);
   return {values, indices};
 }
 
@@ -7030,6 +7094,21 @@ at::Tensor gaudi_mm(const at::Tensor& self, const at::Tensor& mat2) {
   at::Tensor out = at::empty({self.size(0), mat2.size(1)}, self.options());
   return gaudi_mm_out(self, mat2, out);
 }
+at::Tensor& gaudi_mm_dtype_out(const at::Tensor& self, const at::Tensor& mat2,
+                               at::ScalarType out_dtype, at::Tensor& out) {
+  TORCH_CHECK(out.scalar_type() == out_dtype,
+              "gaudi::mm.dtype_out: out.dtype (", out.scalar_type(),
+              ") must match out_dtype (", out_dtype, ")");
+  const std::array<int64_t, 2> expected_sizes = {self.size(0), mat2.size(1)};
+  if (out.sizes() != expected_sizes) out.resize_(expected_sizes);
+  launch_gaudi_gemm(self, mat2, out, /*accumulate=*/false, "gaudi::mm.dtype");
+  return out;
+}
+at::Tensor gaudi_mm_dtype(const at::Tensor& self, const at::Tensor& mat2,
+                          at::ScalarType out_dtype) {
+  at::Tensor out = at::empty({self.size(0), mat2.size(1)}, self.options().dtype(out_dtype));
+  return gaudi_mm_dtype_out(self, mat2, out_dtype, out);
+}
 at::Tensor& gaudi_bmm_out(const at::Tensor& self, const at::Tensor& mat2, at::Tensor& out) {
   launch_gaudi_gemm(self, mat2, out, /*accumulate=*/false, "gaudi::bmm");
   return out;
@@ -7390,6 +7469,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("embedding", TORCH_FN(gaudi_embedding));
   m.impl("mm", TORCH_FN(gaudi_mm));
   m.impl("mm.out", TORCH_FN(gaudi_mm_out));
+  m.impl("mm.dtype", TORCH_FN(gaudi_mm_dtype));
+  m.impl("mm.dtype_out", TORCH_FN(gaudi_mm_dtype_out));
   m.impl("bmm", TORCH_FN(gaudi_bmm));
   m.impl("bmm.out", TORCH_FN(gaudi_bmm_out));
   m.impl("addmm", TORCH_FN(gaudi_addmm));

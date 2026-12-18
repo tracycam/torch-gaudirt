@@ -1030,7 +1030,8 @@ std::tuple<at::Tensor, at::Tensor> moe_router_topk_out_impl(
     const std::optional<at::Tensor>& correction_bias_opt,
     const std::string& scoring_mode,
     bool renormalize,
-    double routed_scale) {
+    double routed_scale,
+    const std::optional<at::Tensor>& num_token_non_padded_opt) {
   const int dev = require_gaudi_device(logits, "moe_router_topk logits");
   require_gaudi_device(out_weights, "moe_router_topk out_weights", dev);
   require_gaudi_device(out_ids, "moe_router_topk out_ids", dev);
@@ -1062,6 +1063,23 @@ std::tuple<at::Tensor, at::Tensor> moe_router_topk_out_impl(
     cba = resolve_tensor_addr(dev, *correction_bias_opt);
   }
 
+  const bool has_vr =
+      num_token_non_padded_opt.has_value() && num_token_non_padded_opt->defined();
+  bool vr_is_i64 = false;
+  size_t vr_nb = 0u;
+  grt_addr_t vra{0ull, 0ull, 0u, 0ll};
+  if (has_vr) {
+    require_gaudi_device(*num_token_non_padded_opt, "moe_router_topk num_token_non_padded", dev);
+    TORCH_CHECK(num_token_non_padded_opt->numel() == 1 &&
+                    num_token_non_padded_opt->is_contiguous() &&
+                    (num_token_non_padded_opt->scalar_type() == at::kInt ||
+                     num_token_non_padded_opt->scalar_type() == at::kLong),
+                "gaudi::moe_router_topk_out: num_token_non_padded must be contiguous 1-element INT32 or INT64");
+    vr_is_i64 = (num_token_non_padded_opt->scalar_type() == at::kLong);
+    vr_nb = tensor_nbytes(*num_token_non_padded_opt);
+    vra = resolve_tensor_addr(dev, *num_token_non_padded_opt);
+  }
+
   ScopedContext ctx(dev);
   const grt_addr_t la = resolve_tensor_addr(dev, logits);
   const grt_addr_t wa = resolve_tensor_addr(dev, out_weights);
@@ -1069,15 +1087,17 @@ std::tuple<at::Tensor, at::Tensor> moe_router_topk_out_impl(
 
   std::vector<TensorSpan> reads = {{la, tensor_nbytes(logits)}};
   if (has_cb) reads.push_back({cba, cb_nb});
+  if (has_vr) reads.push_back({vra, vr_nb});
   {
     PreparedOpScope prep_op(ctx, reads, {{wa, tensor_nbytes(out_weights)}, {ia, tensor_nbytes(out_ids)}});
-    check_grt(grt_op_moe_router_topk(
+    check_grt(grt_op_moe_router_topk_masked(
                   ctx, la, has_cb ? cba : kNullGrtAddr, wa, ia,
                   rows, num_experts, static_cast<uint32_t>(top_k),
                   parse_moe_scoring(scoring_mode), renormalize ? 1u : 0u,
                   static_cast<float>(routed_scale),
-                  to_grt_dtype(logits.scalar_type(), "moe_router_topk")),
-              "grt_op_moe_router_topk");
+                  to_grt_dtype(logits.scalar_type(), "moe_router_topk"),
+                  has_vr ? vra : kNullGrtAddr, vr_is_i64 ? 1u : 0u),
+              "grt_op_moe_router_topk_masked");
     prep_op.commit();
   }
   return {out_weights, out_ids};
@@ -4341,7 +4361,8 @@ at::Tensor& moe_block_out_meta(
 }
 std::tuple<at::Tensor, at::Tensor> moe_router_topk_out_meta(
     const at::Tensor&, at::Tensor& out_weights, at::Tensor& out_ids,
-    int64_t, const std::optional<at::Tensor>&, const std::string&, bool, double) {
+    int64_t, const std::optional<at::Tensor>&, const std::string&, bool, double,
+    const std::optional<at::Tensor>&) {
   return {out_weights, out_ids};
 }
 at::Tensor& moe_routed_experts_out_meta(
@@ -4601,7 +4622,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("delta_rule_verify_out(Tensor q, Tensor k, Tensor v, Tensor log_decay, Tensor beta, Tensor cache_indices, Tensor ssm_state, Tensor(i!) inter_ssm, Tensor(o!) out, Tensor? parent_idx=None, str decay_mode='scalar', bool l2_norm_qk=True, float? q_scale=None, int pad_slot_id=-1) -> Tensor(o!)");
   m.def("state_pool_spec_commit_(Tensor(d!) dst_pool, Tensor src_inter, Tensor dst_slots, Tensor src_steps, Tensor? track_dst_slots=None, Tensor? track_src_steps=None, int pad_slot_id=-1) -> Tensor(d!)");
   m.def("moe_block_out(Tensor x, Tensor w_router, Tensor w13, Tensor w2, Tensor(o!) out, int top_k, Tensor? correction_bias=None, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? residual=None, Tensor? hbm_workspace=None, int local_begin=0, int local_experts=0, str quant_mode='bf16', str scoring_mode='softmax', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, bool renormalize=True, float routed_scale=1.0, float clamp_limit=0.0) -> Tensor(o!)");
-  m.def("moe_router_topk_out(Tensor logits, Tensor(w!) out_weights, Tensor(i!) out_ids, int top_k, Tensor? correction_bias=None, str scoring_mode='softmax', bool renormalize=True, float routed_scale=1.0) -> (Tensor, Tensor)");
+  m.def("moe_router_topk_out(Tensor logits, Tensor(w!) out_weights, Tensor(i!) out_ids, int top_k, Tensor? correction_bias=None, str scoring_mode='softmax', bool renormalize=True, float routed_scale=1.0, Tensor? num_token_non_padded=None) -> (Tensor, Tensor)");
   m.def("moe_routed_experts_out(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor w13, Tensor w2, Tensor(o!) out, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? hbm_workspace=None, int num_experts=0, int local_begin=0, int local_experts=0, str quant_mode='bf16', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, float clamp_limit=0.0) -> Tensor(o!)");
   m.def("kv_store_rows_(Tensor src, Tensor slots, Tensor(d!) dst_data, Tensor(s!)? dst_scale=None, str kv_format='bf16') -> ()");
   m.def("kv_gather_rows_out(Tensor src_data, Tensor? src_scale, Tensor slots, Tensor(o!) dst, str kv_format='bf16') -> Tensor(o!)");
