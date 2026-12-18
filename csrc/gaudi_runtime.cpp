@@ -9,7 +9,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -40,33 +39,156 @@ size_t round_cache_size(size_t n) noexcept {
 }
 
 struct DeviceCachePool;
+struct CachedBlock;
+using ReadyPoolMap = std::multimap<size_t, std::shared_ptr<CachedBlock>>;
 
 struct CachedBlock {
   std::weak_ptr<DeviceCachePool> pool;
   grt_buffer_t* buf = nullptr;
+  // Detached copy of `buf` exclusively owned by a local drain `BlockFifo` after
+  // `buf` is cleared under `DeviceCachePool::mu`.
+  grt_buffer_t* pending_free_buf = nullptr;
   uint64_t addr = 0;
   size_t size = 0;
   // All fields below are guarded by `DeviceCachePool::mu`.
   uint32_t pin_count = 0;
   uint64_t graph_pool_id = 0;
+  // Monotonic `grt_context_capture_id` of the last capture that pinned this block.
+  uint64_t last_pinned_capture_id = 0;
   uint64_t last_free_seq = 0;
   bool freed_by_torch = false;
   bool bypass_cache = false;
   bool require_hw_drain_on_free = false;
+  // Intrusive singly-linked next pointer; a block sits in at most one `BlockFifo`
+  // (`deferred_queue`, `GraphMemPool::pinned_blocks`, or a local `to_free` list).
+  std::shared_ptr<CachedBlock> next_link;
+  // Pre-allocated map node for zero-allocation, noexcept insertion into a `ReadyPoolIndex`.
+  // `mapped()` is always null while stored on `CachedBlock` (no reference cycle).
+  ReadyPoolMap::node_type ready_node;
+};
+
+// Intrusive, strictly noexcept, zero-allocation FIFO of `CachedBlock`s.
+// Iteratively releases links in `clear_noexcept()` to prevent recursive destructor overflow.
+struct BlockFifo {
+  std::shared_ptr<CachedBlock> head;
+  CachedBlock* tail = nullptr;
+  size_t bytes = 0;
+
+  BlockFifo() noexcept = default;
+  BlockFifo(const BlockFifo&) = delete;
+  BlockFifo& operator=(const BlockFifo&) = delete;
+  ~BlockFifo() noexcept { clear_noexcept(); }
+
+  bool empty() const noexcept { return !head; }
+  const CachedBlock* front() const noexcept { return head.get(); }
+
+  void push_back(std::shared_ptr<CachedBlock> blk) noexcept {
+    if (!blk) return;
+    blk->next_link.reset();
+    CachedBlock* raw = blk.get();
+    bytes += blk->size;
+    if (!head) {
+      head = std::move(blk);
+      tail = raw;
+    } else {
+      tail->next_link = std::move(blk);
+      tail = raw;
+    }
+  }
+
+  // Detaches `blk->buf` while holding `DeviceCachePool::mu` and queues `blk` for
+  // unlocked `grt_buffer_free()`. No-op if `blk->buf` was already detached.
+  void push_detached_for_free(std::shared_ptr<CachedBlock> blk) noexcept {
+    if (!blk || blk->buf == nullptr) return;
+    blk->pending_free_buf = std::exchange(blk->buf, nullptr);
+    push_back(std::move(blk));
+  }
+
+  std::shared_ptr<CachedBlock> pop_front() noexcept {
+    if (!head) return nullptr;
+    auto out = std::move(head);
+    head = std::move(out->next_link);
+    out->next_link.reset();
+    if (!head) tail = nullptr;
+    bytes = (bytes >= out->size) ? (bytes - out->size) : 0u;
+    return out;
+  }
+
+  void clear_noexcept() noexcept {
+    while (pop_front()) {}
+    bytes = 0u;
+  }
+
+  void drain_and_free_unlocked() noexcept {
+    while (auto blk = pop_front()) {
+      if (grt_buffer_t* b = std::exchange(blk->pending_free_buf, nullptr)) {
+        grt_buffer_free(b);
+      }
+    }
+  }
+};
+
+// Size-ordered reusable block index whose insert/extract/clear reuse each block's
+// pre-allocated `ready_node` (zero heap allocation, noexcept under `std::less<size_t>`).
+// Owns `bytes` so the index and its byte count can never drift out of sync.
+struct ReadyPoolIndex {
+  ReadyPoolMap map;
+  size_t bytes = 0;
+
+  static ReadyPoolMap::node_type alloc_node(size_t key) {
+    ReadyPoolMap tmp;
+    tmp.emplace(key, nullptr);
+    return tmp.extract(tmp.begin());
+  }
+
+  bool insert_noexcept(std::shared_ptr<CachedBlock> blk) noexcept {
+    if (!blk || !blk->ready_node) return false;
+    const size_t sz = blk->size;
+    ReadyPoolMap::node_type node = std::move(blk->ready_node);
+    node.key() = sz;
+    node.mapped() = std::move(blk);
+    map.insert(std::move(node));
+    bytes += sz;
+    return true;
+  }
+
+  std::shared_ptr<CachedBlock> extract_noexcept(ReadyPoolMap::iterator it) noexcept {
+    ReadyPoolMap::node_type node = map.extract(it);
+    auto blk = std::move(node.mapped());
+    node.mapped().reset();
+    if (blk) {
+      bytes = (bytes >= blk->size) ? (bytes - blk->size) : 0u;
+      blk->ready_node = std::move(node);
+    }
+    return blk;
+  }
+
+  void clear_noexcept() noexcept {
+    while (!map.empty()) {
+      (void)extract_noexcept(map.begin());
+    }
+    bytes = 0u;
+  }
+
+  void drain_to_free_locked(BlockFifo& to_free) noexcept {
+    while (!map.empty()) {
+      to_free.push_detached_for_free(extract_noexcept(map.begin()));
+    }
+    bytes = 0u;
+  }
 };
 
 struct GraphMemPool {
   uint64_t id = 0;
   std::weak_ptr<DeviceCachePool> device_pool;
-  std::multimap<size_t, std::shared_ptr<CachedBlock>> ready_pool;
+  ReadyPoolIndex ready_pool;
   std::unordered_set<std::shared_ptr<CachedBlock>> owned_blocks;
-  size_t ready_bytes = 0;
+  // Pre-capture eager blocks freed while this pool is bound to an active capture:
+  // held out of `ready_pool` / `empty_cache()` with zero allocation until `active_graphs == 0`.
+  BlockFifo pinned_blocks;
+  // Monotonic capture id currently bound to this pool (0 when not actively capturing into it).
+  uint64_t active_capture_id = 0;
   uint64_t active_graphs = 0;
-};
-
-struct PendingBlock {
-  std::shared_ptr<CachedBlock> block;
-  uint64_t free_seq = 0;
 };
 
 // Invariant: NEVER invoke any `grt_*` function that can trigger completion reaping /
@@ -81,23 +203,23 @@ struct DeviceCachePool {
   // All blocks currently backing a live Tensor OR pinned by a live GraphExec/in-flight launch.
   std::map<uint64_t, std::shared_ptr<CachedBlock>> live_by_addr;
   // Re-usable blocks whose prior GPU uses have already completed on hardware.
-  std::multimap<size_t, std::shared_ptr<CachedBlock>> ready_pool;
-  // Freed blocks waiting for hardware `completed_seq >= free_seq` before moving to `ready_pool`
+  ReadyPoolIndex ready_pool;
+  // Freed blocks waiting for hardware `completed_seq >= last_free_seq` before moving to `ready_pool`
   // (used for blocks touched by secondary streams or released from captured graphs).
-  std::deque<PendingBlock> deferred_queue;
+  BlockFifo deferred_queue;
   std::atomic<bool> has_deferred{false};
   // Private capture-scoped graph pools keyed by pool handle (`graph_pool_handle`).
   std::unordered_map<uint64_t, std::shared_ptr<GraphMemPool>> graph_pools;
   std::shared_ptr<GraphMemPool> active_capture_pool;
-  // Deduplicates `grt_context_pin_external` per capture session.
-  std::unordered_set<uint64_t> pinned_this_capture;
 
-  size_t ready_bytes = 0;
-  size_t deferred_bytes = 0;
   uint64_t peak_allocated_bytes = 0;
   uint64_t peak_reserved_bytes = 0;
 
   explicit DeviceCachePool(int dev) : device_idx(dev) {}
+
+  size_t cached_bytes_locked() const noexcept {
+    return ready_pool.bytes + deferred_queue.bytes;
+  }
 
   std::shared_ptr<CachedBlock> find_containing_locked(uint64_t addr) const {
     if (addr == 0ull || live_by_addr.empty()) return nullptr;
@@ -111,22 +233,57 @@ struct DeviceCachePool {
     return nullptr;
   }
 
-  void promote_completed_locked(uint64_t done_seq) {
-    while (!deferred_queue.empty() && deferred_queue.front().free_seq <= done_seq) {
-      auto blk = std::move(deferred_queue.front().block);
-      deferred_queue.pop_front();
+  void promote_completed_locked(uint64_t done_seq, BlockFifo& to_free) noexcept {
+    while (!deferred_queue.empty() && deferred_queue.front()->last_free_seq <= done_seq) {
+      auto blk = deferred_queue.pop_front();
       if (!blk) continue;
-      deferred_bytes = (deferred_bytes >= blk->size) ? (deferred_bytes - blk->size) : 0u;
       blk->require_hw_drain_on_free = false;
       blk->last_free_seq = done_seq;
-      ready_bytes += blk->size;
-      ready_pool.emplace(blk->size, std::move(blk));
+      if (!ready_pool.insert_noexcept(blk)) {
+        to_free.push_detached_for_free(std::move(blk));
+      }
     }
     has_deferred.store(!deferred_queue.empty(), std::memory_order_relaxed);
   }
 
-  void update_peaks_locked(uint64_t hbm_total_ctx) {
-    const uint64_t cached = static_cast<uint64_t>(ready_bytes + deferred_bytes);
+  // Unified strictly noexcept, zero-allocation block-return transition shared by
+  // `cached_block_deleter`, `release_pinned_block`, `release_graph_pool_ref`, and
+  // allocation-hit rollback.
+  // Precondition: caller holds `mu`, `blk->freed_by_torch == true`, `blk->pin_count == 0u`.
+  void return_block_locked(std::shared_ptr<CachedBlock> blk,
+                           bool force_deferred,
+                           uint64_t seq,
+                           BlockFifo& to_free) noexcept {
+    if (!blk) return;
+    if (blk->graph_pool_id != 0ull && alive && !blk->bypass_cache) {
+      auto gpit = graph_pools.find(blk->graph_pool_id);
+      if (gpit != graph_pools.end() && gpit->second && gpit->second->active_graphs > 0ull) {
+        if (!blk->require_hw_drain_on_free) {
+          live_by_addr.erase(blk->addr);
+          // If `ready_node` were unexpectedly absent, skip reuse: `owned_blocks` keeps `blk`
+          // alive until the graph pool releases (never free early, never inflate `bytes`).
+          (void)gpit->second->ready_pool.insert_noexcept(std::move(blk));
+        }
+        return;
+      }
+      blk->graph_pool_id = 0ull;
+    }
+    live_by_addr.erase(blk->addr);
+    if (!alive || ctx == nullptr || blk->bypass_cache) {
+      to_free.push_detached_for_free(std::move(blk));
+      return;
+    }
+    blk->last_free_seq = seq;
+    if (force_deferred || blk->require_hw_drain_on_free) {
+      deferred_queue.push_back(std::move(blk));
+      has_deferred.store(true, std::memory_order_relaxed);
+    } else if (!ready_pool.insert_noexcept(blk)) {
+      to_free.push_detached_for_free(std::move(blk));
+    }
+  }
+
+  void update_peaks_locked(uint64_t hbm_total_ctx) noexcept {
+    const uint64_t cached = static_cast<uint64_t>(cached_bytes_locked());
     const uint64_t alloc = (hbm_total_ctx >= cached) ? (hbm_total_ctx - cached) : 0ull;
     if (alloc > peak_allocated_bytes) peak_allocated_bytes = alloc;
     if (hbm_total_ctx > peak_reserved_bytes) peak_reserved_bytes = hbm_total_ctx;
@@ -192,29 +349,23 @@ std::shared_ptr<DeviceCachePool> get_device_pool(int device_idx, grt_context_t* 
   return slot.pool;
 }
 
-// Release callback invoked by GaudiRT's `~ExternalPin()` once a captured graph (or aborted
-// capture) sharing a `GraphMemPool` is destroyed AND all in-flight replays have completed.
-void release_graph_pool_pin(void* opaque) {
-  auto* sp = static_cast<std::shared_ptr<GraphMemPool>*>(opaque);
-  if (!sp) return;
-  std::shared_ptr<GraphMemPool> gp = std::move(*sp);
-  delete sp;
+// Strictly noexcept, zero-allocation release of one graph reference on `gp`.
+void release_graph_pool_ref(std::shared_ptr<GraphMemPool> gp) noexcept {
   if (!gp) return;
-
-  std::vector<grt_buffer_t*> to_free;
   auto pool = gp->device_pool.lock();
+  BlockFifo to_free;
   if (!pool) {
+    gp->ready_pool.clear_noexcept();
     for (const auto& blk : gp->owned_blocks) {
-      if (blk && blk->freed_by_torch && blk->pin_count == 0u && blk->buf != nullptr) {
-        to_free.push_back(blk->buf);
-        blk->buf = nullptr;
+      if (blk && blk->freed_by_torch && blk->pin_count == 0u) {
+        to_free.push_detached_for_free(blk);
       }
     }
     gp->owned_blocks.clear();
-    gp->ready_pool.clear();
-    for (grt_buffer_t* b : to_free) {
-      if (b != nullptr) grt_buffer_free(b);
+    while (auto blk = gp->pinned_blocks.pop_front()) {
+      to_free.push_detached_for_free(std::move(blk));
     }
+    to_free.drain_and_free_unlocked();
     return;
   }
 
@@ -222,6 +373,7 @@ void release_graph_pool_pin(void* opaque) {
     std::lock_guard<std::mutex> lk(pool->mu);
     if (gp->active_graphs > 0ull) --gp->active_graphs;
     if (gp->active_graphs == 0ull) {
+      gp->active_capture_id = 0ull;
       if (pool->active_capture_pool && pool->active_capture_pool.get() == gp.get()) {
         pool->active_capture_pool.reset();
       }
@@ -231,37 +383,38 @@ void release_graph_pool_pin(void* opaque) {
       }
       const uint64_t seq =
           (pool->alive && pool->ctx != nullptr) ? grt_context_last_submit_seq(pool->ctx) : 0ull;
-      gp->ready_pool.clear();
-      gp->ready_bytes = 0u;
+      gp->ready_pool.clear_noexcept();
       for (const auto& blk : gp->owned_blocks) {
         if (!blk) continue;
         blk->graph_pool_id = 0ull;
         if (blk->freed_by_torch && blk->pin_count == 0u) {
-          pool->live_by_addr.erase(blk->addr);
-          if (!pool->alive || pool->ctx == nullptr || blk->bypass_cache) {
-            if (blk->buf != nullptr) {
-              to_free.push_back(blk->buf);
-              blk->buf = nullptr;
-            }
-          } else {
-            blk->last_free_seq = seq;
-            pool->deferred_bytes += blk->size;
-            pool->deferred_queue.push_back(PendingBlock{blk, seq});
-            pool->has_deferred.store(true, std::memory_order_relaxed);
-          }
+          pool->return_block_locked(blk, /*force_deferred=*/true, seq, to_free);
         }
       }
       gp->owned_blocks.clear();
+      while (auto blk = gp->pinned_blocks.pop_front()) {
+        if (blk->freed_by_torch && blk->pin_count == 0u) {
+          pool->return_block_locked(std::move(blk), /*force_deferred=*/true, seq, to_free);
+        }
+      }
     }
   }
-  for (grt_buffer_t* b : to_free) {
-    if (b != nullptr) grt_buffer_free(b);
-  }
+  to_free.drain_and_free_unlocked();
+}
+
+// Release callback invoked by GaudiRT's `~ExternalPin()` once a captured graph (or aborted
+// capture) sharing a `GraphMemPool` is destroyed AND all in-flight replays have completed.
+void release_graph_pool_pin(void* opaque) noexcept {
+  auto* sp = static_cast<std::shared_ptr<GraphMemPool>*>(opaque);
+  if (!sp) return;
+  std::shared_ptr<GraphMemPool> gp = std::move(*sp);
+  delete sp;
+  release_graph_pool_ref(std::move(gp));
 }
 
 // Release callback invoked by GaudiRT's `~ExternalPin()` once a captured graph is destroyed
 // (or aborted) AND all in-flight replays of that graph have completed on hardware.
-void release_pinned_block(void* opaque) {
+void release_pinned_block(void* opaque) noexcept {
   auto* sp = static_cast<std::shared_ptr<CachedBlock>*>(opaque);
   if (!sp) return;
   std::shared_ptr<CachedBlock> blk = std::move(*sp);
@@ -271,170 +424,120 @@ void release_pinned_block(void* opaque) {
   auto pool = blk->pool.lock();
   if (!pool) {
     if (blk->freed_by_torch && blk->buf != nullptr) {
-      grt_buffer_free(blk->buf);
-      blk->buf = nullptr;
+      grt_buffer_free(std::exchange(blk->buf, nullptr));
     }
     return;
   }
 
-  grt_buffer_t* to_free = nullptr;
+  BlockFifo to_free;
   {
     std::lock_guard<std::mutex> lk(pool->mu);
     if (blk->pin_count > 0u) --blk->pin_count;
     if (blk->pin_count == 0u && blk->freed_by_torch) {
-      if (blk->graph_pool_id != 0ull && pool->alive && !blk->bypass_cache) {
-        auto gpit = pool->graph_pools.find(blk->graph_pool_id);
-        if (gpit != pool->graph_pools.end() && gpit->second->active_graphs > 0ull) {
-          if (!blk->require_hw_drain_on_free) {
-            pool->live_by_addr.erase(blk->addr);
-            gpit->second->ready_bytes += blk->size;
-            gpit->second->ready_pool.emplace(blk->size, std::move(blk));
-          }
-          return;
-        }
-        blk->graph_pool_id = 0ull;
-      }
-      pool->live_by_addr.erase(blk->addr);
-      if (!pool->alive || pool->ctx == nullptr || blk->bypass_cache) {
-        to_free = blk->buf;
-        blk->buf = nullptr;
-      } else {
-        const uint64_t seq = grt_context_last_submit_seq(pool->ctx);
-        blk->last_free_seq = seq;
-        pool->deferred_bytes += blk->size;
-        pool->deferred_queue.push_back(PendingBlock{std::move(blk), seq});
-        pool->has_deferred.store(true, std::memory_order_relaxed);
-      }
+      const uint64_t seq =
+          (pool->alive && pool->ctx != nullptr) ? grt_context_last_submit_seq(pool->ctx) : 0ull;
+      pool->return_block_locked(std::move(blk), /*force_deferred=*/true, seq, to_free);
     }
   }
-  if (to_free != nullptr) {
-    grt_buffer_free(to_free);
-  }
+  to_free.drain_and_free_unlocked();
 }
 
-void cached_block_deleter(void* opaque) {
+void cached_block_deleter(void* opaque) noexcept {
   auto* sp = static_cast<std::shared_ptr<CachedBlock>*>(opaque);
   if (!sp) return;
-  std::shared_ptr<CachedBlock> blk = std::move(*sp);
-  delete sp;
+  std::unique_ptr<std::shared_ptr<CachedBlock>> sp_owner(sp);
+  std::shared_ptr<CachedBlock> blk = std::move(*sp_owner);
   if (!blk) return;
 
   auto pool = blk->pool.lock();
   if (!pool) {
     if (blk->buf != nullptr) {
-      grt_buffer_free(blk->buf);
-      blk->buf = nullptr;
+      grt_buffer_free(std::exchange(blk->buf, nullptr));
     }
     return;
   }
 
-  grt_buffer_t* to_free = nullptr;
+  BlockFifo to_free;
   grt_context_t* pin_ctx = nullptr;
   uint64_t pin_cap_id = 0ull;
+  uint64_t prev_pinned_cap_id = 0ull;
   std::shared_ptr<CachedBlock> pin_blk;
 
   {
     std::lock_guard<std::mutex> lk(pool->mu);
+    blk->freed_by_torch = true;
     if (!pool->alive || pool->ctx == nullptr || blk->bypass_cache) {
       pool->live_by_addr.erase(blk->addr);
-      to_free = blk->buf;
-      blk->buf = nullptr;
+      to_free.push_detached_for_free(std::move(blk));
+    } else if (blk->pin_count > 0u) {
+      // Pinned by >= 1 live captured GraphExec, active capture, or in-flight graph replay;
+      // release_pinned_block() will reclaim it when pin_count reaches 0.
     } else {
-      blk->freed_by_torch = true;
-      if (blk->pin_count > 0u) {
-        // Pinned by >= 1 live captured GraphExec or in-flight graph replay;
-        // release_pinned_block() will reclaim it when pin_count reaches 0.
-        return;
-      }
       if (blk->graph_pool_id != 0ull) {
         auto gpit = pool->graph_pools.find(blk->graph_pool_id);
-        if (gpit != pool->graph_pools.end() && gpit->second->active_graphs > 0ull) {
+        if (gpit != pool->graph_pools.end() && gpit->second && gpit->second->active_graphs > 0ull) {
           // Return to this graph pool's private free list for intra-graph and shared-pool
           // cross-graph scratch reuse, completely isolated from eager allocations.
-          if (!blk->require_hw_drain_on_free) {
-            pool->live_by_addr.erase(blk->addr);
-            gpit->second->ready_bytes += blk->size;
-            gpit->second->ready_pool.emplace(blk->size, std::move(blk));
-          }
-          return;
+          pool->return_block_locked(std::move(blk), /*force_deferred=*/false, 0ull, to_free);
+        } else {
+          blk->graph_pool_id = 0ull;
         }
-        blk->graph_pool_id = 0ull;
       }
-      // Const getters on grt_context_t never reap or invoke callbacks.
-      const uint64_t cap_id = grt_context_capture_id(pool->ctx);
-      if (cap_id != 0ull) {
-        // Pre-capture eager block freed mid-capture: pin to this capture so neither this
-        // capture nor subsequent eager allocations / empty_cache() can reuse or unmap it.
-        blk->pin_count += 1u;
-        pool->pinned_this_capture.insert(blk->addr);
-        pin_ctx = pool->ctx;
-        pin_cap_id = cap_id;
-        pin_blk = blk;
-      } else {
-        pool->live_by_addr.erase(blk->addr);
-        const uint64_t seq = grt_context_last_submit_seq(pool->ctx);
-        blk->last_free_seq = seq;
-        if (blk->require_hw_drain_on_free) {
-          try {
-            pool->deferred_queue.push_back(PendingBlock{blk, seq});
-            pool->deferred_bytes += blk->size;
-            pool->has_deferred.store(true, std::memory_order_relaxed);
-          } catch (const std::bad_alloc&) {
-            to_free = blk->buf;
-            blk->buf = nullptr;
+      if (blk) {
+        // Const getters on grt_context_t never reap or invoke callbacks.
+        const uint64_t cap_id = grt_context_capture_id(pool->ctx);
+        if (cap_id != 0ull) {
+          // Pre-capture eager block freed mid-capture: keep it out of eager `ready_pool`
+          // and `empty_cache()` until the capture (or its bound graph pool) completes.
+          if (pool->active_capture_pool &&
+              pool->active_capture_pool->active_capture_id == cap_id &&
+              pool->active_capture_pool->active_graphs > 0ull) {
+            pool->live_by_addr.erase(blk->addr);
+            pool->active_capture_pool->pinned_blocks.push_back(std::move(blk));
+          } else {
+            // Capture active without a `GraphMemPool`: reuse `sp_owner` and pin to `cap_id`.
+            prev_pinned_cap_id = blk->last_pinned_capture_id;
+            blk->last_pinned_capture_id = cap_id;
+            blk->pin_count += 1u;
+            pin_ctx = pool->ctx;
+            pin_cap_id = cap_id;
+            pin_blk = std::move(blk);
           }
         } else {
           // Stream-ordered FIFO reuse on the Compute Stream (matching PyTorch
           // CUDACachingAllocator): subsequent Compute ops are strictly ordered
           // after prior Compute/DMA uses without waiting for hardware drain.
           // Unmapping via `grt_buffer_free` still enforces `last_free_seq <= done_seq`.
-          try {
-            pool->ready_pool.emplace(blk->size, blk);
-            pool->ready_bytes += blk->size;
-          } catch (const std::bad_alloc&) {
-            to_free = blk->buf;
-            blk->buf = nullptr;
-          }
+          const uint64_t seq = grt_context_last_submit_seq(pool->ctx);
+          pool->return_block_locked(std::move(blk), /*force_deferred=*/false, seq, to_free);
         }
       }
     }
   }
 
-  if (to_free != nullptr) {
-    grt_buffer_free(to_free);
-    return;
-  }
+  to_free.drain_and_free_unlocked();
 
   if (pin_ctx != nullptr && pin_blk) {
-    auto* heap_sp = new (std::nothrow) std::shared_ptr<CachedBlock>(pin_blk);
-    const int32_t rc = heap_sp
-        ? grt_context_pin_external(pin_ctx, pin_cap_id, heap_sp, &release_pinned_block)
-        : GRT_ERR_RUNTIME;
+    *sp_owner = pin_blk;
+    void* raw_pin = sp_owner.release();
+    const int32_t rc =
+        grt_context_pin_external(pin_ctx, pin_cap_id, raw_pin, &release_pinned_block);
     if (rc != GRT_OK) {
-      delete heap_sp;
-      grt_buffer_t* fallback_free = nullptr;
+      delete static_cast<std::shared_ptr<CachedBlock>*>(raw_pin);
       {
         std::lock_guard<std::mutex> lk(pool->mu);
         if (pin_blk->pin_count > 0u) --pin_blk->pin_count;
-        pool->pinned_this_capture.erase(pin_blk->addr);
+        if (pin_blk->last_pinned_capture_id == pin_cap_id) {
+          pin_blk->last_pinned_capture_id = prev_pinned_cap_id;
+        }
         if (pin_blk->pin_count == 0u) {
           pool->live_by_addr.erase(pin_blk->addr);
-          fallback_free = pin_blk->buf;
-          pin_blk->buf = nullptr;
+          to_free.push_detached_for_free(std::move(pin_blk));
         }
       }
-      if (fallback_free != nullptr) {
-        grt_buffer_free(fallback_free);
-      }
+      to_free.drain_and_free_unlocked();
     }
   }
-}
-
-void drain_buffers_unlocked(std::vector<grt_buffer_t*>& bufs) {
-  for (grt_buffer_t* b : bufs) {
-    if (b != nullptr) grt_buffer_free(b);
-  }
-  bufs.clear();
 }
 
 class GaudiCachingAllocator final : public c10::Allocator {
@@ -460,54 +563,44 @@ class GaudiCachingAllocator final : public c10::Allocator {
 
     std::shared_ptr<CachedBlock> hit;
     std::shared_ptr<GraphMemPool> active_gp;
+    BlockFifo promoted_overflow;
     {
       std::lock_guard<std::mutex> lk(pool->mu);
       if (polled) {
-        pool->promote_completed_locked(done_seq);
+        pool->promote_completed_locked(done_seq, promoted_overflow);
       }
       active_gp = pool->active_capture_pool;
       const size_t max_accept = std::max(bucket * 2u, bucket + 65536u);
-      if (active_gp) {
-        auto it = active_gp->ready_pool.lower_bound(bucket);
-        if (it != active_gp->ready_pool.end() && it->first <= max_accept) {
-          hit = std::move(it->second);
-          active_gp->ready_pool.erase(it);
-          active_gp->ready_bytes = (active_gp->ready_bytes >= hit->size)
-                                       ? (active_gp->ready_bytes - hit->size)
-                                       : 0u;
-          hit->freed_by_torch = false;
+      ReadyPoolIndex& target_pool = active_gp ? active_gp->ready_pool : pool->ready_pool;
+      auto it = target_pool.map.lower_bound(bucket);
+      if (it != target_pool.map.end() && it->first <= max_accept) {
+        hit = target_pool.extract_noexcept(it);
+        try {
           pool->live_by_addr[hit->addr] = hit;
-          pool->update_peaks_locked(grt_context_hbm_allocated_bytes(ctx));
+        } catch (...) {
+          (void)target_pool.insert_noexcept(std::move(hit));
+          throw;
         }
-      } else {
-        auto it = pool->ready_pool.lower_bound(bucket);
-        if (it != pool->ready_pool.end() && it->first <= max_accept) {
-          hit = std::move(it->second);
-          pool->ready_pool.erase(it);
-          pool->ready_bytes = (pool->ready_bytes >= hit->size) ? (pool->ready_bytes - hit->size) : 0u;
-          hit->freed_by_torch = false;
-          pool->live_by_addr[hit->addr] = hit;
-          pool->update_peaks_locked(grt_context_hbm_allocated_bytes(ctx));
-        }
+        hit->freed_by_torch = false;
+        pool->update_peaks_locked(grt_context_hbm_allocated_bytes(ctx));
       }
     }
+    promoted_overflow.drain_and_free_unlocked();
 
     if (hit) {
       void* ptr = reinterpret_cast<void*>(hit->addr);
       auto* dctx = new (std::nothrow) std::shared_ptr<CachedBlock>(hit);
       if (!dctx) {
-        grt_buffer_t* drop_buf = nullptr;
+        BlockFifo to_free;
         {
           std::lock_guard<std::mutex> lk(pool->mu);
-          pool->live_by_addr.erase(hit->addr);
-          if (hit->graph_pool_id != 0ull) {
-            auto gpit = pool->graph_pools.find(hit->graph_pool_id);
-            if (gpit != pool->graph_pools.end()) gpit->second->owned_blocks.erase(hit);
+          hit->freed_by_torch = true;
+          if (hit->pin_count == 0u) {
+            const uint64_t saved_seq = hit->last_free_seq;
+            pool->return_block_locked(std::move(hit), /*force_deferred=*/false, saved_seq, to_free);
           }
-          drop_buf = hit->buf;
-          hit->buf = nullptr;
         }
-        if (drop_buf) grt_buffer_free(drop_buf);
+        to_free.drain_and_free_unlocked();
         throw std::bad_alloc();
       }
       return c10::DataPtr(ptr, dctx, &cached_block_deleter, device);
@@ -519,51 +612,35 @@ class GaudiCachingAllocator final : public c10::Allocator {
     if (rc != GRT_OK) {
       // Stage 1: release only hardware-completed ready blocks back to driver (no host sync).
       const uint64_t stage1_done = grt_context_poll_completed_seq(ctx);
-      std::vector<grt_buffer_t*> to_free;
+      BlockFifo to_free;
       {
         std::lock_guard<std::mutex> lk(pool->mu);
-        pool->promote_completed_locked(stage1_done);
-        for (auto it = pool->ready_pool.begin(); it != pool->ready_pool.end();) {
-          auto& blk = it->second;
+        pool->promote_completed_locked(stage1_done, to_free);
+        for (auto it = pool->ready_pool.map.begin(); it != pool->ready_pool.map.end();) {
+          auto next = std::next(it);
+          const auto& blk = it->second;
           if (blk && blk->buf && blk->last_free_seq <= stage1_done) {
-            pool->ready_bytes = (pool->ready_bytes >= blk->size) ? (pool->ready_bytes - blk->size) : 0u;
-            to_free.push_back(blk->buf);
-            blk->buf = nullptr;
-            it = pool->ready_pool.erase(it);
-          } else {
-            ++it;
+            to_free.push_detached_for_free(pool->ready_pool.extract_noexcept(it));
           }
+          it = next;
         }
       }
-      drain_buffers_unlocked(to_free);
+      to_free.drain_and_free_unlocked();
       rc = grt_buffer_alloc(ctx, bucket, &raw_buf);
     }
     if (rc != GRT_OK && grt_context_is_capturing(ctx) == 0) {
       // Stage 2: synchronize Compute Stream to drain all in-flight cached & deferred blocks.
       (void)grt_context_sync(ctx);
-      std::vector<grt_buffer_t*> to_free;
+      BlockFifo to_free;
       {
         std::lock_guard<std::mutex> lk(pool->mu);
-        to_free.reserve(pool->ready_pool.size() + pool->deferred_queue.size());
-        for (auto& kv : pool->ready_pool) {
-          if (kv.second && kv.second->buf) {
-            to_free.push_back(kv.second->buf);
-            kv.second->buf = nullptr;
-          }
+        pool->ready_pool.drain_to_free_locked(to_free);
+        while (auto blk = pool->deferred_queue.pop_front()) {
+          to_free.push_detached_for_free(std::move(blk));
         }
-        pool->ready_pool.clear();
-        pool->ready_bytes = 0u;
-        for (auto& pb : pool->deferred_queue) {
-          if (pb.block && pb.block->buf) {
-            to_free.push_back(pb.block->buf);
-            pb.block->buf = nullptr;
-          }
-        }
-        pool->deferred_queue.clear();
-        pool->deferred_bytes = 0u;
         pool->has_deferred.store(false, std::memory_order_relaxed);
       }
-      drain_buffers_unlocked(to_free);
+      to_free.drain_and_free_unlocked();
       rc = grt_buffer_alloc(ctx, bucket, &raw_buf);
     }
     check_grt(rc, "grt_buffer_alloc");
@@ -576,6 +653,7 @@ class GaudiCachingAllocator final : public c10::Allocator {
       blk->buf = raw_buf;
       blk->addr = grt_buffer_addr(raw_buf);
       blk->size = grt_buffer_size(raw_buf);
+      blk->ready_node = ReadyPoolIndex::alloc_node(blk->size);
 
       {
         std::lock_guard<std::mutex> lk(pool->mu);
@@ -1087,48 +1165,42 @@ void shutdown_all_contexts() {
   }
   clear_all_eager_op_plans();
   for (auto& [ctx, pool] : slots) {
-    std::vector<grt_buffer_t*> to_free;
+    BlockFifo to_free;
     if (pool) {
       std::lock_guard<std::mutex> plk(pool->mu);
       pool->alive = false;
       pool->ctx = nullptr;
-      pool->active_capture_pool.reset();
-      pool->pinned_this_capture.clear();
+      if (pool->active_capture_pool) {
+        pool->active_capture_pool->active_capture_id = 0ull;
+        pool->active_capture_pool.reset();
+      }
       for (auto& gpkv : pool->graph_pools) {
         auto& gp = gpkv.second;
         if (!gp) continue;
-        gp->ready_pool.clear();
-        gp->ready_bytes = 0u;
+        gp->active_capture_id = 0ull;
+        gp->ready_pool.clear_noexcept();
         for (const auto& blk : gp->owned_blocks) {
           if (blk) {
             blk->graph_pool_id = 0ull;
             if (blk->freed_by_torch && blk->buf != nullptr) {
-              to_free.push_back(blk->buf);
-              blk->buf = nullptr;
+              pool->live_by_addr.erase(blk->addr);
+              to_free.push_detached_for_free(blk);
             }
           }
         }
         gp->owned_blocks.clear();
+        while (auto blk = gp->pinned_blocks.pop_front()) {
+          to_free.push_detached_for_free(std::move(blk));
+        }
       }
       pool->graph_pools.clear();
-      for (auto& kv : pool->ready_pool) {
-        if (kv.second && kv.second->buf) {
-          to_free.push_back(kv.second->buf);
-          kv.second->buf = nullptr;
-        }
+      pool->ready_pool.drain_to_free_locked(to_free);
+      while (auto blk = pool->deferred_queue.pop_front()) {
+        to_free.push_detached_for_free(std::move(blk));
       }
-      pool->ready_pool.clear();
-      pool->ready_bytes = 0u;
-      for (auto& pb : pool->deferred_queue) {
-        if (pb.block && pb.block->buf) {
-          to_free.push_back(pb.block->buf);
-          pb.block->buf = nullptr;
-        }
-      }
-      pool->deferred_queue.clear();
-      pool->deferred_bytes = 0u;
+      pool->has_deferred.store(false, std::memory_order_relaxed);
     }
-    drain_buffers_unlocked(to_free);
+    to_free.drain_and_free_unlocked();
     if (ctx != nullptr) {
       uint32_t close_state = 0u;
       const int32_t crc = grt_context_close_v2(ctx, &close_state);
@@ -1206,7 +1278,7 @@ void empty_cache(int device_idx) {
       std::lock_guard<std::mutex> lk(pool->mu);
       needs_sync = !pool->deferred_queue.empty();
       if (!needs_sync) {
-        for (const auto& kv : pool->ready_pool) {
+        for (const auto& kv : pool->ready_pool.map) {
           if (kv.second && kv.second->last_free_seq > done_seq) {
             needs_sync = true;
             break;
@@ -1221,34 +1293,25 @@ void empty_cache(int device_idx) {
     }
   }
 
-  std::vector<grt_buffer_t*> to_free;
+  BlockFifo to_free;
   {
     std::lock_guard<std::mutex> lk(pool->mu);
-    to_free.reserve(pool->ready_pool.size() + (capturing ? 0u : pool->deferred_queue.size()));
-    for (auto it = pool->ready_pool.begin(); it != pool->ready_pool.end();) {
-      auto& blk = it->second;
+    for (auto it = pool->ready_pool.map.begin(); it != pool->ready_pool.map.end();) {
+      auto next = std::next(it);
+      const auto& blk = it->second;
       if (blk && blk->buf && (!capturing || blk->last_free_seq <= done_seq)) {
-        pool->ready_bytes = (pool->ready_bytes >= blk->size) ? (pool->ready_bytes - blk->size) : 0u;
-        to_free.push_back(blk->buf);
-        blk->buf = nullptr;
-        it = pool->ready_pool.erase(it);
-      } else {
-        ++it;
+        to_free.push_detached_for_free(pool->ready_pool.extract_noexcept(it));
       }
+      it = next;
     }
     if (!capturing) {
-      for (auto& pb : pool->deferred_queue) {
-        if (pb.block && pb.block->buf) {
-          to_free.push_back(pb.block->buf);
-          pb.block->buf = nullptr;
-        }
+      while (auto blk = pool->deferred_queue.pop_front()) {
+        to_free.push_detached_for_free(std::move(blk));
       }
-      pool->deferred_queue.clear();
-      pool->deferred_bytes = 0u;
       pool->has_deferred.store(false, std::memory_order_relaxed);
     }
   }
-  drain_buffers_unlocked(to_free);
+  to_free.drain_and_free_unlocked();
   (void)grt_context_poll_completed_seq(ctx);
 }
 
@@ -1280,7 +1343,7 @@ uint64_t memory_allocated(int device_idx) {
   if (auto pool = find_device_pool(device_idx)) {
     std::lock_guard<std::mutex> lk(pool->mu);
     pool->update_peaks_locked(res);
-    cached = static_cast<uint64_t>(pool->ready_bytes + pool->deferred_bytes);
+    cached = static_cast<uint64_t>(pool->cached_bytes_locked());
   }
   return (res >= cached) ? (res - cached) : 0ull;
 }
@@ -1318,7 +1381,7 @@ void reset_peak_memory_stats(int device_idx) {
   (void)grt_context_poll_completed_seq(ctx);
   const uint64_t res = grt_context_hbm_allocated_bytes(ctx);
   std::lock_guard<std::mutex> lk(pool->mu);
-  const uint64_t cached = static_cast<uint64_t>(pool->ready_bytes + pool->deferred_bytes);
+  const uint64_t cached = static_cast<uint64_t>(pool->cached_bytes_locked());
   pool->peak_reserved_bytes = res;
   pool->peak_allocated_bytes = (res >= cached) ? (res - cached) : 0ull;
 }
@@ -1331,15 +1394,20 @@ static void pin_addr_with_pool(grt_context_t* ctx,
   if (cap_id == 0ull) return;
 
   std::shared_ptr<CachedBlock> blk;
+  uint64_t prev_pinned_cap_id = 0ull;
   {
     std::lock_guard<std::mutex> lk(pool->mu);
     blk = pool->find_containing_locked(addr);
     if (!blk || blk->bypass_cache) return;
-    if (pool->active_capture_pool && blk->graph_pool_id == pool->active_capture_pool->id) {
+    if (pool->active_capture_pool &&
+        pool->active_capture_pool->active_capture_id == cap_id &&
+        blk->graph_pool_id == pool->active_capture_pool->id) {
       // Already protected for the entire graph lifetime by the pool's ExternalPin.
       return;
     }
-    if (!pool->pinned_this_capture.insert(blk->addr).second) return;
+    if (blk->last_pinned_capture_id == cap_id) return;
+    prev_pinned_cap_id = blk->last_pinned_capture_id;
+    blk->last_pinned_capture_id = cap_id;
     blk->pin_count += 1u;
   }
 
@@ -1349,11 +1417,19 @@ static void pin_addr_with_pool(grt_context_t* ctx,
       : GRT_ERR_RUNTIME;
   if (rc != GRT_OK) {
     delete heap_sp;
+    BlockFifo to_free;
     {
       std::lock_guard<std::mutex> lk(pool->mu);
       if (blk->pin_count > 0u) --blk->pin_count;
-      pool->pinned_this_capture.erase(blk->addr);
+      if (blk->last_pinned_capture_id == cap_id) {
+        blk->last_pinned_capture_id = prev_pinned_cap_id;
+      }
+      if (blk->pin_count == 0u && blk->freed_by_torch) {
+        pool->live_by_addr.erase(blk->addr);
+        to_free.push_detached_for_free(std::move(blk));
+      }
     }
+    to_free.drain_and_free_unlocked();
     if (!heap_sp) throw std::bad_alloc();
     check_grt(rc, "grt_context_pin_external");
   }
@@ -1402,7 +1478,22 @@ void acquire_patch_pin(int device_idx,
     if (!blk || blk->bypass_cache) return;
     blk->pin_count += 1u;
   }
-  *out_opaque = new std::shared_ptr<CachedBlock>(std::move(blk));
+  auto* heap_sp = new (std::nothrow) std::shared_ptr<CachedBlock>(blk);
+  if (!heap_sp) {
+    BlockFifo to_free;
+    {
+      std::lock_guard<std::mutex> lk(pool->mu);
+      if (blk->pin_count > 0u) --blk->pin_count;
+      if (blk->pin_count == 0u && blk->freed_by_torch) {
+        const uint64_t seq =
+            (pool->alive && pool->ctx != nullptr) ? grt_context_last_submit_seq(pool->ctx) : 0ull;
+        pool->return_block_locked(std::move(blk), /*force_deferred=*/true, seq, to_free);
+      }
+    }
+    to_free.drain_and_free_unlocked();
+    throw std::bad_alloc();
+  }
+  *out_opaque = heap_sp;
   *out_release_fn = &release_pinned_block;
 }
 
@@ -1434,18 +1525,10 @@ grt_addr_t register_capture_param(int device_idx, const at::Tensor& proto) {
 }
 
 void clear_capture_params(int device_idx) {
-  std::shared_ptr<DeviceCachePool> pool;
-  {
-    std::lock_guard<std::mutex> lk(g_ctx_mu);
-    auto it = g_devices.find(device_idx);
-    if (it != g_devices.end()) {
-      it->second.capture_params.clear();
-      pool = it->second.pool;
-    }
-  }
-  if (pool) {
-    std::lock_guard<std::mutex> plk(pool->mu);
-    pool->pinned_this_capture.clear();
+  std::lock_guard<std::mutex> lk(g_ctx_mu);
+  auto it = g_devices.find(device_idx);
+  if (it != g_devices.end()) {
+    it->second.capture_params.clear();
   }
 }
 
@@ -1460,40 +1543,53 @@ void begin_capture_mem_pool(int device_idx, uint64_t pool_id) {
   auto pool = get_device_pool(device_idx, ctx);
   const uint64_t resolved_id = (pool_id != 0ull) ? pool_id : create_graph_pool_handle();
 
+  // Allocate the ExternalPin token before mutating `graph_pools` / `active_graphs`.
+  auto heap_gp = std::make_unique<std::shared_ptr<GraphMemPool>>();
   std::shared_ptr<GraphMemPool> gp;
   {
     std::lock_guard<std::mutex> lk(pool->mu);
-    auto& entry = pool->graph_pools[resolved_id];
-    if (!entry) {
-      entry = std::make_shared<GraphMemPool>();
-      entry->id = resolved_id;
-      entry->device_pool = pool;
+    auto it = pool->graph_pools.find(resolved_id);
+    if (it == pool->graph_pools.end() || !it->second) {
+      auto created = std::make_shared<GraphMemPool>();
+      created->id = resolved_id;
+      created->device_pool = pool;
+      if (it == pool->graph_pools.end()) {
+        pool->graph_pools.emplace(resolved_id, created);
+      } else {
+        it->second = created;
+      }
+      gp = std::move(created);
+    } else {
+      gp = it->second;
     }
-    entry->active_graphs += 1ull;
-    pool->active_capture_pool = entry;
-    pool->pinned_this_capture.clear();
-    gp = entry;
+    gp->active_graphs += 1ull;
   }
 
-  auto* heap_gp = new std::shared_ptr<GraphMemPool>(gp);
+  *heap_gp = gp;
+  void* raw_gp = heap_gp.release();
   const int32_t rc =
-      grt_context_pin_external(ctx, cap_id, heap_gp, &release_graph_pool_pin);
+      grt_context_pin_external(ctx, cap_id, raw_gp, &release_graph_pool_pin);
   if (rc != GRT_OK) {
-    delete heap_gp;
-    {
-      std::lock_guard<std::mutex> lk(pool->mu);
-      pool->active_capture_pool.reset();
-    }
-    release_graph_pool_pin(new std::shared_ptr<GraphMemPool>(std::move(gp)));
+    delete static_cast<std::shared_ptr<GraphMemPool>*>(raw_gp);
+    release_graph_pool_ref(std::move(gp));
     check_grt(rc, "begin_capture_mem_pool::grt_context_pin_external");
+  }
+
+  std::lock_guard<std::mutex> lk(pool->mu);
+  if (pool->alive && pool->ctx == ctx && grt_context_capture_id(ctx) == cap_id &&
+      gp->active_graphs > 0ull) {
+    gp->active_capture_id = cap_id;
+    pool->active_capture_pool = std::move(gp);
   }
 }
 
 void end_capture_mem_pool(int device_idx) {
   if (auto pool = find_device_pool(device_idx)) {
     std::lock_guard<std::mutex> lk(pool->mu);
-    pool->active_capture_pool.reset();
-    pool->pinned_this_capture.clear();
+    if (pool->active_capture_pool) {
+      pool->active_capture_pool->active_capture_id = 0ull;
+      pool->active_capture_pool.reset();
+    }
   }
 }
 

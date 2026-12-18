@@ -510,6 +510,385 @@ int main() {
   }
   std::printf("  PASS [4]: Legacy torch_gaudirt::track_op ABI symbol preserved\n");
 
+  // =========================================================================
+  // 5. Capture-time & graph-pool allocator release OOM / zero-alloc regressions.
+  // =========================================================================
+  {
+    auto emit_dummy_copy = [&](grt_context_t* ctx, const at::Tensor& src, const at::Tensor& dst) {
+      const grt_addr_t sa{reinterpret_cast<uint64_t>(src.data_ptr()), 0ull, 0u, 0ll};
+      const grt_addr_t da{reinterpret_cast<uint64_t>(dst.data_ptr()), 0ull, 0u, 0ll};
+      PreparedOpScope op(ctx, {{sa, 4096u}}, {{da, 4096u}});
+      check_grt(grt_stream_edma_copy(ctx, da, sa, 4096u), "grt_stream_edma_copy");
+      op.commit();
+    };
+
+    // 5a. In-capture graph-pool tensor (pre=0) and 5b. unreferenced pre-capture tensor (pre=1)
+    //     across both normal grt_capture_end + grt_graph_destroy and grt_capture_abort.
+    for (int pre = 0; pre <= 1; ++pre) {
+      for (int do_abort = 0; do_abort <= 1; ++do_abort) {
+        for (int n = 0; n <= 4; ++n) {
+          api.reset();
+          grt_context_t* ctx = nullptr;
+          TG_CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+          torch_gaudirt::borrow_context(0, ctx);
+          {
+            at::Tensor src = at::empty({1024}, gaudi_i32_opts());  // 4 KiB
+            at::Tensor dst = at::empty({1024}, gaudi_i32_opts());  // 4 KiB
+            const uint64_t res_base = torch_gaudirt::memory_reserved(0);
+            TG_CHECK(res_base >= 8192ull);
+
+            at::Tensor t;
+            uint64_t t_addr = 0ull;
+            if (pre) {
+              t = at::empty({256}, gaudi_i32_opts());  // 1 KiB
+              t_addr = reinterpret_cast<uint64_t>(t.data_ptr());
+            }
+
+            TG_CHECK(grt_capture_begin(ctx) == GRT_OK);
+            torch_gaudirt::begin_capture_mem_pool(0, 0ull);
+            if (!pre) {
+              t = at::empty({256}, gaudi_i32_opts());  // 1 KiB inside graph pool
+              t_addr = reinterpret_cast<uint64_t>(t.data_ptr());
+            }
+            const uint32_t f_before_reset = ctrl->free_buf_calls;
+
+            // Release under active AllocFaultScope: strictly zero host allocations.
+            {
+              AllocFaultScope af(n);
+              t.reset();
+              TG_CHECK(g_alloc_injected == 0);
+            }
+            TG_CHECK(ctrl->free_buf_calls == f_before_reset);
+            TG_CHECK(torch_gaudirt::memory_allocated(0) <= torch_gaudirt::memory_reserved(0));
+
+            // pre=0 MUST be reusable inside the graph pool; pre=1 MUST NOT be reused early.
+            {
+              at::Tensor probe = at::empty({256}, gaudi_i32_opts());
+              const uint64_t p_addr = reinterpret_cast<uint64_t>(probe.data_ptr());
+              if (!pre) {
+                TG_CHECK(p_addr == t_addr);
+              } else {
+                TG_CHECK(p_addr != t_addr);
+              }
+              AllocFaultScope af(0);
+              probe.reset();
+              TG_CHECK(g_alloc_injected == 0);
+            }
+
+            // empty_cache during capture must not free graph-pool or capture-pinned blocks.
+            const uint32_t f_mid = ctrl->free_buf_calls;
+            torch_gaudirt::empty_cache(0);
+            TG_CHECK(ctrl->free_buf_calls == f_mid);
+
+            if (!do_abort) {
+              emit_dummy_copy(ctx, src, dst);
+              torch_gaudirt::end_capture_mem_pool(0);
+              grt_graph_t* g = nullptr;
+              TG_CHECK(grt_capture_end(ctx, &g) == GRT_OK);
+              TG_CHECK(g != nullptr);
+
+              // While `g` is live, neither `pre=0` (private graph pool) nor `pre=1` (pinned)
+              // may be handed out to eager allocations or freed by empty_cache.
+              {
+                at::Tensor eager_probe = at::empty({256}, gaudi_i32_opts());
+                TG_CHECK(reinterpret_cast<uint64_t>(eager_probe.data_ptr()) != t_addr);
+              }
+              const uint64_t res_while_live = torch_gaudirt::memory_reserved(0);
+              TG_CHECK(torch_gaudirt::memory_allocated(0) <= res_while_live);
+              torch_gaudirt::empty_cache(0);
+              TG_CHECK(torch_gaudirt::memory_reserved(0) >= res_base + 1024ull);
+
+              {
+                AllocFaultScope af(n);
+                grt_graph_destroy(g);
+              }
+            } else {
+              torch_gaudirt::end_capture_mem_pool(0);
+              {
+                AllocFaultScope af(n);
+                grt_capture_abort(ctx);
+              }
+            }
+
+            src.reset();
+            dst.reset();
+            torch_gaudirt::synchronize_device(0);
+            {
+              AllocFaultScope af(0);
+              torch_gaudirt::empty_cache(0);
+              TG_CHECK(g_alloc_injected == 0);
+            }
+            TG_CHECK(torch_gaudirt::memory_allocated(0) == 0ull);
+            TG_CHECK(torch_gaudirt::memory_reserved(0) == 0ull);
+            TG_CHECK(ctrl->free_buf_calls > f_before_reset);
+          }
+          torch_gaudirt::shutdown_all_contexts();
+          uint32_t cs = 0u;
+          TG_CHECK(grt_context_close_v2(ctx, &cs) == GRT_OK);
+          TG_CHECK(cs == GRT_CLOSE_STATE_CLOSED_CLEAN);
+        }
+      }
+    }
+
+    // 5c. Pre-capture tensor referenced by a captured op (pin_count >= 1):
+    //     reset mid-capture under OOM, then grt_graph_destroy / abort exercises release_pinned_block.
+    for (int do_abort = 0; do_abort <= 1; ++do_abort) {
+      for (int n = 0; n <= 4; ++n) {
+        api.reset();
+        grt_context_t* ctx = nullptr;
+        TG_CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+        torch_gaudirt::borrow_context(0, ctx);
+        {
+          at::Tensor src = at::empty({1024}, gaudi_i32_opts());  // 4 KiB
+          at::Tensor dst = at::empty({1024}, gaudi_i32_opts());  // 4 KiB
+          const uint64_t src_addr = reinterpret_cast<uint64_t>(src.data_ptr());
+          TG_CHECK(grt_capture_begin(ctx) == GRT_OK);
+          torch_gaudirt::begin_capture_mem_pool(0, 0ull);
+          emit_dummy_copy(ctx, src, dst);
+          const uint32_t f0 = ctrl->free_buf_calls;
+          {
+            AllocFaultScope af(0);
+            src.reset();
+            TG_CHECK(g_alloc_injected == 0);
+          }
+          TG_CHECK(ctrl->free_buf_calls == f0);
+          {
+            at::Tensor probe = at::empty({1024}, gaudi_i32_opts());
+            TG_CHECK(reinterpret_cast<uint64_t>(probe.data_ptr()) != src_addr);
+          }
+          torch_gaudirt::end_capture_mem_pool(0);
+          if (!do_abort) {
+            grt_graph_t* g = nullptr;
+            TG_CHECK(grt_capture_end(ctx, &g) == GRT_OK);
+            torch_gaudirt::empty_cache(0);
+            TG_CHECK(torch_gaudirt::memory_reserved(0) >= 8192ull);
+            {
+              AllocFaultScope af(n);
+              grt_graph_destroy(g);
+            }
+          } else {
+            {
+              AllocFaultScope af(n);
+              grt_capture_abort(ctx);
+            }
+          }
+          dst.reset();
+          torch_gaudirt::synchronize_device(0);
+          torch_gaudirt::empty_cache(0);
+          TG_CHECK(torch_gaudirt::memory_allocated(0) == 0ull);
+          TG_CHECK(torch_gaudirt::memory_reserved(0) == 0ull);
+        }
+        torch_gaudirt::shutdown_all_contexts();
+        uint32_t cs = 0u;
+        TG_CHECK(grt_context_close_v2(ctx, &cs) == GRT_OK);
+        TG_CHECK(cs == GRT_CLOSE_STATE_CLOSED_CLEAN);
+      }
+    }
+
+    // 5d. Repeated reclaim & shared graph_pool_handle across two captures.
+    {
+      api.reset();
+      grt_context_t* ctx = nullptr;
+      TG_CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+      torch_gaudirt::borrow_context(0, ctx);
+      {
+        at::Tensor src = at::empty({1024}, gaudi_i32_opts());
+        at::Tensor dst = at::empty({1024}, gaudi_i32_opts());
+        at::Tensor pre = at::empty({256}, gaudi_i32_opts());
+        const uint64_t pre_addr = reinterpret_cast<uint64_t>(pre.data_ptr());
+        const uint64_t pool_id = torch_gaudirt::create_graph_pool_handle();
+
+        uint64_t scratch_addr = 0ull;
+        grt_graph_t* g1 = nullptr;
+        grt_graph_t* g2 = nullptr;
+
+        TG_CHECK(grt_capture_begin(ctx) == GRT_OK);
+        torch_gaudirt::begin_capture_mem_pool(0, pool_id);
+        for (int iter = 0; iter < 4; ++iter) {
+          at::Tensor tmp = at::empty({256}, gaudi_i32_opts());
+          const uint64_t a = reinterpret_cast<uint64_t>(tmp.data_ptr());
+          TG_CHECK(a != pre_addr);
+          if (iter == 0) {
+            scratch_addr = a;
+          } else {
+            TG_CHECK(a == scratch_addr);
+          }
+          AllocFaultScope af(0);
+          tmp.reset();
+          TG_CHECK(g_alloc_injected == 0);
+        }
+        {
+          AllocFaultScope af(0);
+          pre.reset();
+          TG_CHECK(g_alloc_injected == 0);
+        }
+        emit_dummy_copy(ctx, src, dst);
+        torch_gaudirt::end_capture_mem_pool(0);
+        TG_CHECK(grt_capture_end(ctx, &g1) == GRT_OK);
+
+        // Second capture sharing `pool_id` reuses `scratch_addr`, never `pre_addr`.
+        TG_CHECK(grt_capture_begin(ctx) == GRT_OK);
+        torch_gaudirt::begin_capture_mem_pool(0, pool_id);
+        {
+          at::Tensor tmp2 = at::empty({256}, gaudi_i32_opts());
+          const uint64_t a2 = reinterpret_cast<uint64_t>(tmp2.data_ptr());
+          TG_CHECK(a2 == scratch_addr);
+          TG_CHECK(a2 != pre_addr);
+          AllocFaultScope af(0);
+          tmp2.reset();
+          TG_CHECK(g_alloc_injected == 0);
+        }
+        emit_dummy_copy(ctx, src, dst);
+        torch_gaudirt::end_capture_mem_pool(0);
+        TG_CHECK(grt_capture_end(ctx, &g2) == GRT_OK);
+
+        // Destroying g1 while g2 is alive keeps both `scratch_addr` and `pre_addr` pinned.
+        {
+          AllocFaultScope af(0);
+          grt_graph_destroy(g1);
+        }
+        {
+          at::Tensor probe = at::empty({256}, gaudi_i32_opts());
+          const uint64_t pa = reinterpret_cast<uint64_t>(probe.data_ptr());
+          TG_CHECK(pa != scratch_addr && pa != pre_addr);
+        }
+        torch_gaudirt::empty_cache(0);
+        TG_CHECK(torch_gaudirt::memory_reserved(0) >= 8192ull + 2048ull);
+
+        // Destroying g2 drains both to deferred_queue; subsequent allocations reclaim them.
+        {
+          AllocFaultScope af(0);
+          grt_graph_destroy(g2);
+        }
+        torch_gaudirt::synchronize_device(0);
+        {
+          at::Tensor r1 = at::empty({256}, gaudi_i32_opts());
+          at::Tensor r2 = at::empty({256}, gaudi_i32_opts());
+          const uint64_t a1 = reinterpret_cast<uint64_t>(r1.data_ptr());
+          const uint64_t a2 = reinterpret_cast<uint64_t>(r2.data_ptr());
+          TG_CHECK((a1 == scratch_addr && a2 == pre_addr) ||
+                   (a1 == pre_addr && a2 == scratch_addr));
+        }
+        src.reset();
+        dst.reset();
+        torch_gaudirt::empty_cache(0);
+        TG_CHECK(torch_gaudirt::memory_allocated(0) == 0ull);
+        TG_CHECK(torch_gaudirt::memory_reserved(0) == 0ull);
+      }
+      torch_gaudirt::shutdown_all_contexts();
+      uint32_t cs = 0u;
+      TG_CHECK(grt_context_close_v2(ctx, &cs) == GRT_OK);
+      TG_CHECK(cs == GRT_CLOSE_STATE_CLOSED_CLEAN);
+    }
+
+    // 5e. begin_capture_mem_pool OOM rollback, acquire_patch_pin OOM rollback,
+    //     capture-without-mem-pool release OOM fallback, and allocate()-hit OOM rollback.
+    for (int n = 0; n <= 5; ++n) {
+      api.reset();
+      grt_context_t* ctx = nullptr;
+      TG_CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+      torch_gaudirt::borrow_context(0, ctx);
+      {
+        TG_CHECK(grt_capture_begin(ctx) == GRT_OK);
+        bool threw = false;
+        {
+          AllocFaultScope af(n);
+          try {
+            torch_gaudirt::begin_capture_mem_pool(0, 0ull);
+          } catch (...) {
+            threw = true;
+          }
+        }
+        if (!threw) {
+          torch_gaudirt::end_capture_mem_pool(0);
+        }
+        grt_capture_abort(ctx);
+        // Subsequent capture must still succeed cleanly even after a failed pool begin.
+        TG_CHECK(grt_capture_begin(ctx) == GRT_OK);
+        torch_gaudirt::begin_capture_mem_pool(0, 0ull);
+        at::Tensor ok_t = at::empty({256}, gaudi_i32_opts());
+        ok_t.reset();
+        torch_gaudirt::end_capture_mem_pool(0);
+        grt_capture_abort(ctx);
+        torch_gaudirt::empty_cache(0);
+        TG_CHECK(torch_gaudirt::memory_reserved(0) == 0ull);
+      }
+      torch_gaudirt::shutdown_all_contexts();
+      uint32_t cs = 0u;
+      TG_CHECK(grt_context_close_v2(ctx, &cs) == GRT_OK);
+      TG_CHECK(cs == GRT_CLOSE_STATE_CLOSED_CLEAN);
+    }
+
+    {
+      api.reset();
+      grt_context_t* ctx = nullptr;
+      TG_CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+      torch_gaudirt::borrow_context(0, ctx);
+      {
+        // acquire_patch_pin OOM must restore pin_count so tensor release is not leaked.
+        at::Tensor t = at::empty({256}, gaudi_i32_opts());
+        const uint64_t addr = reinterpret_cast<uint64_t>(t.data_ptr());
+        void* opaque = nullptr;
+        grt_release_fn_t rel = nullptr;
+        bool threw = false;
+        {
+          AllocFaultScope af(0);
+          try {
+            torch_gaudirt::acquire_patch_pin(0, addr, &opaque, &rel);
+          } catch (const std::bad_alloc&) {
+            threw = true;
+          }
+        }
+        TG_CHECK(threw && opaque == nullptr && rel == nullptr);
+        t.reset();
+        TG_CHECK(torch_gaudirt::memory_allocated(0) == 0ull);
+
+        // allocate()-hit OOM rollback must return the extracted block to ready_pool without leak.
+        for (int n = 0; n <= 4; ++n) {
+          AllocFaultScope af(n);
+          try {
+            at::Tensor hit = at::empty({256}, gaudi_i32_opts());
+            (void)hit;
+          } catch (const std::bad_alloc&) {
+          }
+        }
+        TG_CHECK(torch_gaudirt::memory_allocated(0) == 0ull);
+        torch_gaudirt::empty_cache(0);
+        TG_CHECK(torch_gaudirt::memory_reserved(0) == 0ull);
+      }
+      torch_gaudirt::shutdown_all_contexts();
+      uint32_t cs = 0u;
+      TG_CHECK(grt_context_close_v2(ctx, &cs) == GRT_OK);
+      TG_CHECK(cs == GRT_CLOSE_STATE_CLOSED_CLEAN);
+    }
+
+    for (int n = 0; n <= 3; ++n) {
+      api.reset();
+      grt_context_t* ctx = nullptr;
+      TG_CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+      torch_gaudirt::borrow_context(0, ctx);
+      {
+        // Capture WITHOUT begin_capture_mem_pool: exercises sp_owner reuse and
+        // grt_context_pin_external failure rollback without std::terminate.
+        at::Tensor t = at::empty({256}, gaudi_i32_opts());
+        TG_CHECK(grt_capture_begin(ctx) == GRT_OK);
+        {
+          AllocFaultScope af(n);
+          t.reset();
+        }
+        grt_capture_abort(ctx);
+        torch_gaudirt::empty_cache(0);
+        TG_CHECK(torch_gaudirt::memory_allocated(0) == 0ull);
+        TG_CHECK(torch_gaudirt::memory_reserved(0) == 0ull);
+      }
+      torch_gaudirt::shutdown_all_contexts();
+      uint32_t cs = 0u;
+      TG_CHECK(grt_context_close_v2(ctx, &cs) == GRT_OK);
+      TG_CHECK(cs == GRT_CLOSE_STATE_CLOSED_CLEAN);
+    }
+  }
+  std::printf("  PASS [5]: Capture/graph-pool release zero-alloc & OOM regressions\n");
+
   std::printf("=== TEST 00 PREPARED OP FAULT (TORCH-GAUDIRT) PASSED ===\n");
   return 0;
 }
