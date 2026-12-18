@@ -4218,8 +4218,8 @@ void logits_bias_sample_partial_out_impl(const at::Tensor& base_logits_raw,
   const grt_addr_t la = store_logits ? resolve_tensor_addr(dev, *logits_out_opt) : kNullGrtAddr;
   const grt_addr_t pa = do_select ? resolve_tensor_addr(dev, *partials_opt) : kNullGrtAddr;
 
-  std::vector<std::pair<uint64_t, size_t>> reads = {{ba, tensor_nbytes(base)}};
-  std::vector<std::pair<uint64_t, size_t>> writes;
+  std::vector<TensorSpan> reads = {{ba, tensor_nbytes(base)}};
+  std::vector<TensorSpan> writes;
   if (has_bias && width > 0) reads.push_back({da, tensor_nbytes(bias)});
   if (sample_enabled) {
     reads.push_back({ta, tensor_nbytes(temps)});
