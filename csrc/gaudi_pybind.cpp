@@ -4,6 +4,7 @@
 #if TORCH_GAUDIRT_WITH_DEVICE
 #include "gaudi_runtime.hpp"
 #else
+#include "gaudirt/c_api.h"
 #include "gaudirt/c_ops.h"
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #endif
@@ -14,6 +15,7 @@
 #include <torch/extension.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -31,6 +33,19 @@ void register_comm_bindings(py::module_& m);
 void register_codegen_bindings(py::module_& m);
 
 namespace {
+
+std::string canonical_empty_profiler_json() {
+  char* raw = nullptr;
+  if (grt_profiler_empty_report_json(&raw) != GRT_OK || !raw) {
+    grt_profiler_free_string(raw);
+    const char* msg = grt_last_error();
+    throw std::runtime_error(
+        std::string("grt_profiler_empty_report_json failed: ") + (msg ? msg : "unknown"));
+  }
+  std::string out(raw);
+  grt_profiler_free_string(raw);
+  return out;
+}
 
 #if TORCH_GAUDIRT_WITH_DEVICE
 int resolve_dev(int device_idx) {
@@ -62,50 +77,26 @@ bool skip_profiler_op_name(const char* name) noexcept {
   return false;
 }
 
+// Lock order: `g_prof_cb_mu` -> `ContextLease` (`g_ctx_use_mu` shared -> `g_ctx_mu`).
+// Thread-local callback registration without `.needsInputs(true)` avoids global process-wide
+// `IValue` boxing on CPU threads and matches StreamProfiler's single-threaded owner contract.
 std::mutex g_prof_cb_mu;
-at::CallbackHandle g_prof_cb_handle = 0;
-int g_prof_enabled_devices = 0;
+std::atomic<int> g_prof_enabled_devices{0};
+thread_local at::CallbackHandle t_prof_cb_handle = 0;
 
-bool is_pure_non_gaudi_tensor_op(const at::RecordFunction& fn) noexcept {
-  try {
-    const auto inputs = fn.inputs();
-    bool any_tensor = false;
-    auto inspect_tensor = [&](const at::Tensor& t) noexcept -> bool {
-      if (!t.defined()) return false;
-      any_tensor = true;
-      return t.device().type() == c10::DeviceType::PrivateUse1;
-    };
-    for (const auto& iv : inputs) {
-      if (iv.isTensor()) {
-        if (inspect_tensor(iv.toTensor())) return false;
-      } else if (iv.isDevice() && iv.toDevice().type() == c10::DeviceType::PrivateUse1) {
-        return false;
-      } else if (iv.isList()) {
-        // Covers TensorList, OptionalTensorList, and generic lists without copying IValues.
-        for (const auto& elem : iv.toListRef()) {
-          if (elem.isTensor() && inspect_tensor(elem.toTensor())) return false;
-        }
-      }
-    }
-    return any_tensor;
-  } catch (...) {
-    return false;
-  }
-}
-
-void update_record_function_callback_locked() {
-  if (g_prof_enabled_devices > 0 && g_prof_cb_handle == 0) {
+void update_thread_local_profiler_callback(bool want_installed) {
+  if (want_installed && t_prof_cb_handle == 0) {
     auto cb = at::RecordFunctionCallback(
                   [](const at::RecordFunction& fn) -> std::unique_ptr<at::ObserverContext> {
+                    if (g_prof_enabled_devices.load(std::memory_order_acquire) <= 0) return nullptr;
                     if (fn.scope() != at::RecordScope::FUNCTION) return nullptr;
-                    const int dev = current_device();
-                    grt_context_t* ctx = find_context(dev);
-                    if (!ctx || grt_profiler_is_enabled(ctx) == 0) return nullptr;
                     const char* nm = fn.name();
                     if (skip_profiler_op_name(nm)) return nullptr;
-                    if (is_pure_non_gaudi_tensor_op(fn)) return nullptr;
+                    const int dev = current_device();
+                    ContextLease lease = acquire_context_lease(dev);
+                    if (!lease || grt_profiler_is_enabled(lease.get()) == 0) return nullptr;
                     const uint64_t h =
-                        grt_profiler_scope_begin(ctx, nm, GRT_PROF_OTHER, 0u, 0u, 0u);
+                        grt_profiler_scope_begin(lease.get(), nm, GRT_PROF_OTHER, 0u, 0u, 0u);
                     if (h == 0ull) return nullptr;
                     auto obs = std::make_unique<ProfObserverCtx>();
                     obs->dev = dev;
@@ -116,25 +107,36 @@ void update_record_function_callback_locked() {
                     if (!raw) return;
                     auto* obs = static_cast<ProfObserverCtx*>(raw);
                     if (obs->handle != 0ull && obs->dev >= 0) {
-                      if (grt_context_t* ctx = find_context(obs->dev)) {
-                        grt_profiler_scope_end(ctx, obs->handle);
+                      ContextLease lease = acquire_context_lease(obs->dev);
+                      if (lease) {
+                        grt_profiler_scope_end(lease.get(), obs->handle);
                       }
                     }
                   })
-                  .needsInputs(true)
                   .scopes({at::RecordScope::FUNCTION});
-    g_prof_cb_handle = at::addGlobalCallback(cb);
-  } else if (g_prof_enabled_devices <= 0 && g_prof_cb_handle != 0) {
-    at::removeCallback(g_prof_cb_handle);
-    g_prof_cb_handle = 0;
+    t_prof_cb_handle = at::addThreadLocalCallback(cb);
+  } else if (!want_installed && t_prof_cb_handle != 0) {
+    at::removeCallback(t_prof_cb_handle);
+    t_prof_cb_handle = 0;
   }
 }
 
-void detach_profiler_callback_on_shutdown() noexcept {
+void reconcile_profiler_callbacks_after_shutdown() noexcept {
   try {
-    std::lock_guard<std::mutex> lk(g_prof_cb_mu);
-    g_prof_enabled_devices = 0;
-    update_record_function_callback_locked();
+    bool any = false;
+    {
+      std::lock_guard<std::mutex> lk(g_prof_cb_mu);
+      int cnt = 0;
+      for (int i = 0; i < kMaxGaudiDevices; ++i) {
+        ContextLease lease = acquire_context_lease(i);
+        if (lease && grt_profiler_is_enabled(lease.get()) != 0) {
+          ++cnt;
+        }
+      }
+      g_prof_enabled_devices.store(cnt, std::memory_order_release);
+      any = (cnt > 0);
+    }
+    update_thread_local_profiler_callback(any);
   } catch (...) {
   }
 }
@@ -380,8 +382,10 @@ PYBIND11_MODULE(_C, m) {
   m.def("_pop_forbid_sync", &pop_forbid_sync);
   m.def("is_sync_forbidden", &is_sync_forbidden);
   m.def("shutdown", []() {
-    detach_profiler_callback_on_shutdown();
+    // Clear g_devices & drain in-flight ContextLeases BEFORE reconciling callbacks so a
+    // concurrent profiler_set_enabled() cannot leak a stale enabled count across shutdown.
     shutdown_all_contexts();
+    reconcile_profiler_callbacks_after_shutdown();
   });
 
   // Zero-copy peer frontend interop (share exact same grt_context_t* with FlashInferGaudi!)
@@ -858,92 +862,74 @@ PYBIND11_MODULE(_C, m) {
 
   m.def("profiler_set_enabled", [](int dev, bool enabled) {
     const int d = resolve_dev(dev);
-    grt_context_t* ctx = get_context(d);
-    std::lock_guard<std::mutex> lk(g_prof_cb_mu);
-    const bool was = (grt_profiler_is_enabled(ctx) != 0);
-    const int32_t rc = grt_profiler_set_enabled(ctx, enabled ? 1u : 0u);
-    const bool now_on = (grt_profiler_is_enabled(ctx) != 0);
-    if (now_on != was) {
-      g_prof_enabled_devices += now_on ? 1 : -1;
-      if (g_prof_enabled_devices < 0) g_prof_enabled_devices = 0;
-      update_record_function_callback_locked();
+    int32_t rc = GRT_OK;
+    bool any_on = false;
+    {
+      std::lock_guard<std::mutex> lk(g_prof_cb_mu);
+      ContextLease lease = enabled ? acquire_or_create_context_lease(d) : acquire_context_lease(d);
+      if (lease) {
+        const bool was = (grt_profiler_is_enabled(lease.get()) != 0);
+        rc = grt_profiler_set_enabled(lease.get(), enabled ? 1u : 0u);
+        const bool now_on = (grt_profiler_is_enabled(lease.get()) != 0);
+        if (now_on != was) {
+          int cur = g_prof_enabled_devices.load(std::memory_order_relaxed) + (now_on ? 1 : -1);
+          if (cur < 0) cur = 0;
+          g_prof_enabled_devices.store(cur, std::memory_order_release);
+        }
+      }
+      any_on = (g_prof_enabled_devices.load(std::memory_order_acquire) > 0);
     }
+    update_thread_local_profiler_callback(any_on);
     check_grt(rc, "grt_profiler_set_enabled");
   }, py::arg("device") = -1, py::arg("enabled") = true);
 
+  m.def("profiler_any_enabled", []() -> bool {
+    return g_prof_enabled_devices.load(std::memory_order_acquire) > 0;
+  });
+
   m.def("profiler_is_enabled", [](int dev) -> bool {
+    if (g_prof_enabled_devices.load(std::memory_order_acquire) <= 0) return false;
     const int d = resolve_dev(dev);
-    grt_context_t* ctx = find_context(d);
-    return ctx != nullptr && grt_profiler_is_enabled(ctx) != 0;
+    ContextLease lease = acquire_context_lease(d);
+    return lease && grt_profiler_is_enabled(lease.get()) != 0;
   }, py::arg("device") = -1);
 
   m.def("profiler_reset", [](int dev) {
     const int d = resolve_dev(dev);
-    if (grt_context_t* ctx = find_context(d)) {
-      check_grt(grt_profiler_reset(ctx), "grt_profiler_reset");
+    ContextLease lease = acquire_context_lease(d);
+    if (lease) {
+      check_grt(grt_profiler_reset(lease.get()), "grt_profiler_reset");
     }
   }, py::arg("device") = -1);
 
   m.def("profiler_scope_begin", [](int dev, const std::string& name, uint32_t category,
                                    uint64_t flops, uint64_t hbm_bytes, uint64_t comm_bytes) -> uint64_t {
+    if (g_prof_enabled_devices.load(std::memory_order_acquire) <= 0) return 0ull;
     const int d = resolve_dev(dev);
-    grt_context_t* ctx = find_context(d);
-    if (!ctx || grt_profiler_is_enabled(ctx) == 0) return 0ull;
-    return grt_profiler_scope_begin(ctx, name.c_str(), category, flops, hbm_bytes, comm_bytes);
+    ContextLease lease = acquire_context_lease(d);
+    if (!lease || grt_profiler_is_enabled(lease.get()) == 0) return 0ull;
+    return grt_profiler_scope_begin(lease.get(), name.c_str(), category, flops, hbm_bytes, comm_bytes);
   }, py::arg("device") = -1, py::arg("name") = "", py::arg("category") = 0u,
      py::arg("flops") = 0ull, py::arg("hbm_bytes") = 0ull, py::arg("comm_bytes") = 0ull);
 
   m.def("profiler_scope_end", [](int dev, uint64_t handle) {
     if (handle == 0ull) return;
     const int d = resolve_dev(dev);
-    if (grt_context_t* ctx = find_context(d)) {
-      grt_profiler_scope_end(ctx, handle);
+    ContextLease lease = acquire_context_lease(d);
+    if (lease) {
+      grt_profiler_scope_end(lease.get(), handle);
     }
   }, py::arg("device") = -1, py::arg("handle") = 0ull);
 
   m.def("profiler_export_json", [](int dev) -> std::string {
     const int d = resolve_dev(dev);
-    grt_context_t* ctx = find_context(d);
-    if (!ctx) {
-      return "{\"summary\":{\"total_wall_ms\":0.0000,\"device_active_ms\":0.0000,\"compute_active_ms\":0.0000,"
-             "\"exposed_comm_ms\":0.0000,\"overlap_compute_window_ms\":0.0000,\"host_bubble_ms\":0.0000,"
-             "\"bubble_pct\":null,\"profiler_overhead_ms\":0.0000,\"profiler_overhead_dispatches\":0,"
-             "\"total_dispatches\":0,\"hw_timestamps_resolved\":0,\"hw_timestamps_unresolved\":0,"
-             "\"hw_timestamps_non_monotonic\":0,\"hw_timestamps_overflow\":0,\"unaccounted_mme_dispatches\":0,"
-             "\"timing_complete\":true,\"total_mme_ops\":0,\"total_tpc_ops\":0,\"total_edma_ops\":0,"
-             "\"total_comm_bytes\":0},"
-             "\"roofline\":{\"peaks\":{\"bf16_tflops\":432.0000,\"fp8_tflops\":865.0000,\"hbm_gbps\":2450.0000},"
-             "\"mme\":{\"flops_accounting_complete\":true,\"known_mme_ops\":0,\"unknown_dtype_mme_ops\":0,"
-             "\"predicated_executed_mme_ops\":0,\"predicated_skipped_mme_ops\":0,\"predicated_unknown_mme_ops\":0,"
-             "\"coverage_pct\":100.0000,\"bf16_flops\":0,\"fp16_flops\":0,\"fp8_flops\":0,\"total_flops\":0,"
-             "\"predicated_max_bf16_flops\":0,\"predicated_max_fp16_flops\":0,\"predicated_max_fp8_flops\":0,"
-             "\"known_lower_bound_tflops\":null,\"known_lower_bound_peak_util_pct\":null,"
-             "\"upper_bound_tflops\":null,\"upper_bound_peak_util_pct\":null,"
-             "\"achieved_tflops\":null,\"peak_util_pct\":null,\"pure_mme_hw_ms\":0.0000,"
-             "\"mme_category_hw_ms\":0.0000,\"mme_kernel_util_pct\":null},"
-             "\"tpc\":{\"tpc_category_hw_ms\":0.0000,\"pure_tpc_known_hw_ms\":0.0000,"
-             "\"pure_tpc_known_hbm_bytes\":0,\"hbm_bytes\":0,\"unknown_dispatches\":0,\"effective_hbm_gbps\":null},"
-             "\"hbm\":{\"accounting_complete\":true,\"known_dispatches\":0,\"unknown_dispatches\":0,"
-             "\"known_ops\":0,\"unknown_ops\":0,\"coverage_pct\":100.0000,\"necessary_bytes\":0,"
-             "\"known_lower_bound_gbps\":null,\"known_lower_bound_util_pct\":null,"
-             "\"achieved_gbps\":null,\"peak_util_pct\":null},"
-             "\"comm\":{\"total_bytes\":0,\"serial_count\":0,\"overlapped_count\":0,\"serial_comm_ms\":0.0000,"
-             "\"overlapped_exposed_comm_ms\":0.0000,\"exposed_comm_ms\":0.0000,\"exposed_comm_pct\":null,"
-             "\"overlap_compute_window_ms\":0.0000,\"fork_to_join_span_ms\":0.0000,"
-             "\"effective_exposed_gbs\":null,\"effective_exposed_gbps\":null,\"effective_span_gbs\":null,"
-             "\"hw_intervals_total\":0,\"hw_intervals_resolved\":0,\"comm_rtr_wait_ms\":0.0000,"
-             "\"nic_physical_tx_bytes\":0,\"nic_physical_active_ms\":0.0000,\"nic_physical_data_ms\":0.0000,"
-             "\"nic_physical_tx_active_ms\":0.0000,\"physical_overlap_ms\":0.0000,"
-             "\"physical_overlap_pct\":null,\"nic_physical_tx_gbs\":null,\"nic_physical_tx_gbps\":null}},"
-             "\"categories\":[],\"scopes\":[],\"graph_replays\":{\"replays\":0,\"total_hw_ms\":0.0000,"
-             "\"compute_hw_ms\":0.0000,\"exposed_comm_hw_ms\":0.0000,\"comm_hw_ms\":0.0000,"
-             "\"overlap_compute_window_ms\":0.0000,\"compute_pct\":null,\"exposed_comm_pct\":null,"
-             "\"comm_pct\":null,\"compute_segments\":0,\"comm_steps\":0,\"serial_comm_steps\":0,"
-             "\"overlapped_comm_steps\":0,\"comm_bytes\":0,\"rdma_gbps\":null,\"steps\":[]}}\n";
+    ContextLease lease = acquire_context_lease(d);
+    if (!lease) {
+      return canonical_empty_profiler_json();
     }
     char* raw = nullptr;
-    check_grt(grt_profiler_export_json(ctx, &raw), "grt_profiler_export_json");
-    std::string out = raw ? std::string(raw) : std::string("{}");
+    check_grt(grt_profiler_export_json(lease.get(), &raw), "grt_profiler_export_json");
+    std::string out = raw ? std::string(raw) : canonical_empty_profiler_json();
     grt_profiler_free_string(raw);
     return out;
   }, py::arg("device") = -1);
@@ -951,13 +937,14 @@ PYBIND11_MODULE(_C, m) {
   register_comm_bindings(m);
 #else
   m.def("profiler_set_enabled", [](int, bool) { throw_no_device("profiler_set_enabled"); }, py::arg("device") = -1, py::arg("enabled") = true);
+  m.def("profiler_any_enabled", []() -> bool { return false; });
   m.def("profiler_is_enabled", [](int) -> bool { return false; }, py::arg("device") = -1);
   m.def("profiler_reset", [](int) {}, py::arg("device") = -1);
   m.def("profiler_scope_begin", [](int, const std::string&, uint32_t, uint64_t, uint64_t, uint64_t) -> uint64_t { return 0ull; },
         py::arg("device") = -1, py::arg("name") = "", py::arg("category") = 0u,
         py::arg("flops") = 0ull, py::arg("hbm_bytes") = 0ull, py::arg("comm_bytes") = 0ull);
   m.def("profiler_scope_end", [](int, uint64_t) {}, py::arg("device") = -1, py::arg("handle") = 0ull);
-  m.def("profiler_export_json", [](int) -> std::string { return "{}"; }, py::arg("device") = -1);
+  m.def("profiler_export_json", [](int) -> std::string { return canonical_empty_profiler_json(); }, py::arg("device") = -1);
   m.def("graph_pool_handle", []() -> uint64_t {
     static std::atomic<uint64_t> host_pool_id{1ull};
     return host_pool_id.fetch_add(1ull, std::memory_order_relaxed);

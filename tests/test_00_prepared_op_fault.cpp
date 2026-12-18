@@ -495,10 +495,12 @@ int main() {
     const grt_addr_t sa{grt_buffer_addr(a), 0ull, 0u, 0ll};
     const grt_addr_t da{grt_buffer_addr(b), 0ull, 0u, 0ll};
     ctrl->hold_completions = 1;
-    grt_context_lock(ctx);
-    TG_CHECK(grt_stream_edma_copy(ctx, da, sa, 4096u) == GRT_OK);
-    torch_gaudirt::track_op(ctx, {{sa, 4096u}}, {{da, 4096u}});
-    grt_context_unlock(ctx);
+    {
+      torch_gaudirt::PreparedOpScope op(ctx, {{sa, 4096u}}, {{da, 4096u}});
+      TG_CHECK(grt_stream_edma_copy(ctx, da, sa, 4096u) == GRT_OK);
+      op.commit();
+    }
+    TG_CHECK(grt_capture_record_sram_bytes(ctx, 256u) == GRT_ERR_INVALID_ARG);
     const uint32_t f0 = ctrl->free_buf_calls;
     grt_buffer_free(a);
     grt_buffer_free(b);
@@ -506,9 +508,9 @@ int main() {
     ctrl->hold_completions = 0;
     TG_CHECK(grt_context_sync(ctx) == GRT_OK);
     TG_CHECK(ctrl->free_buf_calls - f0 == 2u);
-    TG_CHECK(grt_context_close(ctx) == GRT_OK);
+    TG_CHECK(grt_context_close_v2(ctx, nullptr) == GRT_OK);
   }
-  std::printf("  PASS [4]: Legacy torch_gaudirt::track_op ABI symbol preserved\n");
+  std::printf("  PASS [4]: PreparedOpScope + grt_capture_record_sram_bytes + close_v2\n");
 
   // =========================================================================
   // 5. Capture-time & graph-pool allocator release OOM / zero-alloc regressions.

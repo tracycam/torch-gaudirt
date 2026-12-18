@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -302,6 +303,10 @@ struct DeviceSlot {
   std::vector<CaptureParamRange> capture_params;
 };
 
+// Lock discipline: `g_ctx_use_mu` (shared) -> `g_ctx_mu` (unique, released before returning
+// `ContextLease`). `shutdown_all_contexts()` clears `g_devices` under `g_ctx_mu`, releases it,
+// then acquires & releases `g_ctx_use_mu` (unique) to drain all active leases before closing.
+std::shared_mutex g_ctx_use_mu;
 std::mutex g_ctx_mu;
 std::unordered_map<int, DeviceSlot> g_devices;
 std::atomic<uint64_t> g_next_graph_pool_id{1ull};
@@ -967,11 +972,11 @@ uint64_t host_register_memory(int device_idx, uintptr_t host_ptr, size_t nbytes)
         host_ptr, nbytes, dev_va, device_idx, mapping, /*owned=*/false};
     g_host_reg_by_dev_va[static_cast<size_t>(device_idx)][dev_va] = host_ptr;
   } catch (...) {
-    const int32_t urc = grt_host_unregister_v2(mapping);
+    const int32_t urc = grt_host_unregister_v3(mapping, nullptr, nullptr);
     if (urc == GRT_ERR_INFLIGHT) {
       const char* msg = grt_last_error();
       throw std::runtime_error(
-          std::string("torch_gaudirt::host_register rollback: grt_host_unregister_v2 returned "
+          std::string("torch_gaudirt::host_register rollback: grt_host_unregister_v3 returned "
                       "GRT_ERR_INFLIGHT (host memory is NOT safe to free until context close): ") +
           (msg ? msg : ""));
     }
@@ -1001,7 +1006,7 @@ void host_unregister_memory(int device_idx, uint64_t dev_addr) {
     }
   }
   if (mapping) {
-    check_grt(grt_host_unregister_v2(mapping), "grt_host_unregister_v2");
+    check_grt(grt_host_unregister_v3(mapping, nullptr, nullptr), "grt_host_unregister_v3");
   }
 }
 
@@ -1064,6 +1069,24 @@ grt_context_t* find_context(int device_idx) {
   std::lock_guard<std::mutex> lk(g_ctx_mu);
   auto it = g_devices.find(device_idx);
   return (it != g_devices.end()) ? it->second.ctx : nullptr;
+}
+
+ContextLease acquire_context_lease(int device_idx) {
+  std::shared_lock<std::shared_mutex> slk(g_ctx_use_mu);
+  grt_context_t* ctx = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_ctx_mu);
+    auto it = g_devices.find(device_idx);
+    ctx = (it != g_devices.end()) ? it->second.ctx : nullptr;
+  }
+  if (!ctx) return ContextLease{};
+  return ContextLease(std::move(slk), ctx);
+}
+
+ContextLease acquire_or_create_context_lease(int device_idx) {
+  std::shared_lock<std::shared_mutex> slk(g_ctx_use_mu);
+  grt_context_t* ctx = get_context(device_idx);
+  return ContextLease(std::move(slk), ctx);
 }
 
 grt_context_t* get_context(int device_idx) {
@@ -1139,11 +1162,11 @@ void shutdown_all_contexts() {
     }
   }
   for (grt_host_mapping_t* m : borrowed_mappings) {
-    const int32_t urc = grt_host_unregister_v2(m);
+    const int32_t urc = grt_host_unregister_v3(m, nullptr, nullptr);
     if (urc != GRT_OK) {
       const char* msg = grt_last_error();
       std::fprintf(stderr,
-                   "[torch_gaudirt WARN] shutdown_all_contexts: grt_host_unregister_v2 "
+                   "[torch_gaudirt WARN] shutdown_all_contexts: grt_host_unregister_v3 "
                    "returned %d (%s)\n",
                    urc, msg ? msg : "unknown");
     }
@@ -1158,6 +1181,11 @@ void shutdown_all_contexts() {
       kv.second.ctx = nullptr;
     }
     g_devices.clear();
+  }
+  // Drain every in-flight ContextLease reader before closing any removed grt_context_t*.
+  // Any reader acquiring g_ctx_use_mu afterward will observe the cleared g_devices map.
+  {
+    std::unique_lock<std::shared_mutex> drain_lk(g_ctx_use_mu);
   }
   for (auto& [ctx, pool] : slots) {
     if (ctx != nullptr) {
@@ -1724,32 +1752,9 @@ void PreparedOpScope::commit(size_t extra_capture_sram_bytes) {
     check_grt(rc, "grt_context_commit_op");
   }
   if (capturing_ && extra_capture_sram_bytes > 0u) {
-    // Capture mode emits zero hardware commands. Frozen GaudiRT v20007
-    // `grt_context_commit_op` takes no sram_bytes parameter, so report out-param
-    // scratch SRAM usage via capture-only zero-span `grt_context_track_op`.
-    check_grt(grt_context_track_op(ctx_, nullptr, 0u, nullptr, 0u, extra_capture_sram_bytes),
-              "grt_context_track_op");
+    check_grt(grt_capture_record_sram_bytes(ctx_, extra_capture_sram_bytes),
+              "grt_capture_record_sram_bytes");
   }
-}
-
-void track_op(grt_context_t* ctx,
-              const std::vector<TensorSpan>& reads,
-              const std::vector<TensorSpan>& writes,
-              size_t op_sram_bytes) {
-  const bool capturing = (grt_context_is_capturing(ctx) == 1);
-  std::shared_ptr<DeviceCachePool> pool = capturing ? find_device_pool_by_ctx(ctx) : nullptr;
-  grt_operand_span_t r_stack[kPreparedOpStackSpans];
-  grt_operand_span_t w_stack[kPreparedOpStackSpans];
-  std::vector<grt_operand_span_t> r_heap;
-  std::vector<grt_operand_span_t> w_heap;
-  const grt_operand_span_t* r_ptr = nullptr;
-  const grt_operand_span_t* w_ptr = nullptr;
-  size_t r_len = 0u;
-  size_t w_len = 0u;
-  pack_and_pin_spans(ctx, capturing, pool, reads, r_stack, r_heap, &r_ptr, &r_len);
-  pack_and_pin_spans(ctx, capturing, pool, writes, w_stack, w_heap, &w_ptr, &w_len);
-  check_grt(grt_context_track_op(ctx, r_ptr, r_len, w_ptr, w_len, op_sram_bytes),
-            "grt_context_track_op");
 }
 
 }  // namespace torch_gaudirt

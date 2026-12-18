@@ -21,9 +21,6 @@ _CATEGORY_MAP = {
     "host": 6,
 }
 
-_ANY_ENABLED = False
-
-
 def _norm_dev(device: Optional[Union[int, str, torch.device]]) -> int:
     if device is None:
         return -1
@@ -39,19 +36,14 @@ def _norm_dev(device: Optional[Union[int, str, torch.device]]) -> int:
 
 
 def enable(device: Optional[Union[int, str, torch.device]] = None, *, reset_stats: bool = True) -> None:
-    global _ANY_ENABLED
     idx = _norm_dev(device)
     if reset_stats:
         _C.profiler_reset(idx)
     _C.profiler_set_enabled(idx, True)
-    _ANY_ENABLED = True
 
 
 def disable(device: Optional[Union[int, str, torch.device]] = None) -> None:
-    global _ANY_ENABLED
-    idx = _norm_dev(device)
-    _C.profiler_set_enabled(idx, False)
-    _ANY_ENABLED = any(_C.profiler_is_enabled(i) for i in range(8))
+    _C.profiler_set_enabled(_norm_dev(device), False)
 
 
 def reset(device: Optional[Union[int, str, torch.device]] = None) -> None:
@@ -59,7 +51,7 @@ def reset(device: Optional[Union[int, str, torch.device]] = None) -> None:
 
 
 def is_enabled(device: Optional[Union[int, str, torch.device]] = None) -> bool:
-    if not _ANY_ENABLED:
+    if not _C.profiler_any_enabled():
         return False
     return bool(_C.profiler_is_enabled(_norm_dev(device)))
 
@@ -74,7 +66,7 @@ def scope(
     comm_bytes: int = 0,
     device: Optional[Union[int, str, torch.device]] = None,
 ) -> Iterator[None]:
-    if not _ANY_ENABLED:
+    if not _C.profiler_any_enabled():
         yield
         return
     idx = _norm_dev(device)
@@ -104,7 +96,9 @@ def _fmt(v: Any, spec: str, na: str = "N/A") -> str:
 def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> str:
     if data is None:
         data = summary()
-    s = data.get("summary", {})
+    if not isinstance(data, dict):
+        data = {}
+    s = data.get("summary") or {}
     ov_tag = ""
     ov_ms = s.get("profiler_overhead_ms")
     if ov_ms is not None and ov_ms > 0.0:
@@ -119,25 +113,28 @@ def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> s
             f"OverlapWindow={_fmt(s.get('overlap_compute_window_ms'), '.3f')} ms) | "
             f"HostBubble={_fmt(s.get('host_bubble_ms'), '.3f')} ms ({_fmt(s.get('bubble_pct'), '.1f')}%)"
             f"{ov_tag} | "
-            f"Dispatches={s.get('total_dispatches', 0)} (HW_TS={s.get('hw_timestamps_resolved', 0)}){tc_tag}"
+            f"Dispatches={s.get('total_dispatches') or 0} (HW_TS={s.get('hw_timestamps_resolved') or 0}){tc_tag}"
         ),
     ]
-    rf = data.get("roofline")
+    rf = data.get("roofline") or {}
     if rf:
-        mme = rf.get("mme", {})
-        tpc = rf.get("tpc", {})
-        hbm = rf.get("hbm", {})
-        cm = rf.get("comm", {})
+        peaks = rf.get("peaks") or {}
+        mme = rf.get("mme") or {}
+        tpc = rf.get("tpc") or {}
+        hbm = rf.get("hbm") or {}
+        cm = rf.get("comm") or {}
+        peak_hbm_gbs = peaks.get("hbm_gbs")
+        peak_hbm_str = f"{peak_hbm_gbs:.0f} GB/s" if peak_hbm_gbs is not None else "N/A"
         lines.append("Roofline Hardware Utilization:")
         if mme.get("flops_accounting_complete", True):
-            pred_exec = int(mme.get("predicated_executed_mme_ops", 0))
-            pred_skip = int(mme.get("predicated_skipped_mme_ops", 0))
+            pred_exec = int(mme.get("predicated_executed_mme_ops") or 0)
+            pred_skip = int(mme.get("predicated_skipped_mme_ops") or 0)
             pred_tag = (
                 f", PredExec={pred_exec}/{pred_exec + pred_skip}"
                 if (pred_exec + pred_skip) > 0
                 else ""
             )
-            fp16_f = mme.get("fp16_flops", 0) or 0
+            fp16_f = mme.get("fp16_flops") or 0
             fp16_tag = f", FP16={fp16_f/1e12:.3f} TF" if fp16_f > 0 else ""
             ku = mme.get("mme_kernel_util_pct")
             ku_str = f"{ku:5.2f}%" if ku is not None else "UNKNOWN"
@@ -145,12 +142,12 @@ def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> s
                 f"  MME : {_fmt(mme.get('achieved_tflops'), '6.2f', 'UNKNOWN')} TFLOPS "
                 f"(WeightedPeakUtil={_fmt(mme.get('peak_util_pct'), '5.2f', 'UNKNOWN')}%, "
                 f"MmeKernelUtil={ku_str}, "
-                f"BF16={(mme.get('bf16_flops', 0) or 0)/1e12:.3f} TF{fp16_tag}, "
-                f"FP8={(mme.get('fp8_flops', 0) or 0)/1e12:.3f} TF{pred_tag})"
+                f"BF16={(mme.get('bf16_flops') or 0)/1e12:.3f} TF{fp16_tag}, "
+                f"FP8={(mme.get('fp8_flops') or 0)/1e12:.3f} TF{pred_tag})"
             )
         else:
-            known_m = int(mme.get("known_mme_ops", 0))
-            unk_m = int(mme.get("predicated_unknown_mme_ops", 0)) + int(mme.get("unknown_dtype_mme_ops", 0))
+            known_m = int(mme.get("known_mme_ops") or 0)
+            unk_m = int(mme.get("predicated_unknown_mme_ops") or 0) + int(mme.get("unknown_dtype_mme_ops") or 0)
             lines.append(
                 f"  MME : UNKNOWN (incomplete: {known_m}/{known_m + unk_m} ops known, "
                 f"cov={_fmt(mme.get('coverage_pct'), '5.1f')}%; "
@@ -161,22 +158,24 @@ def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> s
             )
         if hbm.get("accounting_complete", True):
             lines.append(
-                f"  HBM : {_fmt(hbm.get('achieved_gbps'), '7.1f', 'UNKNOWN')} GB/s "
-                f"(PeakUtil={_fmt(hbm.get('peak_util_pct'), '5.2f', 'UNKNOWN')}% of 2450 GB/s, "
-                f"Necessary={(hbm.get('necessary_bytes', 0) or 0)/1e9:.3f} GB) | "
-                f"TPC_EffHBM={_fmt(tpc.get('effective_hbm_gbps'), '6.1f')} GB/s"
+                f"  HBM : {_fmt(hbm.get('achieved_gbs'), '7.1f', 'UNKNOWN')} GB/s "
+                f"(PeakUtil={_fmt(hbm.get('peak_util_pct'), '5.2f', 'UNKNOWN')}% of {peak_hbm_str}, "
+                f"Necessary={(hbm.get('necessary_bytes') or 0)/1e9:.3f} GB) | "
+                f"TPC_EffHBM={_fmt(tpc.get('effective_hbm_gbs'), '6.1f')} GB/s"
             )
         else:
+            k_ops = int(hbm.get("known_ops") or 0)
+            u_ops = int(hbm.get("unknown_ops") or 0)
             lines.append(
-                f"  HBM : UNKNOWN (incomplete: {hbm.get('known_ops', 0)}/{hbm.get('known_ops', 0) + hbm.get('unknown_ops', 0)} ops known, "
-                f"{hbm.get('unknown_dispatches', 0)} unknown dispatches, cov={_fmt(hbm.get('coverage_pct'), '5.1f')}%; "
-                f"KnownLowerBound={_fmt(hbm.get('known_lower_bound_gbps'), '6.1f')} GB/s / {(hbm.get('necessary_bytes', 0) or 0)/1e9:.3f} GB) | "
-                f"TPC_EffHBM(known)={_fmt(tpc.get('effective_hbm_gbps'), '6.1f')} GB/s"
+                f"  HBM : UNKNOWN (incomplete: {k_ops}/{k_ops + u_ops} ops known, "
+                f"{hbm.get('unknown_dispatches') or 0} unknown dispatches, cov={_fmt(hbm.get('coverage_pct'), '5.1f')}%; "
+                f"KnownLowerBound={_fmt(hbm.get('known_lower_bound_gbs'), '6.1f')} GB/s / {(hbm.get('necessary_bytes') or 0)/1e9:.3f} GB) | "
+                f"TPC_EffHBM={_fmt(tpc.get('effective_hbm_gbs'), '6.1f')} GB/s"
             )
         phys_str = ""
-        if cm.get("hw_intervals_resolved", 0) > 0:
-            rtr_ms = cm.get("comm_rtr_wait_ms", 0.0) or 0.0
-            rtr_tag = f", RTR={rtr_ms:.3f} ms" if rtr_ms > 0.0 else ""
+        if (cm.get("hw_intervals_resolved") or 0) > 0:
+            rtr_ms = cm.get("comm_rtr_wait_ms")
+            rtr_tag = f", RTR={rtr_ms:.3f} ms" if (rtr_ms is not None and rtr_ms > 0.0) else ""
             phys_str = (
                 f", PhysNIC={_fmt(cm.get('nic_physical_active_ms'), '.3f')} ms{rtr_tag} "
                 f"(PhysOverlap={_fmt(cm.get('physical_overlap_ms'), '.3f')} ms / "
@@ -186,41 +185,63 @@ def format_table(data: Optional[Dict[str, Any]] = None, *, top_k: int = 25) -> s
         lines.append(
             f"  NIC : ExposedComm={_fmt(cm.get('exposed_comm_ms'), '.3f')} ms "
             f"({_fmt(cm.get('exposed_comm_pct'), '4.1f')}% active; "
-            f"Serial={cm.get('serial_count', 0)}/{_fmt(cm.get('serial_comm_ms'), '.3f')}ms, "
-            f"Overlapped={cm.get('overlapped_count', 0)}/{_fmt(cm.get('overlapped_exposed_comm_ms'), '.3f')}ms), "
+            f"Serial={cm.get('serial_count') or 0}/{_fmt(cm.get('serial_comm_ms'), '.3f')}ms, "
+            f"Overlapped={cm.get('overlapped_count') or 0}/{_fmt(cm.get('overlapped_exposed_comm_ms'), '.3f')}ms), "
             f"OverlapWindow={_fmt(cm.get('overlap_compute_window_ms'), '.3f')} ms, "
             f"EffBW={_fmt(cm.get('effective_exposed_gbs'), '.1f')} GB/s (Span={_fmt(cm.get('effective_span_gbs'), '.1f')} GB/s)"
             f"{phys_str}"
         )
-    cats = data.get("categories", [])
+    cats = data.get("categories") or []
     if cats:
         lines.append("Category Time Shares (NOT compute utilization):")
         for c in cats:
-            share = c.get("time_share_pct") if "time_share_pct" in c else c.get("active_pct")
+            if not c:
+                continue
             lines.append(
-                f"  {c['category']:<8s} hw={_fmt(c.get('hw_ms'), '8.3f')} ms ({_fmt(share, '5.1f')}% time) "
+                f"  {c['category']:<8s} hw={_fmt(c.get('hw_ms'), '8.3f')} ms ({_fmt(c.get('time_share_pct'), '5.1f')}% time) "
                 f"disp={c['dispatches']:5d} mme={c['mme_ops']:5d} tpc={c['tpc_ops']:5d} "
-                f"eff_tf={_fmt(c.get('effective_tflops'), '6.2f')} hbm={_fmt(c.get('hbm_gbps'), '6.1f')} GB/s"
+                f"eff_tf={_fmt(c.get('effective_tflops'), '6.2f')} hbm={_fmt(c.get('hbm_gbs'), '6.1f')} GB/s"
             )
-    gr = data.get("graph_replays", {})
-    if gr.get("replays", 0) > 0:
+    gr = data.get("graph_replays") or {}
+    if (gr.get("replays") or 0) > 0:
         lines.append(
             f"GraphReplays={gr['replays']}: total={_fmt(gr.get('total_hw_ms'), '.3f')} ms | "
-            f"Compute={_fmt(gr.get('compute_hw_ms'), '.3f')} ms ({_fmt(gr.get('compute_pct'), '.1f')}%, {gr['compute_segments']} segs) | "
-            f"ExposedComm={_fmt(gr.get('exposed_comm_hw_ms', gr.get('comm_hw_ms')), '.3f')} ms "
-            f"({_fmt(gr.get('exposed_comm_pct', gr.get('comm_pct')), '.1f')}%, "
-            f"serial={gr.get('serial_comm_steps', gr.get('comm_steps', 0))}, "
-            f"overlapped={gr.get('overlapped_comm_steps', 0)}) | "
+            f"Compute={_fmt(gr.get('compute_hw_ms'), '.3f')} ms ({_fmt(gr.get('compute_pct'), '.1f')}%, {gr.get('compute_segments') or 0} segs) | "
+            f"ExposedComm={_fmt(gr.get('exposed_comm_hw_ms'), '.3f')} ms "
+            f"({_fmt(gr.get('exposed_comm_pct'), '.1f')}%, "
+            f"serial={gr.get('serial_comm_steps') or 0}, "
+            f"overlapped={gr.get('overlapped_comm_steps') or 0}) | "
             f"OverlapWindow={_fmt(gr.get('overlap_compute_window_ms'), '.3f')} ms"
         )
-    scopes = data.get("scopes", [])[:top_k]
+        steps = [st for st in (gr.get("steps") or []) if st]
+        if steps:
+            steps_sorted = sorted(
+                steps,
+                key=lambda st: st.get("avg_hw_ms") if st.get("avg_hw_ms") is not None else -1.0,
+                reverse=True,
+            )[: min(top_k, 16)]
+            lines.append(f"  Top {len(steps_sorted)} Graph Steps (by avg_hw_ms):")
+            for st in steps_sorted:
+                lbl = st.get("label") or st.get("kind") or "step"
+                pe = int(st.get("pred_exec_mme_ops") or 0)
+                ps = int(st.get("pred_skip_mme_ops") or 0)
+                ptag = f" pred={pe}/{pe + ps}" if (pe + ps) > 0 else ""
+                lines.append(
+                    f"    g{st.get('graph_id')}:s{st.get('step'):<3d} {lbl[:24]:<24s} "
+                    f"avg={_fmt(st.get('avg_hw_ms'), '7.3f')} ms x{st.get('count') or 0} "
+                    f"mme={st.get('mme_ops') or 0} tpc={st.get('tpc_ops') or 0} "
+                    f"edma={st.get('edma_ops') or 0}{ptag}"
+                )
+    scopes = (data.get("scopes") or [])[:top_k]
     if scopes:
         lines.append(f"Top {len(scopes)} Scopes (by self_hw_ms):")
         lines.append(f"  {'Scope':<42s} {'Calls':>6s} {'Self ms':>9s} {'Time%':>6s} {'Incl ms':>9s} {'TFLOPS':>7s} {'HBM GB/s':>9s}")
         for sc in scopes:
+            if not sc:
+                continue
             lines.append(
                 f"  {sc['name'][:42]:<42s} {sc['calls']:6d} {_fmt(sc.get('self_hw_ms'), '9.3f')} "
                 f"{_fmt(sc.get('self_pct'), '5.1f')}% {_fmt(sc.get('incl_hw_ms'), '9.3f')} "
-                f"{_fmt(sc.get('tflops'), '7.2f')} {_fmt(sc.get('hbm_gbps'), '9.1f')}"
+                f"{_fmt(sc.get('tflops'), '7.2f')} {_fmt(sc.get('hbm_gbs'), '9.1f')}"
             )
     return "\n".join(lines)

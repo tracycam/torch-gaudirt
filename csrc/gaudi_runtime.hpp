@@ -16,7 +16,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <shared_mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace torch_gaudirt {
@@ -56,6 +58,23 @@ class ScopedContext {
 };
 // Returns existing context without opening (nullptr if device_idx has not been initialized).
 grt_context_t* find_context(int device_idx);
+
+// Shared-reader lease preventing `shutdown_all_contexts()` from closing `ctx_` while a
+// concurrent callback or profiler call holds it (eliminates find_context -> shutdown UAF).
+class ContextLease {
+ public:
+  ContextLease() noexcept = default;
+  ContextLease(std::shared_lock<std::shared_mutex> lk, grt_context_t* ctx) noexcept
+      : lock_(std::move(lk)), ctx_(ctx) {}
+  grt_context_t* get() const noexcept { return ctx_; }
+  explicit operator bool() const noexcept { return ctx_ != nullptr; }
+
+ private:
+  std::shared_lock<std::shared_mutex> lock_;
+  grt_context_t* ctx_ = nullptr;
+};
+ContextLease acquire_context_lease(int device_idx);
+ContextLease acquire_or_create_context_lease(int device_idx);
 // Attaches an existing `grt_context_t*` owned by a sibling peer frontend (retaining a ref).
 void borrow_context(int device_idx, grt_context_t* external_ctx);
 // Releases all held `grt_context_t*` handles cleanly (called on module exit).
@@ -193,13 +212,6 @@ class PreparedOpScope {
   bool active_ = false;
   bool capturing_ = false;
 };
-
-// Legacy post-submit tracking symbol retained only for ABI compatibility.
-// Production callers MUST use `PreparedOpScope` so retention is acquired before submit.
-void track_op(grt_context_t* ctx,
-              const std::vector<TensorSpan>& reads,
-              const std::vector<TensorSpan>& writes,
-              size_t op_sram_bytes = 0u);
 
 // Shared 24-core 256B-SIMD axis reduction helper backed by `grt_op_reduce_axis`
 // (used by both ATen / custom ops and ProcessGroupGaudi collectives with zero host loops).

@@ -662,7 +662,7 @@ def test_p02_profiler_dynamic_unknown_hbm_gate(module):
             gprof.disable(module)
             hbm = data["roofline"]["hbm"]
             assert hbm["accounting_complete"] is False, f"expected incomplete HBM: {hbm}"
-            assert hbm["achieved_gbps"] is None, f"must report null achieved_gbps: {hbm}"
+            assert hbm["achieved_gbs"] is None, f"must report null achieved_gbs: {hbm}"
             assert hbm["peak_util_pct"] is None, f"must report null peak_util_pct: {hbm}"
             assert hbm["unknown_dispatches"] >= 1, f"expected unknown dispatch: {hbm}"
             assert hbm["unknown_ops"] >= 1, f"expected unknown op: {hbm}"
@@ -691,7 +691,7 @@ def test_p02_profiler_dynamic_unknown_hbm_gate(module):
     gprof.disable(module)
     g_mm.close()
     assert d_mm["roofline"]["hbm"]["accounting_complete"] is True
-    assert d_mm["roofline"]["hbm"]["achieved_gbps"] is not None
+    assert d_mm["roofline"]["hbm"]["achieved_gbs"] is not None
     assert d_mm["roofline"]["mme"]["mme_kernel_util_pct"] > 0.0
 
 
@@ -976,7 +976,7 @@ def test_p02_profiler_indirect_table_and_moe_hbm_unknown(module):
     hbm_emb = raw_emb["roofline"]["hbm"]
     assert hbm_emb["accounting_complete"] is False
     assert hbm_emb["unknown_dispatches"] >= 1
-    assert hbm_emb["achieved_gbps"] is None
+    assert hbm_emb["achieved_gbs"] is None
     assert hbm_emb["necessary_bytes"] < 100_000, f"Full table leaked into known HBM: {hbm_emb}"
 
     # 2. BlockFP8 MoE routed experts (Phase 2 weight dequant) with 16 experts, 4 tokens
@@ -1001,7 +1001,7 @@ def test_p02_profiler_indirect_table_and_moe_hbm_unknown(module):
     hbm_moe = raw_moe["roofline"]["hbm"]
     assert hbm_moe["accounting_complete"] is False
     assert hbm_moe["unknown_dispatches"] >= 1
-    assert hbm_moe["achieved_gbps"] is None
+    assert hbm_moe["achieved_gbs"] is None
     assert hbm_moe["peak_util_pct"] is None
     # Full bank across 16 experts is 16*(512*256 + 256*256) = 3 MiB per launch;
     # known HBM bytes must NOT count the 16-expert weight bank repeatedly.
@@ -1936,7 +1936,7 @@ def test_e4_profiler_predicated_mme_accounting_gate(module):
     tbl_inc = gprof.format_table(fake_inc)
     assert "MME : UNKNOWN" in tbl_inc
 
-    # 3b. Verify format_table handles timing_complete=False with ALL optional floats set to None (N3-17)
+    # 3b. Verify format_table handles timing_complete=False with ALL *_ms set to None & nested None containers
     fake_none = {
         "summary": {
             "total_wall_ms": None, "device_active_ms": None, "compute_active_ms": None,
@@ -1945,42 +1945,61 @@ def test_e4_profiler_predicated_mme_accounting_gate(module):
             "total_dispatches": 1, "hw_timestamps_resolved": 0,
         },
         "roofline": {
+            "peaks": {"bf16_tflops": 432.0, "fp16_tflops": 432.0, "fp8_tflops": 865.0, "hbm_gbs": 2450.0},
             "mme": {
                 "flops_accounting_complete": False, "known_mme_ops": 0,
                 "predicated_unknown_mme_ops": 1, "coverage_pct": 0.0,
                 "known_lower_bound_tflops": None, "known_lower_bound_peak_util_pct": None,
                 "upper_bound_tflops": None, "upper_bound_peak_util_pct": None,
-                "achieved_tflops": None, "peak_util_pct": None, "mme_kernel_util_pct": None,
+                "achieved_tflops": None, "peak_util_pct": None,
+                "pure_mme_hw_ms": None, "mme_kernel_util_pct": None,
             },
-            "tpc": {"effective_hbm_gbps": None},
+            "tpc": {"tpc_category_hw_ms": None, "pure_tpc_known_hw_ms": None, "effective_hbm_gbs": None},
             "hbm": {
                 "accounting_complete": False, "known_ops": 0, "unknown_ops": 1,
                 "unknown_dispatches": 1, "coverage_pct": 0.0,
-                "known_lower_bound_gbps": None, "necessary_bytes": 0,
-                "achieved_gbps": None, "peak_util_pct": None,
+                "known_lower_bound_gbs": None, "necessary_bytes": 0,
+                "achieved_gbs": None, "peak_util_pct": None,
             },
             "comm": {
-                "exposed_comm_ms": 0.0, "exposed_comm_pct": None,
-                "serial_count": 0, "serial_comm_ms": 0.0,
-                "overlapped_count": 0, "overlapped_exposed_comm_ms": 0.0,
-                "overlap_compute_window_ms": 0.0, "effective_exposed_gbs": None,
-                "effective_span_gbs": None, "hw_intervals_resolved": 1,
-                "nic_physical_active_ms": 0.0, "physical_overlap_ms": 0.0,
-                "physical_overlap_pct": None, "nic_physical_tx_gbs": None,
+                "exposed_comm_ms": None, "exposed_comm_pct": None,
+                "serial_count": 0, "serial_comm_ms": None,
+                "overlapped_count": 0, "overlapped_exposed_comm_ms": None,
+                "overlap_compute_window_ms": None, "fork_to_join_span_ms": None,
+                "effective_exposed_gbs": None, "effective_span_gbs": None,
+                "hw_intervals_resolved": 1, "comm_rtr_wait_ms": None,
+                "nic_physical_active_ms": None, "nic_physical_tx_active_ms": None,
+                "physical_overlap_ms": None, "physical_overlap_pct": None,
+                "nic_physical_tx_gbs": None,
             },
         },
-        "categories": [{"category": "tpc", "hw_ms": 0.0, "time_share_pct": None,
+        "categories": [{"category": "tpc", "hw_ms": None, "time_share_pct": None,
                         "dispatches": 1, "mme_ops": 0, "tpc_ops": 1,
-                        "effective_tflops": None, "hbm_gbps": None}],
-        "graph_replays": {"replays": 1, "total_hw_ms": 0.0, "compute_hw_ms": 0.0,
-                          "compute_pct": None, "compute_segments": 1,
-                          "exposed_comm_hw_ms": 0.0, "exposed_comm_pct": None,
-                          "overlap_compute_window_ms": 0.0},
-        "scopes": [{"name": "s", "calls": 1, "self_hw_ms": 0.0, "self_pct": None,
-                    "incl_hw_ms": 0.0, "tflops": None, "hbm_gbps": None}],
+                        "effective_tflops": None, "hbm_gbs": None}],
+        "graph_replays": {
+            "replays": 1, "total_hw_ms": None, "compute_hw_ms": None,
+            "compute_pct": None, "compute_segments": 1,
+            "exposed_comm_hw_ms": None, "exposed_comm_pct": None,
+            "overlap_compute_window_ms": None,
+            "steps": [{"graph_id": 1, "step": 0, "kind": "compute", "label": "compute",
+                       "count": 1, "avg_hw_ms": None, "avg_overlap_window_ms": None,
+                       "mme_ops": 1, "tpc_ops": 2, "edma_ops": 0,
+                       "pred_exec_mme_ops": 1, "pred_skip_mme_ops": 0}],
+        },
+        "scopes": [{"name": "s", "calls": 1, "self_hw_ms": None, "self_pct": None,
+                    "incl_hw_ms": None, "host_ms": 0.1, "tflops": None, "hbm_gbs": None}],
     }
     tbl_none = gprof.format_table(fake_none)
     assert "INCOMPLETE TIMING" in tbl_none and "N/A" in tbl_none
+    assert "Top 1 Graph Steps" in tbl_none and "pred=1/1" in tbl_none
+    tbl_nulls = gprof.format_table({"summary": None, "roofline": None, "categories": None,
+                                    "graph_replays": None, "scopes": None})
+    assert "Wall=N/A" in tbl_nulls
+    # 3c. Uninitialized-device export_json matches initialized-empty context JSON verbatim (single source).
+    uninit_dev = 7 if int(module) != 7 else 6
+    if not torch.gaudi.is_initialized(uninit_dev):
+        gprof.reset(module)
+        assert gprof.summary(uninit_dev) == gprof.summary(module)
 
 
 def test_e5_mixed_length_paged_score_compaction_and_roofline_moe_gate(module):
@@ -2252,7 +2271,7 @@ def test_l0_dma_and_host_register_contract_gate(module):
     torch.gaudi.synchronize(module)
     assert torch.equal(g_big[:16].cpu(), big_unpin[:16])
 
-    # 5. host_register / host_unregister round-trip (backed by grt_host_unregister_v2).
+    # 5. host_register / host_unregister round-trip (backed by grt_host_unregister_v3).
     mm = mmap.mmap(-1, 4096)
     reg_t = None
     try:

@@ -183,7 +183,7 @@ add_test(
 )
 add_test(
   NAME test_00_no_post_submit_track_op
-  COMMAND sh -c "! grep -rnE '\\b(grt_context_track_op|track_op|record_submission)\\s*\\(' ${CMAKE_CURRENT_SOURCE_DIR}/csrc/ --exclude=gaudi_runtime.cpp --exclude=gaudi_runtime.hpp"
+  COMMAND sh -c "! grep -rnE '\\b(grt_context_track_op|track_op|record_submission|grt_context_close|grt_host_unregister|grt_host_unregister_v2|grt_op_verify_tree_sample)\\s*\\(' ${CMAKE_CURRENT_SOURCE_DIR}/csrc/"
 )
 
 target_include_directories(_C SYSTEM PRIVATE
