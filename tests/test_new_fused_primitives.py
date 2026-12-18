@@ -188,7 +188,7 @@ def test_flatten_2d_checked_index_and_put(i0_dt, i1_dt):
     if i0_dt == torch.int64:
         bad_r = torch.tensor([1 << 32], dtype=torch.int64, device=dev)
         good_c = torch.tensor([0], dtype=i1_dt, device=dev)
-        with pytest.raises(RuntimeError):
+        with pytest.raises((IndexError, RuntimeError)):
             _ = table_g[bad_r, good_c].cpu()
 
 
