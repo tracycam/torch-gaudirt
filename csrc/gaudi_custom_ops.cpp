@@ -4100,6 +4100,176 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
   }
   return {out_topk_vals_opt, out_topk_idx};
 }
+
+at::Tensor& fp4_fake_quant_out_impl(const at::Tensor& src_raw,
+                                    at::Tensor& out,
+                                    int64_t scale_mode) {
+  const int dev = require_gaudi_device(out, "gaudi::fp4_fake_quant_out");
+  TORCH_CHECK(src_raw.device() == out.device(),
+              "gaudi::fp4_fake_quant_out: src and out must be on the same Gaudi device");
+  TORCH_CHECK(src_raw.scalar_type() == out.scalar_type() &&
+                  (out.scalar_type() == at::kBFloat16 || out.scalar_type() == at::kFloat),
+              "gaudi::fp4_fake_quant_out: src and out must both be BF16 or FP32");
+  TORCH_CHECK(src_raw.numel() == out.numel(),
+              "gaudi::fp4_fake_quant_out: src and out numel mismatch");
+  TORCH_CHECK(out.is_contiguous(), "gaudi::fp4_fake_quant_out: out must be contiguous");
+  TORCH_CHECK(scale_mode == 0 || scale_mode == 1,
+              "gaudi::fp4_fake_quant_out: scale_mode must be 0 (UE8M0-32) or 1 (E4M3FN-16)");
+  if (out.numel() == 0) return out;
+  TORCH_CHECK(out.numel() <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::fp4_fake_quant_out: numel exceeds INT32_MAX");
+  at::Tensor src = src_raw.is_contiguous() ? src_raw : src_raw.contiguous();
+  const uint32_t dt = (out.scalar_type() == at::kBFloat16) ? GRT_DTYPE_BF16 : GRT_DTYPE_FP32;
+  ScopedContext ctx(dev);
+  const grt_addr_t sa = resolve_tensor_addr(dev, src);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  const size_t nb = tensor_nbytes(out);
+  {
+    PreparedOpScope prep_op(ctx, {{sa, nb}}, {{oa, nb}});
+    check_grt(grt_op_fp4_fake_quant(
+                  ctx, sa, oa, static_cast<uint32_t>(out.numel()), dt,
+                  static_cast<uint32_t>(scale_mode)),
+              "grt_op_fp4_fake_quant");
+    prep_op.commit();
+  }
+  return out;
+}
+
+void logits_bias_sample_partial_out_impl(const at::Tensor& base_logits_raw,
+                                         const std::optional<at::Tensor>& bias_opt,
+                                         const std::optional<at::Tensor>& temperatures_opt,
+                                         const std::optional<at::Tensor>& offset_opt,
+                                         const std::optional<at::Tensor>& logits_out_opt,
+                                         const std::optional<at::Tensor>& partials_opt,
+                                         int64_t width,
+                                         int64_t vocab_start,
+                                         int64_t parts,
+                                         int64_t key,
+                                         int64_t step,
+                                         int64_t step_dtype_code) {
+  const int dev = require_gaudi_device(base_logits_raw, "gaudi::logits_bias_sample_partial_out");
+  TORCH_CHECK(base_logits_raw.dim() == 2,
+              "gaudi::logits_bias_sample_partial_out: base_logits must be 2D");
+  TORCH_CHECK(base_logits_raw.scalar_type() == at::kBFloat16 ||
+                  base_logits_raw.scalar_type() == at::kFloat,
+              "gaudi::logits_bias_sample_partial_out: base_logits must be BF16 or FP32");
+  TORCH_CHECK(step_dtype_code == 0 || step_dtype_code == 1,
+              "gaudi::logits_bias_sample_partial_out: step_dtype_code must be 0 (FP32) or 1 (BF16)");
+  const int64_t rows = base_logits_raw.size(0);
+  const int64_t padded = base_logits_raw.size(1);
+  if (rows == 0 || padded == 0) return;
+
+  at::Tensor base = base_logits_raw.is_contiguous() ? base_logits_raw : base_logits_raw.contiguous();
+  const bool has_bias = bias_opt.has_value() && bias_opt->defined();
+  const bool sample_enabled = temperatures_opt.has_value() && temperatures_opt->defined();
+  const bool store_logits = logits_out_opt.has_value() && logits_out_opt->defined();
+  const bool do_select = partials_opt.has_value() && partials_opt->defined();
+  if (!store_logits && !do_select) return;
+
+  at::Tensor bias;
+  uint32_t bias_dt = GRT_DTYPE_FP32;
+  if (has_bias) {
+    TORCH_CHECK(bias_opt->device() == base.device() && bias_opt->dim() == 2 &&
+                    bias_opt->size(0) == rows && bias_opt->size(1) == width,
+                "gaudi::logits_bias_sample_partial_out: bias shape/device mismatch");
+    TORCH_CHECK(bias_opt->scalar_type() == at::kBFloat16 || bias_opt->scalar_type() == at::kFloat,
+                "gaudi::logits_bias_sample_partial_out: bias must be BF16 or FP32");
+    bias = bias_opt->is_contiguous() ? *bias_opt : bias_opt->contiguous();
+    bias_dt = (bias.scalar_type() == at::kBFloat16) ? GRT_DTYPE_BF16 : GRT_DTYPE_FP32;
+  }
+
+  at::Tensor temps, off;
+  if (sample_enabled) {
+    TORCH_CHECK(offset_opt.has_value() && offset_opt->defined(),
+                "gaudi::logits_bias_sample_partial_out: offset_buf required when temperatures set");
+    TORCH_CHECK(temperatures_opt->device() == base.device() &&
+                    temperatures_opt->scalar_type() == at::kFloat &&
+                    temperatures_opt->numel() == rows,
+                "gaudi::logits_bias_sample_partial_out: temperatures must be FP32 [rows]");
+    TORCH_CHECK(offset_opt->device() == base.device() &&
+                    offset_opt->scalar_type() == at::kLong && offset_opt->numel() == 1,
+                "gaudi::logits_bias_sample_partial_out: offset_buf must be INT64 [1]");
+    temps = temperatures_opt->is_contiguous() ? *temperatures_opt : temperatures_opt->contiguous();
+    off = offset_opt->is_contiguous() ? *offset_opt : offset_opt->contiguous();
+  }
+
+  const uint32_t step_dt = (step_dtype_code == 1) ? GRT_DTYPE_BF16 : GRT_DTYPE_FP32;
+  if (store_logits) {
+    TORCH_CHECK(logits_out_opt->device() == base.device() && logits_out_opt->is_contiguous() &&
+                    logits_out_opt->dim() == 2 && logits_out_opt->size(0) == rows &&
+                    logits_out_opt->size(1) == padded,
+                "gaudi::logits_bias_sample_partial_out: logits_out must be contiguous [rows, padded]");
+    TORCH_CHECK(logits_out_opt->scalar_type() == (step_dtype_code == 1 ? at::kBFloat16 : at::kFloat),
+                "gaudi::logits_bias_sample_partial_out: logits_out dtype mismatch");
+  }
+  if (do_select) {
+    TORCH_CHECK(partials_opt->device() == base.device() && partials_opt->is_contiguous() &&
+                    partials_opt->scalar_type() == at::kFloat &&
+                    partials_opt->numel() == rows * parts * 64,
+                "gaudi::logits_bias_sample_partial_out: partials must be contiguous FP32 [rows, parts*64]");
+  }
+
+  const uint32_t base_dt = (base.scalar_type() == at::kBFloat16) ? GRT_DTYPE_BF16 : GRT_DTYPE_FP32;
+  ScopedContext ctx(dev);
+  const grt_addr_t ba = resolve_tensor_addr(dev, base);
+  const grt_addr_t da = (has_bias && width > 0) ? resolve_tensor_addr(dev, bias) : kNullGrtAddr;
+  const grt_addr_t ta = sample_enabled ? resolve_tensor_addr(dev, temps) : kNullGrtAddr;
+  const grt_addr_t oa = sample_enabled ? resolve_tensor_addr(dev, off) : kNullGrtAddr;
+  const grt_addr_t la = store_logits ? resolve_tensor_addr(dev, *logits_out_opt) : kNullGrtAddr;
+  const grt_addr_t pa = do_select ? resolve_tensor_addr(dev, *partials_opt) : kNullGrtAddr;
+
+  std::vector<std::pair<uint64_t, size_t>> reads = {{ba, tensor_nbytes(base)}};
+  std::vector<std::pair<uint64_t, size_t>> writes;
+  if (has_bias && width > 0) reads.push_back({da, tensor_nbytes(bias)});
+  if (sample_enabled) {
+    reads.push_back({ta, tensor_nbytes(temps)});
+    reads.push_back({oa, tensor_nbytes(off)});
+  }
+  if (store_logits) writes.push_back({la, tensor_nbytes(*logits_out_opt)});
+  if (do_select) writes.push_back({pa, tensor_nbytes(*partials_opt)});
+  {
+    PreparedOpScope prep_op(ctx, reads, writes);
+    check_grt(grt_op_logits_bias_sample_partial(
+                  ctx, ba, da, ta, oa, la, pa,
+                  static_cast<uint32_t>(rows), static_cast<uint32_t>(width),
+                  static_cast<uint32_t>(padded), static_cast<uint32_t>(vocab_start),
+                  static_cast<uint32_t>(parts), static_cast<uint64_t>(key),
+                  static_cast<uint32_t>(step), base_dt, bias_dt, step_dt,
+                  has_bias ? 1u : 0u, store_logits ? 1u : 0u,
+                  do_select ? 1u : 0u, sample_enabled ? 1u : 0u),
+              "grt_op_logits_bias_sample_partial");
+    prep_op.commit();
+  }
+}
+
+at::Tensor& logits_bias_sample_finish_out_impl(const at::Tensor& gathered_raw,
+                                               at::Tensor& out,
+                                               int64_t rows,
+                                               int64_t parts,
+                                               int64_t world) {
+  const int dev = require_gaudi_device(out, "gaudi::logits_bias_sample_finish_out");
+  TORCH_CHECK(gathered_raw.device() == out.device() && gathered_raw.scalar_type() == at::kFloat,
+              "gaudi::logits_bias_sample_finish_out: gathered must be FP32 on same device");
+  TORCH_CHECK(out.scalar_type() == at::kLong && out.is_contiguous() && out.numel() == rows,
+              "gaudi::logits_bias_sample_finish_out: out must be contiguous INT64 [rows]");
+  TORCH_CHECK(gathered_raw.numel() == world * rows * parts * 64,
+              "gaudi::logits_bias_sample_finish_out: gathered numel mismatch");
+  if (rows == 0) return out;
+  at::Tensor gathered = gathered_raw.is_contiguous() ? gathered_raw : gathered_raw.contiguous();
+  ScopedContext ctx(dev);
+  const grt_addr_t ga = resolve_tensor_addr(dev, gathered);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  {
+    PreparedOpScope prep_op(ctx, {{ga, tensor_nbytes(gathered)}}, {{oa, tensor_nbytes(out)}});
+    check_grt(grt_op_logits_bias_sample_finish(
+                  ctx, ga, oa,
+                  static_cast<uint32_t>(rows), static_cast<uint32_t>(parts),
+                  static_cast<uint32_t>(world)),
+              "grt_op_logits_bias_sample_finish");
+    prep_op.commit();
+  }
+  return out;
+}
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
 
 // -----------------------------------------------------------------------------
@@ -4390,6 +4560,19 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> paged_weighted_score_topk_out_
     const std::string&, const std::optional<at::Tensor>&) {
   return {out_topk_vals, out_topk_idx};
 }
+at::Tensor& fp4_fake_quant_out_meta(const at::Tensor&, at::Tensor& out, int64_t) {
+  return out;
+}
+void logits_bias_sample_partial_out_meta(const at::Tensor&, const std::optional<at::Tensor>&,
+                                         const std::optional<at::Tensor>&,
+                                         const std::optional<at::Tensor>&,
+                                         const std::optional<at::Tensor>&,
+                                         const std::optional<at::Tensor>&,
+                                         int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {}
+at::Tensor& logits_bias_sample_finish_out_meta(const at::Tensor&, at::Tensor& out,
+                                               int64_t, int64_t, int64_t) {
+  return out;
+}
 
 }  // namespace
 
@@ -4453,6 +4636,9 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("gather_strided_2d_out(Tensor table, Tensor row_ids, Tensor col_ids, Tensor(o!) out, Tensor? row_lens=None, int col_stride=1, int val_shift=0) -> Tensor(o!)");
   m.def("row_topk_dynamic_out(Tensor input, Tensor row_lens, Tensor(v!) out_values, Tensor(i!) out_indices, bool sorted=False) -> (Tensor, Tensor)");
   m.def("paged_weighted_score_topk_out(Tensor q, Tensor weights, Tensor k_pool, Tensor slot_table, Tensor(v!)? out_topk_vals, Tensor(i!) out_topk_idx, Tensor? req_rows=None, Tensor? row_lens=None, Tensor(b!)? out_block_max=None, int max_cols=0, int slot_stride=1, int slot_shift=0, int block_size=0, str kv_format='bf16', Tensor? k_scale_pool=None) -> (Tensor?, Tensor)");
+  m.def("fp4_fake_quant_out(Tensor src, Tensor(o!) out, int scale_mode=0) -> Tensor(o!)");
+  m.def("logits_bias_sample_partial_out(Tensor base_logits, Tensor? bias, Tensor? temperatures, Tensor? offset_buf, Tensor(l!)? logits_out, Tensor(p!)? partials, int width, int vocab_start, int parts, int key, int step, int step_dtype_code=0) -> ()");
+  m.def("logits_bias_sample_finish_out(Tensor gathered, Tensor(o!) out, int rows, int parts, int world) -> Tensor(o!)");
 }
 
 #if TORCH_GAUDIRT_WITH_DEVICE
@@ -4516,6 +4702,9 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("gather_strided_2d_out", TORCH_FN(gather_strided_2d_out_impl));
   m.impl("row_topk_dynamic_out", TORCH_FN(row_topk_dynamic_out_impl));
   m.impl("paged_weighted_score_topk_out", TORCH_FN(paged_weighted_score_topk_out_impl));
+  m.impl("fp4_fake_quant_out", TORCH_FN(fp4_fake_quant_out_impl));
+  m.impl("logits_bias_sample_partial_out", TORCH_FN(logits_bias_sample_partial_out_impl));
+  m.impl("logits_bias_sample_finish_out", TORCH_FN(logits_bias_sample_finish_out_impl));
 }
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
 
@@ -4579,6 +4768,9 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("gather_strided_2d_out", TORCH_FN(gather_strided_2d_out_meta));
   m.impl("row_topk_dynamic_out", TORCH_FN(row_topk_dynamic_out_meta));
   m.impl("paged_weighted_score_topk_out", TORCH_FN(paged_weighted_score_topk_out_meta));
+  m.impl("fp4_fake_quant_out", TORCH_FN(fp4_fake_quant_out_meta));
+  m.impl("logits_bias_sample_partial_out", TORCH_FN(logits_bias_sample_partial_out_meta));
+  m.impl("logits_bias_sample_finish_out", TORCH_FN(logits_bias_sample_finish_out_meta));
 }
 
 }  // namespace torch_gaudirt

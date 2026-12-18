@@ -4163,11 +4163,119 @@ at::Tensor flatten_2d_checked_indices(const at::Tensor& i0_raw,
                                       int64_t size0,
                                       int64_t size1) {
   const auto bsz = at::infer_size(i0_raw.sizes(), i1_raw.sizes());
+  int64_t total = 1;
+  for (int64_t d : bsz) total *= d;
+  if (total == 0) {
+    return at::empty({0}, i0_raw.options().dtype(at::kInt));
+  }
+  const int dev = require_gaudi_device(i0_raw, "flatten_2d_checked_indices");
+  TORCH_CHECK(i1_raw.device() == i0_raw.device(),
+              "flatten_2d_checked_indices: index tensors must reside on the same Gaudi device");
+  TORCH_CHECK((i0_raw.scalar_type() == at::kInt || i0_raw.scalar_type() == at::kLong) &&
+                  (i1_raw.scalar_type() == at::kInt || i1_raw.scalar_type() == at::kLong),
+              "flatten_2d_checked_indices: indices must be int32 or int64");
+
+  constexpr int64_t kI32Max = std::numeric_limits<int32_t>::max();
+  const bool fits_fused =
+      (size0 >= 0 && size0 <= kI32Max && size1 >= 0 && size1 <= kI32Max &&
+       size0 * size1 <= kI32Max && total <= kI32Max);
+  if (fits_fused) {
+    // Classify zero-clone 2D/1D broadcast shapes (mode: 0=full, 1=[R,1], 2=[1,C], 3=[1,1]).
+    int64_t rows = 1, cols = total;
+    uint32_t mode0 = 0u, mode1 = 0u;
+    at::Tensor t0, t1;
+    auto classify_2d = [&](const at::Tensor& raw, int64_t R, int64_t C,
+                           at::Tensor& out_t, uint32_t& out_mode) -> bool {
+      const auto sz = raw.sizes();
+      if (raw.dim() == 0 || (raw.numel() == 1)) {
+        out_t = raw.is_contiguous() ? raw : raw.contiguous();
+        out_mode = 3u;
+        return true;
+      }
+      if (raw.dim() == 1) {
+        if (sz[0] == C) {
+          out_t = raw.is_contiguous() ? raw : raw.contiguous();
+          out_mode = (R == 1) ? 0u : 2u;
+          return true;
+        }
+        return false;
+      }
+      if (raw.dim() == 2) {
+        if (sz[0] == R && sz[1] == C) {
+          out_t = raw.is_contiguous() ? raw : raw.contiguous();
+          out_mode = 0u;
+          return true;
+        }
+        if (sz[0] == R && sz[1] == 1) {
+          out_t = raw.is_contiguous() ? raw : raw.contiguous();
+          out_mode = 1u;
+          return true;
+        }
+        if (sz[0] == 1 && sz[1] == C) {
+          out_t = raw.is_contiguous() ? raw : raw.contiguous();
+          out_mode = 2u;
+          return true;
+        }
+      }
+      return false;
+    };
+
+    bool matched_2d = false;
+    if (bsz.size() == 2 && bsz[0] <= kI32Max && bsz[1] <= kI32Max) {
+      at::Tensor c0, c1;
+      uint32_t m0 = 0u, m1 = 0u;
+      if (classify_2d(i0_raw, bsz[0], bsz[1], c0, m0) &&
+          classify_2d(i1_raw, bsz[0], bsz[1], c1, m1)) {
+        rows = bsz[0];
+        cols = bsz[1];
+        t0 = std::move(c0);
+        t1 = std::move(c1);
+        mode0 = m0;
+        mode1 = m1;
+        matched_2d = true;
+      }
+    }
+    if (!matched_2d && bsz.size() <= 1) {
+      rows = 1;
+      cols = total;
+      t0 = i0_raw.is_contiguous() ? i0_raw : i0_raw.contiguous();
+      t1 = i1_raw.is_contiguous() ? i1_raw : i1_raw.contiguous();
+      mode0 = (t0.numel() == 1 && total > 1) ? 3u : 0u;
+      mode1 = (t1.numel() == 1 && total > 1) ? 3u : 0u;
+      matched_2d = true;
+    }
+    if (!matched_2d) {
+      rows = 1;
+      cols = total;
+      t0 = i0_raw.expand(bsz).contiguous().view({-1});
+      t1 = i1_raw.expand(bsz).contiguous().view({-1});
+      mode0 = 0u;
+      mode1 = 0u;
+    }
+
+    at::Tensor out = at::empty({total}, i0_raw.options().dtype(at::kInt));
+    ScopedContext ctx(dev);
+    const grt_addr_t a0 = resolve_tensor_addr(dev, t0);
+    const grt_addr_t a1 = resolve_tensor_addr(dev, t1);
+    const grt_addr_t oa = resolve_tensor_addr(dev, out);
+    const uint32_t w0 = (t0.scalar_type() == at::kLong) ? 1u : 0u;
+    const uint32_t w1 = (t1.scalar_type() == at::kLong) ? 1u : 0u;
+    {
+      PreparedOpScope prep_op(ctx, {{a0, tensor_nbytes(t0)}, {a1, tensor_nbytes(t1)}},
+                              {{oa, tensor_nbytes(out)}});
+      check_grt(grt_op_flatten_2d_checked(
+                    ctx, a0, a1, oa,
+                    static_cast<uint32_t>(rows), static_cast<uint32_t>(cols),
+                    static_cast<uint32_t>(size0), static_cast<uint32_t>(size1),
+                    w0, w1, mode0, mode1),
+                "grt_op_flatten_2d_checked");
+      prep_op.commit();
+    }
+    return out;
+  }
+
   at::Tensor i0 = wrap_neg_indices(i0_raw.expand(bsz).contiguous().view({-1}), size0);
   at::Tensor i1 = wrap_neg_indices(i1_raw.expand(bsz).contiguous().view({-1}), size1);
-  if (i0.numel() == 0) {
-    return (i0.scalar_type() == at::kInt) ? i0 : at::empty({0}, i0.options().dtype(at::kInt));
-  }
   at::Tensor bad0 = gaudi_logical_or(gaudi_lt_scalar(i0, at::Scalar(0)),
                                      gaudi_ge_scalar(i0, at::Scalar(size0)));
   at::Tensor bad1 = gaudi_logical_or(gaudi_lt_scalar(i1, at::Scalar(0)),
