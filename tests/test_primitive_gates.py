@@ -1936,6 +1936,52 @@ def test_e4_profiler_predicated_mme_accounting_gate(module):
     tbl_inc = gprof.format_table(fake_inc)
     assert "MME : UNKNOWN" in tbl_inc
 
+    # 3b. Verify format_table handles timing_complete=False with ALL optional floats set to None (N3-17)
+    fake_none = {
+        "summary": {
+            "total_wall_ms": None, "device_active_ms": None, "compute_active_ms": None,
+            "exposed_comm_ms": None, "overlap_compute_window_ms": None, "host_bubble_ms": None,
+            "bubble_pct": None, "profiler_overhead_ms": None, "timing_complete": False,
+            "total_dispatches": 1, "hw_timestamps_resolved": 0,
+        },
+        "roofline": {
+            "mme": {
+                "flops_accounting_complete": False, "known_mme_ops": 0,
+                "predicated_unknown_mme_ops": 1, "coverage_pct": 0.0,
+                "known_lower_bound_tflops": None, "known_lower_bound_peak_util_pct": None,
+                "upper_bound_tflops": None, "upper_bound_peak_util_pct": None,
+                "achieved_tflops": None, "peak_util_pct": None, "mme_kernel_util_pct": None,
+            },
+            "tpc": {"effective_hbm_gbps": None},
+            "hbm": {
+                "accounting_complete": False, "known_ops": 0, "unknown_ops": 1,
+                "unknown_dispatches": 1, "coverage_pct": 0.0,
+                "known_lower_bound_gbps": None, "necessary_bytes": 0,
+                "achieved_gbps": None, "peak_util_pct": None,
+            },
+            "comm": {
+                "exposed_comm_ms": 0.0, "exposed_comm_pct": None,
+                "serial_count": 0, "serial_comm_ms": 0.0,
+                "overlapped_count": 0, "overlapped_exposed_comm_ms": 0.0,
+                "overlap_compute_window_ms": 0.0, "effective_exposed_gbs": None,
+                "effective_span_gbs": None, "hw_intervals_resolved": 1,
+                "nic_physical_active_ms": 0.0, "physical_overlap_ms": 0.0,
+                "physical_overlap_pct": None, "nic_physical_tx_gbs": None,
+            },
+        },
+        "categories": [{"category": "tpc", "hw_ms": 0.0, "time_share_pct": None,
+                        "dispatches": 1, "mme_ops": 0, "tpc_ops": 1,
+                        "effective_tflops": None, "hbm_gbps": None}],
+        "graph_replays": {"replays": 1, "total_hw_ms": 0.0, "compute_hw_ms": 0.0,
+                          "compute_pct": None, "compute_segments": 1,
+                          "exposed_comm_hw_ms": 0.0, "exposed_comm_pct": None,
+                          "overlap_compute_window_ms": 0.0},
+        "scopes": [{"name": "s", "calls": 1, "self_hw_ms": 0.0, "self_pct": None,
+                    "incl_hw_ms": 0.0, "tflops": None, "hbm_gbps": None}],
+    }
+    tbl_none = gprof.format_table(fake_none)
+    assert "INCOMPLETE TIMING" in tbl_none and "N/A" in tbl_none
+
 
 def test_e5_mixed_length_paged_score_compaction_and_roofline_moe_gate(module):
     """E5 silicon gate: active-row compaction eliminates 1x128K+15x128 waste (>=2.5x speedup + 16x MME FLOPs drop, 0 index diff) and roofline MoE planner matches silicon ABBA."""

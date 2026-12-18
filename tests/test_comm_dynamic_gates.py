@@ -285,6 +285,11 @@ def _worker_dynamic_comm_gate(rank: int, mods: List[int], port: int) -> None:
     assert ov_rep["roofline"]["mme"]["mme_kernel_util_pct"] > 0.0, (
         f"pure-MME Graph segment must report non-zero mme_kernel_util_pct: {ov_rep['roofline']['mme']}"
     )
+    assert "comm_rtr_wait_ms" in ov_cm and ov_cm["comm_rtr_wait_ms"] >= 0.0
+    assert any(
+        sc["name"] == "overlap_graph" and sc.get("incl_comm_bytes", 0) > 0
+        for sc in ov_rep["scopes"]
+    ), f"named overlap_graph scope lost comm_bytes: {ov_rep['scopes']}"
 
     # 6. P1-3 c10d::Work independent hardware completion (zero deferred wait() work) +
     #    converged Eager & Capture async Fork-Join APIs (all_gather_v_async / reduce_scatter_v_async / all_reduce_async).

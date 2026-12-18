@@ -799,13 +799,14 @@ class GaudiPinnedMemoryAllocator final : public c10::Allocator {
               "grt_host_alloc_pinned");
     const uintptr_t base = reinterpret_cast<uintptr_t>(host_ptr);
     try {
-      auto* dctx = new PinnedAllocDeleterCtx{dev, base, mapping};
+      auto dctx = std::make_unique<PinnedAllocDeleterCtx>(
+          PinnedAllocDeleterCtx{dev, base, mapping});
       {
         std::lock_guard<std::mutex> lk(g_pinned_mu);
         g_pinned_by_dev[static_cast<size_t>(dev)][base] = PinnedHostRange{
             base, n, dev_va, dev, mapping, /*owned=*/true};
       }
-      return c10::DataPtr(host_ptr, dctx, &pinned_alloc_deleter, cpu_dev);
+      return c10::DataPtr(host_ptr, dctx.release(), &pinned_alloc_deleter, cpu_dev);
     } catch (...) {
       grt_host_free_pinned(mapping);
       throw;

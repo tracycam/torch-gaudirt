@@ -38,7 +38,7 @@ int resolve_dev(int device_idx) {
 }
 
 struct ProfObserverCtx final : public at::ObserverContext {
-  grt_context_t* ctx = nullptr;
+  int dev = -1;
   uint64_t handle = 0;
 };
 
@@ -66,6 +66,33 @@ std::mutex g_prof_cb_mu;
 at::CallbackHandle g_prof_cb_handle = 0;
 int g_prof_enabled_devices = 0;
 
+bool is_pure_non_gaudi_tensor_op(const at::RecordFunction& fn) noexcept {
+  try {
+    const auto inputs = fn.inputs();
+    bool any_tensor = false;
+    auto inspect_tensor = [&](const at::Tensor& t) noexcept -> bool {
+      if (!t.defined()) return false;
+      any_tensor = true;
+      return t.device().type() == c10::DeviceType::PrivateUse1;
+    };
+    for (const auto& iv : inputs) {
+      if (iv.isTensor()) {
+        if (inspect_tensor(iv.toTensor())) return false;
+      } else if (iv.isDevice() && iv.toDevice().type() == c10::DeviceType::PrivateUse1) {
+        return false;
+      } else if (iv.isList()) {
+        // Covers TensorList, OptionalTensorList, and generic lists without copying IValues.
+        for (const auto& elem : iv.toListRef()) {
+          if (elem.isTensor() && inspect_tensor(elem.toTensor())) return false;
+        }
+      }
+    }
+    return any_tensor;
+  } catch (...) {
+    return false;
+  }
+}
+
 void update_record_function_callback_locked() {
   if (g_prof_enabled_devices > 0 && g_prof_cb_handle == 0) {
     auto cb = at::RecordFunctionCallback(
@@ -76,23 +103,39 @@ void update_record_function_callback_locked() {
                     if (!ctx || grt_profiler_is_enabled(ctx) == 0) return nullptr;
                     const char* nm = fn.name();
                     if (skip_profiler_op_name(nm)) return nullptr;
+                    if (is_pure_non_gaudi_tensor_op(fn)) return nullptr;
+                    const uint64_t h =
+                        grt_profiler_scope_begin(ctx, nm, GRT_PROF_OTHER, 0u, 0u, 0u);
+                    if (h == 0ull) return nullptr;
                     auto obs = std::make_unique<ProfObserverCtx>();
-                    obs->ctx = ctx;
-                    obs->handle = grt_profiler_scope_begin(ctx, nm, GRT_PROF_OTHER, 0u, 0u, 0u);
+                    obs->dev = dev;
+                    obs->handle = h;
                     return obs;
                   },
                   [](const at::RecordFunction&, at::ObserverContext* raw) {
                     if (!raw) return;
                     auto* obs = static_cast<ProfObserverCtx*>(raw);
-                    if (obs->handle != 0ull && obs->ctx != nullptr) {
-                      grt_profiler_scope_end(obs->ctx, obs->handle);
+                    if (obs->handle != 0ull && obs->dev >= 0) {
+                      if (grt_context_t* ctx = find_context(obs->dev)) {
+                        grt_profiler_scope_end(ctx, obs->handle);
+                      }
                     }
                   })
+                  .needsInputs(true)
                   .scopes({at::RecordScope::FUNCTION});
     g_prof_cb_handle = at::addGlobalCallback(cb);
   } else if (g_prof_enabled_devices <= 0 && g_prof_cb_handle != 0) {
     at::removeCallback(g_prof_cb_handle);
     g_prof_cb_handle = 0;
+  }
+}
+
+void detach_profiler_callback_on_shutdown() noexcept {
+  try {
+    std::lock_guard<std::mutex> lk(g_prof_cb_mu);
+    g_prof_enabled_devices = 0;
+    update_record_function_callback_locked();
+  } catch (...) {
   }
 }
 #else
@@ -336,7 +379,10 @@ PYBIND11_MODULE(_C, m) {
   m.def("_push_forbid_sync", &push_forbid_sync);
   m.def("_pop_forbid_sync", &pop_forbid_sync);
   m.def("is_sync_forbidden", &is_sync_forbidden);
-  m.def("shutdown", &shutdown_all_contexts);
+  m.def("shutdown", []() {
+    detach_profiler_callback_on_shutdown();
+    shutdown_all_contexts();
+  });
 
   // Zero-copy peer frontend interop (share exact same grt_context_t* with FlashInferGaudi!)
   m.def("grt_context_handle", [](int dev) -> uint64_t {
@@ -813,14 +859,16 @@ PYBIND11_MODULE(_C, m) {
   m.def("profiler_set_enabled", [](int dev, bool enabled) {
     const int d = resolve_dev(dev);
     grt_context_t* ctx = get_context(d);
+    std::lock_guard<std::mutex> lk(g_prof_cb_mu);
     const bool was = (grt_profiler_is_enabled(ctx) != 0);
-    check_grt(grt_profiler_set_enabled(ctx, enabled ? 1u : 0u), "grt_profiler_set_enabled");
-    if (enabled != was) {
-      std::lock_guard<std::mutex> lk(g_prof_cb_mu);
-      g_prof_enabled_devices += enabled ? 1 : -1;
+    const int32_t rc = grt_profiler_set_enabled(ctx, enabled ? 1u : 0u);
+    const bool now_on = (grt_profiler_is_enabled(ctx) != 0);
+    if (now_on != was) {
+      g_prof_enabled_devices += now_on ? 1 : -1;
       if (g_prof_enabled_devices < 0) g_prof_enabled_devices = 0;
       update_record_function_callback_locked();
     }
+    check_grt(rc, "grt_profiler_set_enabled");
   }, py::arg("device") = -1, py::arg("enabled") = true);
 
   m.def("profiler_is_enabled", [](int dev) -> bool {
@@ -857,7 +905,41 @@ PYBIND11_MODULE(_C, m) {
     const int d = resolve_dev(dev);
     grt_context_t* ctx = find_context(d);
     if (!ctx) {
-      return "{\"summary\":{\"total_wall_ms\":0,\"device_active_ms\":0,\"host_bubble_ms\":0,\"bubble_pct\":0,\"total_dispatches\":0},\"categories\":[],\"scopes\":[],\"graph_replays\":{\"replays\":0,\"steps\":[]}}\n";
+      return "{\"summary\":{\"total_wall_ms\":0.0000,\"device_active_ms\":0.0000,\"compute_active_ms\":0.0000,"
+             "\"exposed_comm_ms\":0.0000,\"overlap_compute_window_ms\":0.0000,\"host_bubble_ms\":0.0000,"
+             "\"bubble_pct\":null,\"profiler_overhead_ms\":0.0000,\"profiler_overhead_dispatches\":0,"
+             "\"total_dispatches\":0,\"hw_timestamps_resolved\":0,\"hw_timestamps_unresolved\":0,"
+             "\"hw_timestamps_non_monotonic\":0,\"hw_timestamps_overflow\":0,\"unaccounted_mme_dispatches\":0,"
+             "\"timing_complete\":true,\"total_mme_ops\":0,\"total_tpc_ops\":0,\"total_edma_ops\":0,"
+             "\"total_comm_bytes\":0},"
+             "\"roofline\":{\"peaks\":{\"bf16_tflops\":432.0000,\"fp8_tflops\":865.0000,\"hbm_gbps\":2450.0000},"
+             "\"mme\":{\"flops_accounting_complete\":true,\"known_mme_ops\":0,\"unknown_dtype_mme_ops\":0,"
+             "\"predicated_executed_mme_ops\":0,\"predicated_skipped_mme_ops\":0,\"predicated_unknown_mme_ops\":0,"
+             "\"coverage_pct\":100.0000,\"bf16_flops\":0,\"fp16_flops\":0,\"fp8_flops\":0,\"total_flops\":0,"
+             "\"predicated_max_bf16_flops\":0,\"predicated_max_fp16_flops\":0,\"predicated_max_fp8_flops\":0,"
+             "\"known_lower_bound_tflops\":null,\"known_lower_bound_peak_util_pct\":null,"
+             "\"upper_bound_tflops\":null,\"upper_bound_peak_util_pct\":null,"
+             "\"achieved_tflops\":null,\"peak_util_pct\":null,\"pure_mme_hw_ms\":0.0000,"
+             "\"mme_category_hw_ms\":0.0000,\"mme_kernel_util_pct\":null},"
+             "\"tpc\":{\"tpc_category_hw_ms\":0.0000,\"pure_tpc_known_hw_ms\":0.0000,"
+             "\"pure_tpc_known_hbm_bytes\":0,\"hbm_bytes\":0,\"unknown_dispatches\":0,\"effective_hbm_gbps\":null},"
+             "\"hbm\":{\"accounting_complete\":true,\"known_dispatches\":0,\"unknown_dispatches\":0,"
+             "\"known_ops\":0,\"unknown_ops\":0,\"coverage_pct\":100.0000,\"necessary_bytes\":0,"
+             "\"known_lower_bound_gbps\":null,\"known_lower_bound_util_pct\":null,"
+             "\"achieved_gbps\":null,\"peak_util_pct\":null},"
+             "\"comm\":{\"total_bytes\":0,\"serial_count\":0,\"overlapped_count\":0,\"serial_comm_ms\":0.0000,"
+             "\"overlapped_exposed_comm_ms\":0.0000,\"exposed_comm_ms\":0.0000,\"exposed_comm_pct\":null,"
+             "\"overlap_compute_window_ms\":0.0000,\"fork_to_join_span_ms\":0.0000,"
+             "\"effective_exposed_gbs\":null,\"effective_exposed_gbps\":null,\"effective_span_gbs\":null,"
+             "\"hw_intervals_total\":0,\"hw_intervals_resolved\":0,\"comm_rtr_wait_ms\":0.0000,"
+             "\"nic_physical_tx_bytes\":0,\"nic_physical_active_ms\":0.0000,\"nic_physical_data_ms\":0.0000,"
+             "\"nic_physical_tx_active_ms\":0.0000,\"physical_overlap_ms\":0.0000,"
+             "\"physical_overlap_pct\":null,\"nic_physical_tx_gbs\":null,\"nic_physical_tx_gbps\":null}},"
+             "\"categories\":[],\"scopes\":[],\"graph_replays\":{\"replays\":0,\"total_hw_ms\":0.0000,"
+             "\"compute_hw_ms\":0.0000,\"exposed_comm_hw_ms\":0.0000,\"comm_hw_ms\":0.0000,"
+             "\"overlap_compute_window_ms\":0.0000,\"compute_pct\":null,\"exposed_comm_pct\":null,"
+             "\"comm_pct\":null,\"compute_segments\":0,\"comm_steps\":0,\"serial_comm_steps\":0,"
+             "\"overlapped_comm_steps\":0,\"comm_bytes\":0,\"rdma_gbps\":null,\"steps\":[]}}\n";
     }
     char* raw = nullptr;
     check_grt(grt_profiler_export_json(ctx, &raw), "grt_profiler_export_json");
