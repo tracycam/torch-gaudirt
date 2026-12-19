@@ -1598,14 +1598,13 @@ class ProcessGroupGaudi final : public c10d::Backend {
                                tensor_nbytes(tensor));
     if (tensor.scalar_type() == at::kBFloat16 && red_op == c10d::ReduceOp::SUM) {
       const grt_addr_t addr = resolve_tensor_addr(state_->device_idx, tensor);
-      // Keep <=256 KiB payloads on 1-RTT Direct-Inbox instead of forcing 3-RTT RS+AG;
-      // larger payloads fork onto comm_stream for full Compute || NIC overlap.
-      const uint32_t force_comm = (tensor_nbytes(tensor) > 256u * 1024u) ? 1u : 0u;
-      pin_or_defer_addr(state_->device_idx, capturing, /*on_comm_stream=*/force_comm != 0u, addr);
+      // Delegate 1-RTT Direct-Inbox vs comm_stream transport selection exclusively to
+      // GaudiRT::Comm (force_comm=0, single source of truth for kSmallArMaxBytes).
+      pin_or_defer_addr(state_->device_idx, capturing, /*on_comm_stream=*/true, addr);
       grt_event_t* ev_join = nullptr;
       const int32_t rc = grt_comm_all_reduce_bf16_sum_async(
           comm, ctx, addr, addr, static_cast<size_t>(tensor.numel()),
-          force_comm, &ev_join);
+          /*force_comm_stream=*/0u, &ev_join);
       check_grt(rc, where);
       if (ev_join != nullptr) {
         return make_work_from_join(ev_join, capturing, {tensor}, {tensor}, c10d::OpType::ALLREDUCE);
