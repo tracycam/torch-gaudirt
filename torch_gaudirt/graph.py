@@ -23,6 +23,8 @@ class GraphStats:
     promoted_ephemeral_count: int = 0
     promoted_hbm_bytes_saved: int = 0
     promoted_peak_sram_bytes: int = 0
+    fused_tpc_clusters: int = 0
+    fused_tpc_ops_eliminated: int = 0
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,8 @@ class GaudiGraph:
                 promoted_ephemeral_count=int(d.get("promoted_ephemeral_count", 0)),
                 promoted_hbm_bytes_saved=int(d.get("promoted_hbm_bytes_saved", 0)),
                 promoted_peak_sram_bytes=int(d.get("promoted_peak_sram_bytes", 0)),
+                fused_tpc_clusters=int(d.get("fused_tpc_clusters", 0)),
+                fused_tpc_ops_eliminated=int(d.get("fused_tpc_ops_eliminated", 0)),
             )
         return self._stats
 

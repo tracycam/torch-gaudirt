@@ -217,18 +217,28 @@ def test_24core_row_scalar_st_tnsr_coherency_and_pitfall18_perf() -> None:
     _sync()
 
     old_disable = os.environ.get("TORCH_GAUDIRT_DISABLE_SRAM_PROMOTE")
+    old_fusion = os.environ.get("GAUDIRT_DISABLE_GRAPH_FUSION")
     try:
+        os.environ["GAUDIRT_DISABLE_GRAPH_FUSION"] = "1"
         os.environ["TORCH_GAUDIRT_DISABLE_SRAM_PROMOTE"] = "1"
         with torch.gaudi.graph(pool=torch.gaudi.graph_pool_handle()) as g_eager_hbm:
+            fn(x)
+        if old_disable is None:
+            os.environ.pop("TORCH_GAUDIRT_DISABLE_SRAM_PROMOTE", None)
+        else:
+            os.environ["TORCH_GAUDIRT_DISABLE_SRAM_PROMOTE"] = old_disable
+        with torch.gaudi.graph(pool=torch.gaudi.graph_pool_handle()) as g_eager_sram:
             fn(x)
     finally:
         if old_disable is None:
             os.environ.pop("TORCH_GAUDIRT_DISABLE_SRAM_PROMOTE", None)
         else:
             os.environ["TORCH_GAUDIRT_DISABLE_SRAM_PROMOTE"] = old_disable
+        if old_fusion is None:
+            os.environ.pop("GAUDIRT_DISABLE_GRAPH_FUSION", None)
+        else:
+            os.environ["GAUDIRT_DISABLE_GRAPH_FUSION"] = old_fusion
 
-    with torch.gaudi.graph(pool=torch.gaudi.graph_pool_handle()) as g_eager_sram:
-        fn(x)
     with torch.gaudi.graph(pool=torch.gaudi.graph_pool_handle()) as g_fused:
         compiled(x)
     assert g_eager_hbm.stats.num_tpc_ops == 2 and g_eager_hbm.stats.promoted_ephemeral_count == 0

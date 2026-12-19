@@ -848,6 +848,9 @@ PYBIND11_MODULE(_C, m) {
     grt_graph_sram_promotion_stats_t ps{};
     check_grt(grt_graph_sram_promotion_stats(reinterpret_cast<grt_graph_t*>(g_ptr), &ps),
               "grt_graph_sram_promotion_stats");
+    grt_graph_fusion_stats_t fs{};
+    check_grt(grt_graph_fusion_stats(reinterpret_cast<grt_graph_t*>(g_ptr), &fs),
+              "grt_graph_fusion_stats");
     py::dict d;
     d["num_mme_ops"] = st.num_mme_ops;
     d["num_tpc_ops"] = st.num_tpc_ops;
@@ -859,6 +862,8 @@ PYBIND11_MODULE(_C, m) {
     d["promoted_ephemeral_count"] = ps.promoted_count;
     d["promoted_hbm_bytes_saved"] = ps.hbm_bytes_saved;
     d["promoted_peak_sram_bytes"] = ps.peak_sram_bytes;
+    d["fused_tpc_clusters"] = fs.fused_tpc_clusters;
+    d["fused_tpc_ops_eliminated"] = fs.fused_tpc_ops_eliminated;
     return d;
   });
 
