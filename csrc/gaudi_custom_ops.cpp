@@ -1119,6 +1119,7 @@ struct MoeEagerPlanKey {
   uint32_t mme_chunk_experts = 0;
   uint32_t mme_deq_w13_grp = 0;
   uint32_t mme_deq_w2_grp = 0;
+  uint32_t max_local_pairs = 0;
   uint32_t clamp_bits = 0;
   uint8_t quant_mode = 0;
   uint8_t act_mode = 0;
@@ -1134,6 +1135,7 @@ struct MoeEagerPlanKey {
            local_experts == o.local_experts && mme_cap == o.mme_cap &&
            mme_num_tiles == o.mme_num_tiles && mme_chunk_experts == o.mme_chunk_experts &&
            mme_deq_w13_grp == o.mme_deq_w13_grp && mme_deq_w2_grp == o.mme_deq_w2_grp &&
+           max_local_pairs == o.max_local_pairs &&
            clamp_bits == o.clamp_bits && quant_mode == o.quant_mode &&
            act_mode == o.act_mode && out_dtype == o.out_dtype &&
            flags == o.flags && align128_mask == o.align128_mask &&
@@ -1154,7 +1156,8 @@ struct MoeEagerPlanKeyHash {
     mix((uint64_t(k.mme_cap) << 32) | k.mme_num_tiles);
     mix((uint64_t(k.mme_chunk_experts) << 32) | (uint64_t(k.mme_deq_w13_grp) << 16) |
         k.mme_deq_w2_grp);
-    mix((uint64_t(k.clamp_bits) << 32) | (uint64_t(k.quant_mode) << 24) |
+    mix((uint64_t(k.max_local_pairs) << 32) | k.clamp_bits);
+    mix((uint64_t(k.quant_mode) << 24) |
         (uint64_t(k.act_mode) << 16) | (uint64_t(k.out_dtype) << 8) | k.flags);
     mix((uint64_t(k.align128_mask) << 48) ^ k.sram_hot_addr);
     return static_cast<size_t>(h);
@@ -1252,7 +1255,8 @@ at::Tensor& moe_routed_experts_out_impl(
     const std::string& act_mode,
     const std::string& exec_mode,
     int64_t mme_capacity,
-    double clamp_limit) {
+    double clamp_limit,
+    int64_t max_local_pairs) {
   const int dev = require_gaudi_device(x, "moe_routed_experts x");
   require_gaudi_device(topk_ids, "moe_routed_experts topk_ids", dev);
   require_gaudi_device(topk_weights, "moe_routed_experts topk_weights", dev);
@@ -1273,6 +1277,10 @@ at::Tensor& moe_routed_experts_out_impl(
                   (out.scalar_type() == at::kBFloat16 || out.scalar_type() == at::kFloat),
               "gaudi::moe_routed_experts_out: out must be contiguous [T, H] BF16 or FP32");
   if (x.size(0) == 0) return out;
+  TORCH_CHECK(max_local_pairs >= 0 &&
+                  max_local_pairs <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
+              "gaudi::moe_routed_experts_out: max_local_pairs out of uint32 range");
+  const uint32_t eff_max_local_pairs = static_cast<uint32_t>(max_local_pairs);
 
   const uint32_t eff_local = (local_experts > 0) ? static_cast<uint32_t>(local_experts)
                                                  : static_cast<uint32_t>(w13.size(0));
@@ -1301,7 +1309,8 @@ at::Tensor& moe_routed_experts_out_impl(
   const size_t aligned_used = (sram_used + 255u) & ~size_t(255u);
   const size_t aligned_rem = (aligned_used <= sram_cap) ? (sram_cap - aligned_used) : 0u;
   grt_moe_plan_info_t plan{};
-  check_grt(grt_moe_plan_compute(&mcfg, aligned_rem, &plan), "grt_moe_plan_compute");
+  check_grt(grt_moe_plan_compute_v2(&mcfg, eff_max_local_pairs, aligned_rem, &plan),
+            "grt_moe_plan_compute_v2");
 
   auto opt_addr = [&](const std::optional<at::Tensor>& opt, const char* nm, size_t& nb) -> grt_addr_t {
     if (opt.has_value() && opt->defined()) {
@@ -1385,6 +1394,7 @@ at::Tensor& moe_routed_experts_out_impl(
     key.mme_chunk_experts = plan.mme_chunk_experts;
     key.mme_deq_w13_grp = plan.mme_deq_w13_grp;
     key.mme_deq_w2_grp = plan.mme_deq_w2_grp;
+    key.max_local_pairs = plan.mme_zero_overflow ? 0u : eff_max_local_pairs;
     std::memcpy(&key.clamp_bits, &mcfg.clamp_limit, sizeof(key.clamp_bits));
     key.quant_mode = static_cast<uint8_t>(mcfg.quant_mode);
     key.act_mode = static_cast<uint8_t>(mcfg.act_mode);
@@ -1418,13 +1428,13 @@ at::Tensor& moe_routed_experts_out_impl(
         }
         prefs.push_back(ref);
       }
-      check_grt(grt_op_moe_routed_experts(
-                    ctx, &mcfg,
+      check_grt(grt_op_moe_routed_experts_v2(
+                    ctx, &mcfg, eff_max_local_pairs,
                     prefs[idx_x], prefs[idx_ids], prefs[idx_tw],
                     prefs[idx_w13], has_scales ? prefs[idx_w13s] : kNullGrtAddr,
                     prefs[idx_w2], has_scales ? prefs[idx_w2s] : kNullGrtAddr,
                     prefs[idx_out], has_hbm_ws ? prefs[idx_ws] : kNullGrtAddr),
-                "grt_op_moe_routed_experts(capture)");
+                "grt_op_moe_routed_experts_v2(capture)");
       auto built = std::make_shared<MoeEagerPlanEntry>();
       check_grt(grt_capture_end(ctx, &built->graph), "grt_capture_end(moe_eager_plan)");
       cg.active = false;
@@ -1458,11 +1468,167 @@ at::Tensor& moe_routed_experts_out_impl(
          {w2a, tensor_nbytes(w2)}, {w2sa, w2s_nb}},
         {{oa, tensor_nbytes(out)}, {wsa, plan.fits_in_sram ? 0u : plan.workspace_bytes}},
         plan.sram_workspace_bytes);
-    check_grt(grt_op_moe_routed_experts(
-                  ctx, &mcfg, xa, ida, twa, w13a, w13sa, w2a, w2sa, oa, wsa),
-              "grt_op_moe_routed_experts");
+    check_grt(grt_op_moe_routed_experts_v2(
+                  ctx, &mcfg, eff_max_local_pairs, xa, ida, twa, w13a, w13sa, w2a, w2sa, oa, wsa),
+              "grt_op_moe_routed_experts_v2");
     prep_op.commit();
   }
+  return out;
+}
+
+std::tuple<at::Tensor, at::Tensor> moe_ep_dispatch_plan_out_impl(
+    const at::Tensor& topk_ids,
+    at::Tensor& send_meta,
+    at::Tensor& tok_rank_slot,
+    int64_t num_experts,
+    int64_t ep_size) {
+  const int dev = require_gaudi_device(send_meta, "moe_ep_dispatch_plan send_meta");
+  require_gaudi_device(topk_ids, "moe_ep_dispatch_plan topk_ids", dev);
+  require_gaudi_device(tok_rank_slot, "moe_ep_dispatch_plan tok_rank_slot", dev);
+  TORCH_CHECK(topk_ids.dim() == 2 && topk_ids.is_contiguous() && topk_ids.scalar_type() == at::kInt,
+              "gaudi::moe_ep_dispatch_plan_out: topk_ids must be contiguous [T, K] INT32");
+  TORCH_CHECK(send_meta.dim() == 2 && send_meta.is_contiguous() && send_meta.scalar_type() == at::kInt &&
+                  send_meta.size(0) == 3 && send_meta.size(1) == ep_size,
+              "gaudi::moe_ep_dispatch_plan_out: send_meta must be contiguous [3, ep_size] INT32");
+  TORCH_CHECK(tok_rank_slot.dim() == 2 && tok_rank_slot.is_contiguous() &&
+                  tok_rank_slot.scalar_type() == at::kInt &&
+                  tok_rank_slot.size(0) == topk_ids.size(0) && tok_rank_slot.size(1) == ep_size,
+              "gaudi::moe_ep_dispatch_plan_out: tok_rank_slot must be contiguous [T, ep_size] INT32");
+  TORCH_CHECK(num_experts > 0 && ep_size > 0, "gaudi::moe_ep_dispatch_plan_out: invalid num_experts/ep_size");
+
+  const uint32_t num_tokens = static_cast<uint32_t>(topk_ids.size(0));
+  const uint32_t top_k = static_cast<uint32_t>(topk_ids.size(1));
+  ScopedContext ctx(dev);
+  const grt_addr_t ida = (num_tokens > 0u) ? resolve_tensor_addr(dev, topk_ids) : kNullGrtAddr;
+  const grt_addr_t sma = resolve_tensor_addr(dev, send_meta);
+  const grt_addr_t sla = (num_tokens > 0u) ? resolve_tensor_addr(dev, tok_rank_slot) : kNullGrtAddr;
+  PreparedOpScope prep_op(
+      ctx,
+      {{ida, num_tokens > 0u ? tensor_nbytes(topk_ids) : 0u}},
+      {{sma, tensor_nbytes(send_meta)},
+       {sla, num_tokens > 0u ? tensor_nbytes(tok_rank_slot) : 0u}});
+  check_grt(grt_op_moe_ep_dispatch_plan(
+                ctx, ida, sma, sla, num_tokens, top_k,
+                static_cast<uint32_t>(num_experts), static_cast<uint32_t>(ep_size)),
+            "grt_op_moe_ep_dispatch_plan");
+  prep_op.commit();
+  return {send_meta, tok_rank_slot};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_ep_dispatch_pack_out_impl(
+    const at::Tensor& x,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const at::Tensor& send_meta,
+    const at::Tensor& tok_rank_slot,
+    at::Tensor& packed_x,
+    at::Tensor& packed_ids,
+    at::Tensor& packed_weights,
+    int64_t num_experts,
+    int64_t ep_size) {
+  const int dev = require_gaudi_device(x, "moe_ep_dispatch_pack x");
+  require_gaudi_device(topk_ids, "moe_ep_dispatch_pack topk_ids", dev);
+  require_gaudi_device(topk_weights, "moe_ep_dispatch_pack topk_weights", dev);
+  require_gaudi_device(send_meta, "moe_ep_dispatch_pack send_meta", dev);
+  require_gaudi_device(tok_rank_slot, "moe_ep_dispatch_pack tok_rank_slot", dev);
+  require_gaudi_device(packed_x, "moe_ep_dispatch_pack packed_x", dev);
+  require_gaudi_device(packed_ids, "moe_ep_dispatch_pack packed_ids", dev);
+  require_gaudi_device(packed_weights, "moe_ep_dispatch_pack packed_weights", dev);
+  TORCH_CHECK(x.dim() == 2 && x.is_contiguous() && x.scalar_type() == at::kBFloat16,
+              "gaudi::moe_ep_dispatch_pack_out: x must be contiguous [T, H] BF16");
+  TORCH_CHECK(topk_ids.dim() == 2 && topk_ids.is_contiguous() && topk_ids.scalar_type() == at::kInt &&
+                  topk_ids.size(0) == x.size(0),
+              "gaudi::moe_ep_dispatch_pack_out: topk_ids must be contiguous [T, K] INT32");
+  TORCH_CHECK(topk_weights.sizes() == topk_ids.sizes() && topk_weights.is_contiguous() &&
+                  topk_weights.scalar_type() == at::kFloat,
+              "gaudi::moe_ep_dispatch_pack_out: topk_weights must be contiguous [T, K] FP32");
+  TORCH_CHECK(send_meta.dim() == 2 && send_meta.is_contiguous() && send_meta.scalar_type() == at::kInt &&
+                  send_meta.size(0) == 3 && send_meta.size(1) == ep_size,
+              "gaudi::moe_ep_dispatch_pack_out: send_meta must be contiguous [3, ep_size] INT32");
+  TORCH_CHECK(tok_rank_slot.dim() == 2 && tok_rank_slot.is_contiguous() &&
+                  tok_rank_slot.scalar_type() == at::kInt &&
+                  tok_rank_slot.size(0) == x.size(0) && tok_rank_slot.size(1) == ep_size,
+              "gaudi::moe_ep_dispatch_pack_out: tok_rank_slot must be contiguous [T, ep_size] INT32");
+  TORCH_CHECK(packed_x.dim() == 2 && packed_x.is_contiguous() && packed_x.scalar_type() == at::kBFloat16 &&
+                  packed_x.size(1) == x.size(1),
+              "gaudi::moe_ep_dispatch_pack_out: packed_x must be contiguous [T_sent, H] BF16");
+  TORCH_CHECK(packed_ids.dim() == 2 && packed_ids.is_contiguous() && packed_ids.scalar_type() == at::kInt &&
+                  packed_ids.size(0) == packed_x.size(0) && packed_ids.size(1) == topk_ids.size(1),
+              "gaudi::moe_ep_dispatch_pack_out: packed_ids must be contiguous [T_sent, K] INT32");
+  TORCH_CHECK(packed_weights.sizes() == packed_ids.sizes() && packed_weights.is_contiguous() &&
+                  packed_weights.scalar_type() == at::kFloat,
+              "gaudi::moe_ep_dispatch_pack_out: packed_weights must be contiguous [T_sent, K] FP32");
+  if (x.size(0) == 0 || packed_x.size(0) == 0) {
+    return {packed_x, packed_ids, packed_weights};
+  }
+
+  ScopedContext ctx(dev);
+  const grt_addr_t xa = resolve_tensor_addr(dev, x);
+  const grt_addr_t ida = resolve_tensor_addr(dev, topk_ids);
+  const grt_addr_t twa = resolve_tensor_addr(dev, topk_weights);
+  const grt_addr_t sma = resolve_tensor_addr(dev, send_meta);
+  const grt_addr_t sla = resolve_tensor_addr(dev, tok_rank_slot);
+  const grt_addr_t pxa = resolve_tensor_addr(dev, packed_x);
+  const grt_addr_t pida = resolve_tensor_addr(dev, packed_ids);
+  const grt_addr_t pwa = resolve_tensor_addr(dev, packed_weights);
+  PreparedOpScope prep_op(
+      ctx,
+      {{xa, tensor_nbytes(x)}, {ida, tensor_nbytes(topk_ids)}, {twa, tensor_nbytes(topk_weights)},
+       {sma, tensor_nbytes(send_meta)}, {sla, tensor_nbytes(tok_rank_slot)}},
+      {{pxa, tensor_nbytes(packed_x)}, {pida, tensor_nbytes(packed_ids)},
+       {pwa, tensor_nbytes(packed_weights)}});
+  check_grt(grt_op_moe_ep_dispatch_pack(
+                ctx, xa, ida, twa, sma, sla, pxa, pida, pwa,
+                static_cast<uint32_t>(x.size(0)), static_cast<uint32_t>(x.size(1)),
+                static_cast<uint32_t>(topk_ids.size(1)), static_cast<uint32_t>(packed_x.size(0)),
+                static_cast<uint32_t>(num_experts), static_cast<uint32_t>(ep_size)),
+            "grt_op_moe_ep_dispatch_pack");
+  prep_op.commit();
+  return {packed_x, packed_ids, packed_weights};
+}
+
+at::Tensor& moe_ep_combine_unpack_out_impl(
+    const at::Tensor& sent_out,
+    const at::Tensor& send_meta,
+    const at::Tensor& tok_rank_slot,
+    at::Tensor& out,
+    int64_t ep_size) {
+  const int dev = require_gaudi_device(out, "moe_ep_combine_unpack out");
+  require_gaudi_device(sent_out, "moe_ep_combine_unpack sent_out", dev);
+  require_gaudi_device(send_meta, "moe_ep_combine_unpack send_meta", dev);
+  require_gaudi_device(tok_rank_slot, "moe_ep_combine_unpack tok_rank_slot", dev);
+  TORCH_CHECK(out.dim() == 2 && out.is_contiguous() && out.scalar_type() == at::kBFloat16,
+              "gaudi::moe_ep_combine_unpack_out: out must be contiguous [T, H] BF16");
+  TORCH_CHECK(sent_out.dim() == 2 && sent_out.is_contiguous() &&
+                  sent_out.scalar_type() == at::kBFloat16 && sent_out.size(1) == out.size(1),
+              "gaudi::moe_ep_combine_unpack_out: sent_out must be contiguous [T_sent, H] BF16");
+  TORCH_CHECK(send_meta.dim() == 2 && send_meta.is_contiguous() && send_meta.scalar_type() == at::kInt &&
+                  send_meta.size(0) == 3 && send_meta.size(1) == ep_size,
+              "gaudi::moe_ep_combine_unpack_out: send_meta must be contiguous [3, ep_size] INT32");
+  TORCH_CHECK(tok_rank_slot.dim() == 2 && tok_rank_slot.is_contiguous() &&
+                  tok_rank_slot.scalar_type() == at::kInt &&
+                  tok_rank_slot.size(0) == out.size(0) && tok_rank_slot.size(1) == ep_size,
+              "gaudi::moe_ep_combine_unpack_out: tok_rank_slot must be contiguous [T, ep_size] INT32");
+  if (out.size(0) == 0) return out;
+
+  const uint32_t total_sent = static_cast<uint32_t>(sent_out.size(0));
+  ScopedContext ctx(dev);
+  const grt_addr_t soa = (total_sent > 0u) ? resolve_tensor_addr(dev, sent_out) : kNullGrtAddr;
+  const grt_addr_t sma = resolve_tensor_addr(dev, send_meta);
+  const grt_addr_t sla = resolve_tensor_addr(dev, tok_rank_slot);
+  const grt_addr_t oa = resolve_tensor_addr(dev, out);
+  PreparedOpScope prep_op(
+      ctx,
+      {{soa, total_sent > 0u ? tensor_nbytes(sent_out) : 0u},
+       {sma, tensor_nbytes(send_meta)},
+       {sla, tensor_nbytes(tok_rank_slot)}},
+      {{oa, tensor_nbytes(out)}});
+  check_grt(grt_op_moe_ep_combine_unpack(
+                ctx, soa, sma, sla, oa,
+                static_cast<uint32_t>(out.size(0)), static_cast<uint32_t>(out.size(1)),
+                total_sent, static_cast<uint32_t>(ep_size)),
+            "grt_op_moe_ep_combine_unpack");
+  prep_op.commit();
   return out;
 }
 
@@ -3570,6 +3736,57 @@ std::tuple<at::Tensor, at::Tensor> repack_mxfp4_nk_to_kn_out_impl(
   return {w_kn, s_kn};
 }
 
+std::tuple<at::Tensor, at::Tensor> pack_ue8m0_linear_out_impl(
+    const at::Tensor& weight,
+    const at::Tensor& scale,
+    at::Tensor& out_weight,
+    at::Tensor& out_scale,
+    int64_t block_n,
+    int64_t block_k) {
+  const int dev = require_gaudi_device(weight, "pack_ue8m0_linear weight");
+  require_gaudi_device(scale, "pack_ue8m0_linear scale", dev);
+  require_gaudi_device(out_weight, "pack_ue8m0_linear out_weight", dev);
+  require_gaudi_device(out_scale, "pack_ue8m0_linear out_scale", dev);
+  TORCH_CHECK(weight.dim() == 2 && out_weight.dim() == 2 && scale.dim() == 2 && out_scale.dim() == 1,
+              "gaudi::pack_ue8m0_linear_out: expected 2D weight/scale/out_weight and 1D out_scale");
+  TORCH_CHECK(weight.is_contiguous() && scale.is_contiguous() &&
+                  out_weight.is_contiguous() && out_scale.is_contiguous(),
+              "gaudi::pack_ue8m0_linear_out: all tensors must be contiguous");
+  TORCH_CHECK(weight.element_size() == 1 && scale.element_size() == 1 &&
+                  out_weight.element_size() == 1 && out_scale.scalar_type() == at::kFloat,
+              "gaudi::pack_ue8m0_linear_out: expected 1-byte FP8/UE8M0 tensors and FP32 out_scale");
+  const int64_t N = weight.size(0);
+  const int64_t K = weight.size(1);
+  TORCH_CHECK(block_n > 0 && block_k > 0,
+              "gaudi::pack_ue8m0_linear_out: block_n and block_k must be > 0");
+  const int64_t nb = (N + block_n - 1) / block_n;
+  const int64_t kb = (K + block_k - 1) / block_k;
+  TORCH_CHECK(out_weight.size(0) == N && out_weight.size(1) == K &&
+                  scale.size(0) == nb && scale.size(1) == kb &&
+                  out_scale.size(0) == N,
+              "gaudi::pack_ue8m0_linear_out: tensor shape mismatch");
+  if (N == 0 || K == 0) return {out_weight, out_scale};
+
+  ScopedContext ctx(dev);
+  const grt_addr_t wa = resolve_tensor_addr(dev, weight);
+  const grt_addr_t sa = resolve_tensor_addr(dev, scale);
+  const grt_addr_t owa = resolve_tensor_addr(dev, out_weight);
+  const grt_addr_t osa = resolve_tensor_addr(dev, out_scale);
+  {
+    PreparedOpScope prep_op(
+        ctx,
+        {{wa, tensor_nbytes(weight)}, {sa, tensor_nbytes(scale)}},
+        {{owa, tensor_nbytes(out_weight)}, {osa, tensor_nbytes(out_scale)}});
+    check_grt(grt_op_pack_ue8m0_linear_fp8(
+                  ctx, wa, sa, owa, osa,
+                  static_cast<uint32_t>(N), static_cast<uint32_t>(K),
+                  static_cast<uint32_t>(block_n), static_cast<uint32_t>(block_k)),
+              "grt_op_pack_ue8m0_linear_fp8");
+    prep_op.commit();
+  }
+  return {out_weight, out_scale};
+}
+
 void release_external_cpu_tensor(void* p) {
   delete static_cast<at::Tensor*>(p);
 }
@@ -4370,7 +4587,21 @@ at::Tensor& moe_routed_experts_out_meta(
     const at::Tensor&, const at::Tensor&, at::Tensor& out,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&, int64_t, int64_t, int64_t,
-    const std::string&, const std::string&, const std::string&, int64_t, double) {
+    const std::string&, const std::string&, const std::string&, int64_t, double, int64_t) {
+  return out;
+}
+std::tuple<at::Tensor, at::Tensor> moe_ep_dispatch_plan_out_meta(
+    const at::Tensor&, at::Tensor& send_meta, at::Tensor& tok_rank_slot, int64_t, int64_t) {
+  return {send_meta, tok_rank_slot};
+}
+std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_ep_dispatch_pack_out_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, at::Tensor& packed_x, at::Tensor& packed_ids,
+    at::Tensor& packed_weights, int64_t, int64_t) {
+  return {packed_x, packed_ids, packed_weights};
+}
+at::Tensor& moe_ep_combine_unpack_out_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor& out, int64_t) {
   return out;
 }
 void kv_store_rows_meta(const at::Tensor&, const at::Tensor&, at::Tensor&,
@@ -4536,6 +4767,11 @@ std::tuple<at::Tensor, at::Tensor> repack_mxfp4_nk_to_kn_out_meta(
     const at::Tensor&, const at::Tensor&, at::Tensor& w_kn, at::Tensor& s_kn, int64_t) {
   return {w_kn, s_kn};
 }
+std::tuple<at::Tensor, at::Tensor> pack_ue8m0_linear_out_meta(
+    const at::Tensor&, const at::Tensor&, at::Tensor& out_weight, at::Tensor& out_scale,
+    int64_t, int64_t) {
+  return {out_weight, out_scale};
+}
 at::Tensor& causal_conv1d_verify_out_meta(
     const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
     const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor& out,
@@ -4623,7 +4859,10 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("state_pool_spec_commit_(Tensor(d!) dst_pool, Tensor src_inter, Tensor dst_slots, Tensor src_steps, Tensor? track_dst_slots=None, Tensor? track_src_steps=None, int pad_slot_id=-1) -> Tensor(d!)");
   m.def("moe_block_out(Tensor x, Tensor w_router, Tensor w13, Tensor w2, Tensor(o!) out, int top_k, Tensor? correction_bias=None, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? residual=None, Tensor? hbm_workspace=None, int local_begin=0, int local_experts=0, str quant_mode='bf16', str scoring_mode='softmax', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, bool renormalize=True, float routed_scale=1.0, float clamp_limit=0.0) -> Tensor(o!)");
   m.def("moe_router_topk_out(Tensor logits, Tensor(w!) out_weights, Tensor(i!) out_ids, int top_k, Tensor? correction_bias=None, str scoring_mode='softmax', bool renormalize=True, float routed_scale=1.0, Tensor? num_token_non_padded=None) -> (Tensor, Tensor)");
-  m.def("moe_routed_experts_out(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor w13, Tensor w2, Tensor(o!) out, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? hbm_workspace=None, int num_experts=0, int local_begin=0, int local_experts=0, str quant_mode='bf16', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, float clamp_limit=0.0) -> Tensor(o!)");
+  m.def("moe_routed_experts_out(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor w13, Tensor w2, Tensor(o!) out, Tensor? w13_scale=None, Tensor? w2_scale=None, Tensor? hbm_workspace=None, int num_experts=0, int local_begin=0, int local_experts=0, str quant_mode='bf16', str act_mode='silu', str exec_mode='auto', int mme_capacity=0, float clamp_limit=0.0, int max_local_pairs=0) -> Tensor(o!)");
+  m.def("moe_ep_dispatch_plan_out(Tensor topk_ids, Tensor(m!) send_meta, Tensor(s!) tok_rank_slot, int num_experts, int ep_size) -> (Tensor, Tensor)");
+  m.def("moe_ep_dispatch_pack_out(Tensor x, Tensor topk_ids, Tensor topk_weights, Tensor send_meta, Tensor tok_rank_slot, Tensor(x!) packed_x, Tensor(i!) packed_ids, Tensor(w!) packed_weights, int num_experts, int ep_size) -> (Tensor, Tensor, Tensor)");
+  m.def("moe_ep_combine_unpack_out(Tensor sent_out, Tensor send_meta, Tensor tok_rank_slot, Tensor(o!) out, int ep_size) -> Tensor(o!)");
   m.def("kv_store_rows_(Tensor src, Tensor slots, Tensor(d!) dst_data, Tensor(s!)? dst_scale=None, str kv_format='bf16') -> ()");
   m.def("kv_gather_rows_out(Tensor src_data, Tensor? src_scale, Tensor slots, Tensor(o!) dst, str kv_format='bf16') -> Tensor(o!)");
   m.def("kv_store_inplace_(Tensor key, Tensor value, Tensor slots, Tensor(k!) k_cache, Tensor(v!) v_cache, str kv_layout='nhd', bool logical_slots=False, str kv_format='bf16', Tensor(ks!)? k_scale_cache=None, Tensor(vs!)? v_scale_cache=None) -> ()");
@@ -4651,6 +4890,7 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("row_span_scatter_(Tensor src, Tensor rows, Tensor starts, Tensor ends, Tensor(d!) dst) -> Tensor(d!)");
   m.def("row_scatter_(Tensor? src, Tensor indices, Tensor(d!) dst, bool fill_zero=False) -> Tensor(d!)");
   m.def("repack_mxfp4_nk_to_kn_out(Tensor w_nk, Tensor s_nk, Tensor(w!) w_kn, Tensor(s!) s_kn, int block_k=32) -> (Tensor, Tensor)");
+  m.def("pack_ue8m0_linear_out(Tensor weight, Tensor scale, Tensor(w!) out_weight, Tensor(s!) out_scale, int block_n=32, int block_k=32) -> (Tensor, Tensor)");
   m.def("slice_copy_dynamic_(Tensor(d!) dst, Tensor src, Tensor offset, Tensor size, bool offset_src=True) -> Tensor(d!)");
   m.def("scan_last_dim_out(Tensor input, int op, bool exclusive, Tensor(a!) out) -> Tensor(a!)");
   m.def("reduce_axis_out(Tensor input, int dim, int op, Tensor(a!) out) -> Tensor(a!)");
@@ -4690,6 +4930,9 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("moe_block_out", TORCH_FN(moe_block_out_impl));
   m.impl("moe_router_topk_out", TORCH_FN(moe_router_topk_out_impl));
   m.impl("moe_routed_experts_out", TORCH_FN(moe_routed_experts_out_impl));
+  m.impl("moe_ep_dispatch_plan_out", TORCH_FN(moe_ep_dispatch_plan_out_impl));
+  m.impl("moe_ep_dispatch_pack_out", TORCH_FN(moe_ep_dispatch_pack_out_impl));
+  m.impl("moe_ep_combine_unpack_out", TORCH_FN(moe_ep_combine_unpack_out_impl));
   m.impl("kv_store_rows_", TORCH_FN(kv_store_rows_impl));
   m.impl("kv_gather_rows_out", TORCH_FN(kv_gather_rows_out_impl));
   m.impl("kv_store_inplace_", TORCH_FN(kv_store_inplace_impl));
@@ -4717,6 +4960,7 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("row_span_scatter_", TORCH_FN(row_span_scatter_impl));
   m.impl("row_scatter_", TORCH_FN(row_scatter_inplace_impl));
   m.impl("repack_mxfp4_nk_to_kn_out", TORCH_FN(repack_mxfp4_nk_to_kn_out_impl));
+  m.impl("pack_ue8m0_linear_out", TORCH_FN(pack_ue8m0_linear_out_impl));
   m.impl("slice_copy_dynamic_", TORCH_FN(slice_copy_dynamic_impl));
   m.impl("scan_last_dim_out", TORCH_FN(scan_last_dim_out_impl));
   m.impl("reduce_axis_out", TORCH_FN(reduce_axis_out_impl));
@@ -4756,6 +5000,9 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("moe_block_out", TORCH_FN(moe_block_out_meta));
   m.impl("moe_router_topk_out", TORCH_FN(moe_router_topk_out_meta));
   m.impl("moe_routed_experts_out", TORCH_FN(moe_routed_experts_out_meta));
+  m.impl("moe_ep_dispatch_plan_out", TORCH_FN(moe_ep_dispatch_plan_out_meta));
+  m.impl("moe_ep_dispatch_pack_out", TORCH_FN(moe_ep_dispatch_pack_out_meta));
+  m.impl("moe_ep_combine_unpack_out", TORCH_FN(moe_ep_combine_unpack_out_meta));
   m.impl("kv_store_rows_", TORCH_FN(kv_store_rows_meta));
   m.impl("kv_gather_rows_out", TORCH_FN(kv_gather_rows_out_meta));
   m.impl("kv_store_inplace_", TORCH_FN(kv_store_inplace_meta));
@@ -4783,6 +5030,7 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("row_span_scatter_", TORCH_FN(row_span_scatter_meta));
   m.impl("row_scatter_", TORCH_FN(row_scatter_inplace_meta));
   m.impl("repack_mxfp4_nk_to_kn_out", TORCH_FN(repack_mxfp4_nk_to_kn_out_meta));
+  m.impl("pack_ue8m0_linear_out", TORCH_FN(pack_ue8m0_linear_out_meta));
   m.impl("slice_copy_dynamic_", TORCH_FN(slice_copy_dynamic_meta));
   m.impl("scan_last_dim_out", TORCH_FN(scan_last_dim_out_meta));
   m.impl("reduce_axis_out", TORCH_FN(reduce_axis_out_meta));
