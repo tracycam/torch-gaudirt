@@ -749,6 +749,7 @@ PYBIND11_MODULE(_C, m) {
 
   m.def("capture_end", [](int dev) -> uint64_t {
     const int d = resolve_dev(dev);
+    flush_capture_ephemerals(d);
     end_capture_mem_pool(d);
     grt_graph_t* g = nullptr;
     const int32_t rc = grt_capture_end(get_context(d), &g);
@@ -844,6 +845,9 @@ PYBIND11_MODULE(_C, m) {
     TORCH_CHECK(g_ptr != 0ull, "graph_stats: null graph");
     grt_graph_stats_t st{};
     check_grt(grt_graph_stats(reinterpret_cast<grt_graph_t*>(g_ptr), &st), "grt_graph_stats");
+    grt_graph_sram_promotion_stats_t ps{};
+    check_grt(grt_graph_sram_promotion_stats(reinterpret_cast<grt_graph_t*>(g_ptr), &ps),
+              "grt_graph_sram_promotion_stats");
     py::dict d;
     d["num_mme_ops"] = st.num_mme_ops;
     d["num_tpc_ops"] = st.num_tpc_ops;
@@ -852,6 +856,9 @@ PYBIND11_MODULE(_C, m) {
     d["immutable_blob_bytes"] = st.immutable_blob_bytes;
     d["patched_blob_bytes"] = st.patched_blob_bytes;
     d["peak_capture_sram_bytes"] = st.peak_capture_sram_bytes;
+    d["promoted_ephemeral_count"] = ps.promoted_count;
+    d["promoted_hbm_bytes_saved"] = ps.hbm_bytes_saved;
+    d["promoted_peak_sram_bytes"] = ps.peak_sram_bytes;
     return d;
   });
 

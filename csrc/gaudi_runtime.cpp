@@ -56,6 +56,10 @@ struct CachedBlock {
   uint64_t graph_pool_id = 0;
   // Monotonic `grt_context_capture_id` of the last capture that pinned this block.
   uint64_t last_pinned_capture_id = 0;
+  // Monotonic capture id & logical op index when this block was handed out during capture.
+  // Used to emit exact generational [birth_op_idx, death_op_idx) ephemeral SRAM candidates.
+  uint64_t alloc_capture_id = 0;
+  uint64_t birth_op_idx = 0;
   uint64_t last_free_seq = 0;
   bool freed_by_torch = false;
   bool bypass_cache = false;
@@ -212,6 +216,15 @@ struct DeviceCachePool {
   // Private capture-scoped graph pools keyed by pool handle (`graph_pool_handle`).
   std::unordered_map<uint64_t, std::shared_ptr<GraphMemPool>> graph_pools;
   std::shared_ptr<GraphMemPool> active_capture_pool;
+  // Ephemeral block generations freed during the active capture (`ephemeral_capture_id`).
+  struct EphemeralGen {
+    uint64_t addr = 0;
+    size_t size = 0;
+    uint64_t op_begin = 0;
+    uint64_t op_end = 0;
+  };
+  uint64_t ephemeral_capture_id = 0;
+  std::vector<EphemeralGen> ephemeral_gens;
 
   uint64_t peak_allocated_bytes = 0;
   uint64_t peak_reserved_bytes = 0;
@@ -471,6 +484,29 @@ void cached_block_deleter(void* opaque) noexcept {
   {
     std::lock_guard<std::mutex> lk(pool->mu);
     blk->freed_by_torch = true;
+    const uint64_t freed_alloc_cap = std::exchange(blk->alloc_capture_id, 0ull);
+    const uint64_t freed_birth_op = blk->birth_op_idx;
+    if (pool->alive && pool->ctx != nullptr && freed_alloc_cap != 0ull &&
+        !blk->bypass_cache && !blk->require_hw_drain_on_free) {
+      const uint64_t cur_cap = grt_context_capture_id(pool->ctx);
+      const bool only_self_capture_pin =
+          (blk->pin_count == 0u) ||
+          (blk->pin_count == 1u && blk->last_pinned_capture_id == cur_cap);
+      if (cur_cap == freed_alloc_cap && only_self_capture_pin) {
+        const uint64_t death_op = grt_context_capture_op_index(pool->ctx);
+        if (death_op > freed_birth_op) {
+          if (pool->ephemeral_capture_id != cur_cap) {
+            pool->ephemeral_gens.clear();
+            pool->ephemeral_capture_id = cur_cap;
+          }
+          try {
+            pool->ephemeral_gens.push_back(DeviceCachePool::EphemeralGen{
+                blk->addr, blk->size, freed_birth_op, death_op});
+          } catch (...) {
+          }
+        }
+      }
+    }
     if (!pool->alive || pool->ctx == nullptr || blk->bypass_cache) {
       pool->live_by_addr.erase(blk->addr);
       to_free.push_detached_for_free(std::move(blk));
@@ -587,6 +623,9 @@ class GaudiCachingAllocator final : public c10::Allocator {
           throw;
         }
         hit->freed_by_torch = false;
+        const uint64_t cap_id = grt_context_capture_id(ctx);
+        hit->alloc_capture_id = cap_id;
+        hit->birth_op_idx = (cap_id != 0ull) ? grt_context_capture_op_index(ctx) : 0ull;
         pool->update_peaks_locked(grt_context_hbm_allocated_bytes(ctx));
       }
     }
@@ -600,6 +639,7 @@ class GaudiCachingAllocator final : public c10::Allocator {
         {
           std::lock_guard<std::mutex> lk(pool->mu);
           hit->freed_by_torch = true;
+          hit->alloc_capture_id = 0ull;
           if (hit->pin_count == 0u) {
             const uint64_t saved_seq = hit->last_free_seq;
             pool->return_block_locked(std::move(hit), /*force_deferred=*/false, saved_seq, to_free);
@@ -666,6 +706,9 @@ class GaudiCachingAllocator final : public c10::Allocator {
           blk->graph_pool_id = active_gp->id;
           active_gp->owned_blocks.insert(blk);
         }
+        const uint64_t cap_id = grt_context_capture_id(ctx);
+        blk->alloc_capture_id = cap_id;
+        blk->birth_op_idx = (cap_id != 0ull) ? grt_context_capture_op_index(ctx) : 0ull;
         pool->live_by_addr[blk->addr] = blk;
         inserted = true;
         pool->update_peaks_locked(grt_context_hbm_allocated_bytes(ctx));
@@ -1612,9 +1655,55 @@ void begin_capture_mem_pool(int device_idx, uint64_t pool_id) {
   }
 }
 
+void flush_capture_ephemerals(int device_idx) {
+  grt_context_t* ctx = find_context(device_idx);
+  auto pool = find_device_pool(device_idx);
+  if (!ctx || !pool) return;
+  const uint64_t cap_id = grt_context_capture_id(ctx);
+  std::vector<DeviceCachePool::EphemeralGen> gens;
+  {
+    std::lock_guard<std::mutex> lk(pool->mu);
+    if (cap_id != 0ull && pool->ephemeral_capture_id == cap_id) {
+      gens = std::move(pool->ephemeral_gens);
+    }
+    pool->ephemeral_gens.clear();
+    pool->ephemeral_capture_id = 0ull;
+  }
+  if (cap_id == 0ull || gens.empty()) return;
+  const char* disable_env = std::getenv("TORCH_GAUDIRT_DISABLE_SRAM_PROMOTE");
+  if (disable_env && disable_env[0] == '1') return;
+
+  std::vector<CaptureParamRange> params_copy;
+  {
+    std::lock_guard<std::mutex> lk(g_ctx_mu);
+    auto it = g_devices.find(device_idx);
+    if (it != g_devices.end()) {
+      params_copy = it->second.capture_params;
+    }
+  }
+  for (const auto& g : gens) {
+    if (g.addr == 0ull || g.size == 0u || g.op_begin >= g.op_end) continue;
+    const uint64_t g_end = g.addr + static_cast<uint64_t>(g.size);
+    bool overlaps_param = false;
+    for (const auto& p : params_copy) {
+      const uint64_t p_end = p.base_addr + static_cast<uint64_t>(p.size);
+      if (g.addr < p_end && p.base_addr < g_end) {
+        overlaps_param = true;
+        break;
+      }
+    }
+    if (overlaps_param) continue;
+    (void)grt_capture_mark_ephemeral(
+        ctx, g.addr, g.size,
+        static_cast<size_t>(g.op_begin), static_cast<size_t>(g.op_end));
+  }
+}
+
 void end_capture_mem_pool(int device_idx) {
   if (auto pool = find_device_pool(device_idx)) {
     std::lock_guard<std::mutex> lk(pool->mu);
+    pool->ephemeral_gens.clear();
+    pool->ephemeral_capture_id = 0ull;
     if (pool->active_capture_pool) {
       pool->active_capture_pool->active_capture_id = 0ull;
       pool->active_capture_pool.reset();

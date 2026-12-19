@@ -132,6 +132,7 @@ void clear_capture_params(int device_idx);
 // non-overlapping graphs sharing the same pool handle, while remaining isolated from eager.
 uint64_t create_graph_pool_handle();
 void begin_capture_mem_pool(int device_idx, uint64_t pool_id);
+void flush_capture_ephemerals(int device_idx);
 void end_capture_mem_pool(int device_idx);
 
 // Resolves a Gaudi tensor's current `data_ptr()` to either a registered PatchSlot+offset

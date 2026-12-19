@@ -20,6 +20,9 @@ class GraphStats:
     immutable_blob_bytes: int
     patched_blob_bytes: int
     peak_capture_sram_bytes: int
+    promoted_ephemeral_count: int = 0
+    promoted_hbm_bytes_saved: int = 0
+    promoted_peak_sram_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -75,6 +78,9 @@ class GaudiGraph:
                 immutable_blob_bytes=int(d["immutable_blob_bytes"]),
                 patched_blob_bytes=int(d["patched_blob_bytes"]),
                 peak_capture_sram_bytes=int(d["peak_capture_sram_bytes"]),
+                promoted_ephemeral_count=int(d.get("promoted_ephemeral_count", 0)),
+                promoted_hbm_bytes_saved=int(d.get("promoted_hbm_bytes_saved", 0)),
+                promoted_peak_sram_bytes=int(d.get("promoted_peak_sram_bytes", 0)),
             )
         return self._stats
 
