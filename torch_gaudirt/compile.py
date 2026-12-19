@@ -327,6 +327,10 @@ def _build_aten_op_map() -> Dict[Any, str]:
         aten.where.self: "where",
         aten._to_copy.default: "to",
         aten.clone.default: "clone",
+        aten.alias.default: "view_id",
+        aten.detach.default: "view_id",
+        aten.view.default: "view_id",
+        aten.reshape.default: "view_id",
         aten.sum.dim_IntList: "sum",
         aten.mean.dim: "mean",
         aten.amax.default: "amax",
@@ -337,8 +341,14 @@ def _build_aten_op_map() -> Dict[Any, str]:
     }
     if hasattr(aten, "rms_norm") and hasattr(aten.rms_norm, "default"):
         m[aten.rms_norm.default] = "f_rms_norm"
-    if hasattr(torch.ops, "gaudi") and hasattr(torch.ops.gaudi, "rms_norm"):
-        m[torch.ops.gaudi.rms_norm.default] = "gaudi_rms_norm"
+    gaudi_ops = getattr(torch.ops, "gaudi", None)
+    if gaudi_ops is not None:
+        if hasattr(gaudi_ops, "rms_norm"):
+            m[gaudi_ops.rms_norm.default] = "gaudi_rms_norm"
+        if hasattr(gaudi_ops, "swiglu"):
+            m[gaudi_ops.swiglu.default] = "gaudi_swiglu"
+        if hasattr(gaudi_ops, "gated_mul_add"):
+            m[gaudi_ops.gated_mul_add.default] = "gaudi_gated_mul_add"
     return m
 
 
@@ -410,15 +420,9 @@ class _NodeSpec:
 
 
 def _detect_split_half(node: fx.Node) -> Optional[Tuple[fx.Node, int, Tuple[Any, ...], str]]:
-    """Detect zero-copy half-split views `getitem(split(x, C, -1) | chunk(x, 2, -1), 0|1)`."""
-    if node.op != "call_function" or node.target is not operator.getitem:
+    """Detect zero-copy half-split views from `split`/`chunk` or `aten.slice.Tensor`."""
+    if node.op != "call_function":
         return None
-    if len(node.args) != 2 or not isinstance(node.args[0], fx.Node):
-        return None
-    idx = node.args[1]
-    if not isinstance(idx, int) or idx not in (0, 1):
-        return None
-    parent = node.args[0]
     out_v = _node_val(node)
     if not _is_gaudi_tensor(out_v):
         return None
@@ -426,8 +430,49 @@ def _detect_split_half(node: fx.Node) -> Optional[Tuple[fx.Node, int, Tuple[Any,
     if dt is None:
         return None
 
+    # Pattern 1: `aten.slice.Tensor(src, dim, start, end, step=1)` splitting last dim in half.
+    if node.target is torch.ops.aten.slice.Tensor:
+        if len(node.args) < 4 or not isinstance(node.args[0], fx.Node):
+            return None
+        step = node.args[4] if len(node.args) >= 5 else node.kwargs.get("step", 1)
+        if step not in (1, None):
+            return None
+        src_node = node.args[0]
+        src_v = _node_val(src_node)
+        if not _is_contiguous_gaudi_tensor(src_v) or src_v.ndim < 1:
+            return None
+        dim_arg = node.args[1]
+        if not isinstance(dim_arg, int):
+            return None
+        norm_dim = dim_arg if dim_arg >= 0 else src_v.ndim + dim_arg
+        if norm_dim != src_v.ndim - 1:
+            return None
+        half = out_v.shape[-1]
+        if not _dim_eq(half * 2, src_v.shape[-1]) or not _shape_eq(out_v.shape[:-1], src_v.shape[:-1]):
+            return None
+        start, end = node.args[2], node.args[3]
+        if start in (0, None) and _dim_eq(end, half):
+            return (src_node, 0, tuple(out_v.shape), dt)
+        if _dim_eq(start, half) and (
+            end is None
+            or _dim_eq(end, src_v.shape[-1])
+            or (isinstance(end, int) and isinstance(src_v.shape[-1], int) and end >= src_v.shape[-1])
+        ):
+            return (src_node, 1, tuple(out_v.shape), dt)
+        return None
+
+    # Pattern 2: `getitem(split(x, C, -1) | chunk(x, 2, -1), 0|1)`.
+    if node.target is not operator.getitem:
+        return None
+    if len(node.args) != 2 or not isinstance(node.args[0], fx.Node):
+        return None
+    idx = node.args[1]
+    if not isinstance(idx, int) or idx not in (0, 1):
+        return None
+    parent = node.args[0]
+
     is_half_split = False
-    src_node: Optional[fx.Node] = None
+    src_node = None
     dim_arg: Any = None
     if parent.op == "call_function" and parent.target is torch.ops.aten.split.Tensor:
         if len(parent.args) >= 2 and isinstance(parent.args[0], fx.Node):
@@ -597,9 +642,178 @@ def _propagate_row_scalar_anchor(
         spec.keepdim = inherited_keepdim
 
 
+def _detect_gaudi_multi_output_getitem(
+    node: fx.Node,
+    split_half_map: Dict[fx.Node, Tuple[fx.Node, int, Tuple[Any, ...], str]],
+    parent_siblings: Dict[fx.Node, Dict[int, fx.Node]],
+) -> Optional[_NodeSpec]:
+    """Normalize `getitem` outputs of pure functional 2-output `torch.ops.gaudi.*` ops."""
+    if node.op != "call_function" or node.target is not operator.getitem:
+        return None
+    if len(node.args) != 2 or not isinstance(node.args[0], fx.Node):
+        return None
+    idx = node.args[1]
+    if not isinstance(idx, int) or idx not in (0, 1):
+        return None
+    parent = node.args[0]
+    if parent.op != "call_function":
+        return None
+    gaudi_ops = getattr(torch.ops, "gaudi", None)
+    if gaudi_ops is None:
+        return None
+    # Every user of `parent` must be a valid `getitem(parent, 0|1)`.
+    if not all(
+        u.op == "call_function"
+        and u.target is operator.getitem
+        and len(u.args) == 2
+        and u.args[0] is parent
+        and isinstance(u.args[1], int)
+        and u.args[1] in (0, 1)
+        for u in parent.users
+    ):
+        return None
+
+    out_val = _node_val(node)
+    if not _is_contiguous_gaudi_tensor(out_val):
+        return None
+    out_dt = _dtype_code(out_val.dtype)
+    if out_dt is None:
+        return None
+
+    # 1. `gaudi.fused_add_rms_norm(x, residual, gamma, eps=1e-6, weight_offset=0.0) -> (norm_out, res_out)`
+    farn_op = getattr(gaudi_ops, "fused_add_rms_norm", None)
+    if farn_op is not None and parent.target is farn_op.default:
+        args, kwargs = parent.args, parent.kwargs
+        if len(args) < 3 or not all(isinstance(args[k], fx.Node) for k in range(3)):
+            return None
+        x_n, r_n, w_n = args[0], args[1], args[2]
+        x_v, r_v, w_v = _node_val(x_n), _node_val(r_n), _node_val(w_n)
+        if (
+            not _is_contiguous_gaudi_tensor(x_v)
+            or not _is_contiguous_gaudi_tensor(r_v)
+            or not _is_gaudi_tensor(w_v)
+            or x_v.ndim < 1
+            or (isinstance(x_v.shape[-1], int) and x_v.shape[-1] == 0)
+            or x_v.dtype not in _FLOAT_DTYPES
+            or r_v.dtype not in _FLOAT_DTYPES
+            or w_v.dtype not in _FLOAT_DTYPES
+            or not _shape_eq(x_v.shape, r_v.shape)
+        ):
+            return None
+        out_shape = tuple(x_v.shape)
+        if _classify_bcast(w_v.shape, out_shape) != "col":
+            return None
+        eps = args[3] if len(args) >= 4 else kwargs.get("eps", 1e-6)
+        weight_offset = args[4] if len(args) >= 5 else kwargs.get("weight_offset", 0.0)
+        if not (_is_const_scalar(eps) and _is_const_scalar(weight_offset)):
+            return None
+        op_x = _make_operand(x_n, split_half_map, out_shape)
+        op_r = _make_operand(r_n, split_half_map, out_shape)
+        if op_x is None or op_r is None:
+            return None
+        if idx == 1:
+            return _NodeSpec(
+                node=node,
+                op_kind="add",
+                anchor_shape=out_shape,
+                out_dtype=out_dt,
+                operands=[op_x, op_r],
+                self_profitable=False,
+                op_weight=0,
+                covered_fx_nodes=(parent,),
+            )
+        # idx == 0 (norm_out): depend on sibling `res_out` (`getitem(p, 1)`) when present & earlier
+        # in topological order so `{res_out, norm_out}` share one `add(x, res)` and cluster cleanly.
+        sib1 = parent_siblings.get(parent, {}).get(1, None)
+        if sib1 is not None:
+            return _NodeSpec(
+                node=node,
+                op_kind="rms_norm",
+                anchor_shape=out_shape,
+                out_dtype=out_dt,
+                reduce_stages=1,
+                operands=[("tensor", sib1), ("tensor", w_n)],
+                extra={"eps": float(eps), "weight_offset": float(weight_offset)},
+                self_profitable=False,
+                op_weight=1,
+                covered_fx_nodes=(parent,),
+            )
+        return _NodeSpec(
+            node=node,
+            op_kind="fused_add_rms_norm",
+            anchor_shape=out_shape,
+            out_dtype=out_dt,
+            reduce_stages=1,
+            operands=[op_x, op_r, ("tensor", w_n)],
+            extra={"eps": float(eps), "weight_offset": float(weight_offset)},
+            self_profitable=False,
+            op_weight=1,
+            covered_fx_nodes=(parent,),
+        )
+
+    # 2. `gaudi.fp8_row_quant(x, fp8_max=240.0) -> (out_fp8, out_scale)`
+    fp8q_op = getattr(gaudi_ops, "fp8_row_quant", None)
+    if fp8q_op is not None and parent.target is fp8q_op.default:
+        args, kwargs = parent.args, parent.kwargs
+        if len(args) < 1 or not isinstance(args[0], fx.Node):
+            return None
+        x_n = args[0]
+        x_v = _node_val(x_n)
+        if (
+            not _is_contiguous_gaudi_tensor(x_v)
+            or x_v.ndim < 2
+            or (isinstance(x_v.shape[-1], int) and x_v.shape[-1] == 0)
+            or x_v.dtype not in _FLOAT_DTYPES
+            or _dtype_code(x_v.dtype) == "fp8"
+        ):
+            return None
+        fp8_max = args[1] if len(args) >= 2 else kwargs.get("fp8_max", 240.0)
+        if not _is_const_scalar(fp8_max) or float(fp8_max) <= 0.0:
+            return None
+        anchor_shape = tuple(x_v.shape)
+        op_x = _make_operand(x_n, split_half_map, anchor_shape)
+        if op_x is None:
+            return None
+        if idx == 1:
+            if out_dt != "fp32":
+                return None
+            return _NodeSpec(
+                node=node,
+                op_kind="fp8_row_scale",
+                anchor_shape=anchor_shape,
+                out_dtype="fp32",
+                is_row_scalar_out=True,
+                keepdim=False,
+                reduce_stages=1,
+                operands=[op_x],
+                extra={"fp8_max": float(fp8_max)},
+                self_profitable=False,
+                op_weight=0,
+                covered_fx_nodes=(parent,),
+            )
+        if out_dt != "fp8":
+            return None
+        return _NodeSpec(
+            node=node,
+            op_kind="fp8_row_quant_data",
+            anchor_shape=anchor_shape,
+            out_dtype="fp8",
+            is_row_scalar_out=False,
+            reduce_stages=1,
+            operands=[op_x],
+            extra={"fp8_max": float(fp8_max)},
+            self_profitable=False,
+            op_weight=1,
+            covered_fx_nodes=(parent,),
+        )
+
+    return None
+
+
 def _classify_node(
     node: fx.Node,
     split_half_map: Dict[fx.Node, Tuple[fx.Node, int, Tuple[Any, ...], str]],
+    parent_siblings: Dict[fx.Node, Dict[int, fx.Node]],
 ) -> Optional[_NodeSpec]:
     if node.op != "call_function":
         return None
@@ -612,6 +826,10 @@ def _classify_node(
     ln_spec = _detect_native_layer_norm_out(node, split_half_map)
     if ln_spec is not None:
         return ln_spec
+
+    gaudi_multi = _detect_gaudi_multi_output_getitem(node, split_half_map, parent_siblings)
+    if gaudi_multi is not None:
+        return gaudi_multi
 
     op_name = _get_aten_op_map().get(node.target, "")
     if not op_name:
@@ -628,12 +846,15 @@ def _classify_node(
     kwargs = node.kwargs
     out_shape = tuple(out_val.shape)
 
-    if op_name == "clone":
-        if len(args) != 1 or not isinstance(args[0], fx.Node):
+    if op_name in ("clone", "view_id"):
+        if len(args) < 1 or not isinstance(args[0], fx.Node):
             return None
-        mem_fmt = kwargs.get("memory_format", None)
-        if mem_fmt not in (None, torch.preserve_format, torch.contiguous_format):
-            return None
+        if op_name == "clone":
+            if len(args) != 1:
+                return None
+            mem_fmt = kwargs.get("memory_format", None)
+            if mem_fmt not in (None, torch.preserve_format, torch.contiguous_format):
+                return None
         in_v = _node_val(args[0])
         if (
             not _is_contiguous_gaudi_tensor(in_v)
@@ -950,7 +1171,7 @@ def _classify_node(
         in_v = _node_val(args[0])
         w_v = _node_val(args[1])
         if (
-            not _is_gaudi_tensor(in_v)
+            not _is_contiguous_gaudi_tensor(in_v)
             or not _is_gaudi_tensor(w_v)
             or in_v.ndim < 1
             or (isinstance(in_v.shape[-1], int) and in_v.shape[-1] == 0)
@@ -961,7 +1182,8 @@ def _classify_node(
         if _classify_bcast(w_v.shape, out_shape) != "col":
             return None
         eps = args[2] if len(args) >= 3 else kwargs.get("eps", 1e-6)
-        if not _is_const_scalar(eps):
+        weight_offset = args[3] if len(args) >= 4 else kwargs.get("weight_offset", 0.0)
+        if not (_is_const_scalar(eps) and _is_const_scalar(weight_offset)):
             return None
         op0 = _make_operand(args[0], split_half_map, out_shape)
         if op0 is None:
@@ -973,7 +1195,86 @@ def _classify_node(
             out_dtype=out_dt,
             reduce_stages=1,
             operands=[op0, ("tensor", args[1])],
-            extra={"eps": float(eps)},
+            extra={"eps": float(eps), "weight_offset": float(weight_offset)},
+            self_profitable=False,
+        )
+
+    if op_name == "gaudi_swiglu":
+        if len(args) < 1 or not isinstance(args[0], fx.Node):
+            return None
+        in_v = _node_val(args[0])
+        if (
+            not _is_contiguous_gaudi_tensor(in_v)
+            or in_v.ndim < 1
+            or in_v.dtype not in _FLOAT_DTYPES
+            or not _dim_eq(out_shape[-1] * 2, in_v.shape[-1])
+            or not _shape_eq(out_shape[:-1], in_v.shape[:-1])
+        ):
+            return None
+        clamp_limit = args[1] if len(args) >= 2 else kwargs.get("clamp_limit", 0.0)
+        if not _is_const_scalar(clamp_limit) or float(clamp_limit) < 0.0:
+            return None
+        return _NodeSpec(
+            node=node,
+            op_kind="gaudi_swiglu",
+            anchor_shape=out_shape,
+            out_dtype=out_dt,
+            operands=[("split", args[0], 0), ("split", args[0], 1)],
+            extra={"clamp_limit": float(clamp_limit)},
+            self_profitable=False,
+        )
+
+    if op_name == "gaudi_gated_mul_add":
+        if len(args) < 2 or not isinstance(args[0], fx.Node) or not isinstance(args[1], fx.Node):
+            return None
+        x_v = _node_val(args[0])
+        g_v = _node_val(args[1])
+        if (
+            not _is_contiguous_gaudi_tensor(x_v)
+            or not _is_contiguous_gaudi_tensor(g_v)
+            or x_v.dtype not in _FLOAT_DTYPES
+            or g_v.dtype not in _FLOAT_DTYPES
+            or not _shape_eq(x_v.shape, out_shape)
+        ):
+            return None
+        res_arg = args[2] if len(args) >= 3 else kwargs.get("residual", None)
+        sigmoid_gate = bool(args[3] if len(args) >= 4 else kwargs.get("sigmoid_gate", True))
+        gate_is_row_scalar = bool(
+            args[4] if len(args) >= 5 else kwargs.get("gate_is_row_scalar", False)
+        )
+        if gate_is_row_scalar:
+            if _classify_bcast(g_v.shape, out_shape) != "row":
+                return None
+        elif not _shape_eq(g_v.shape, out_shape):
+            return None
+        op_x = _make_operand(args[0], split_half_map, out_shape)
+        op_g = _make_operand(args[1], split_half_map, out_shape)
+        if op_x is None or op_g is None:
+            return None
+        ops_list = [op_x, op_g]
+        has_res = False
+        if res_arg is not None:
+            if not isinstance(res_arg, fx.Node):
+                return None
+            r_v = _node_val(res_arg)
+            if (
+                not _is_contiguous_gaudi_tensor(r_v)
+                or r_v.dtype not in _FLOAT_DTYPES
+                or not _shape_eq(r_v.shape, out_shape)
+            ):
+                return None
+            op_r = _make_operand(res_arg, split_half_map, out_shape)
+            if op_r is None:
+                return None
+            ops_list.append(op_r)
+            has_res = True
+        return _NodeSpec(
+            node=node,
+            op_kind="gaudi_gated_mul_add",
+            anchor_shape=out_shape,
+            out_dtype=out_dt,
+            operands=ops_list,
+            extra={"sigmoid_gate": sigmoid_gate, "has_res": has_res},
             self_profitable=False,
         )
 
@@ -1095,7 +1396,7 @@ class _SemanticGraph:
     nodes: Tuple[fx.Node, ...]
     node_to_id: Dict[fx.Node, int]
     specs: Dict[int, _NodeSpec]
-    covered_parent_owner: Dict[int, int]
+    covered_parent_owners: Dict[int, Tuple[int, ...]]
     data_preds: Tuple[Tuple[int, ...], ...]
     data_users: Tuple[Tuple[int, ...], ...]
     effectful_ids: Set[int]
@@ -1112,16 +1413,26 @@ def _build_semantic_graph(gm: fx.GraphModule) -> _SemanticGraph:
     max_tensors, max_srfs, max_reduce_stages = _get_codegen_limits()
 
     split_half_map: Dict[fx.Node, Tuple[fx.Node, int, Tuple[Any, ...], str]] = {}
+    parent_siblings: Dict[fx.Node, Dict[int, fx.Node]] = {}
     for n in nodes:
         sh = _detect_split_half(n)
         if sh is not None:
             split_half_map[n] = sh
+        if (
+            n.op == "call_function"
+            and n.target is operator.getitem
+            and len(n.args) == 2
+            and isinstance(n.args[0], fx.Node)
+            and isinstance(n.args[1], int)
+            and n.args[1] in (0, 1)
+        ):
+            parent_siblings.setdefault(n.args[0], {})[n.args[1]] = n
 
     fx_specs: Dict[fx.Node, _NodeSpec] = {}
     specs: Dict[int, _NodeSpec] = {}
-    covered_parent_owner: Dict[int, int] = {}
+    covered_parent_owners_mut: Dict[int, List[int]] = {}
     for i, n in enumerate(nodes):
-        sp = _classify_node(n, split_half_map)
+        sp = _classify_node(n, split_half_map, parent_siblings)
         if sp is not None:
             out_v = _node_val(n)
             if isinstance(out_v, torch.Tensor):
@@ -1129,7 +1440,17 @@ def _build_semantic_graph(gm: fx.GraphModule) -> _SemanticGraph:
             fx_specs[n] = sp
             specs[i] = sp
             for cov in sp.covered_fx_nodes:
-                covered_parent_owner[node_to_id[cov]] = i
+                covered_parent_owners_mut.setdefault(node_to_id[cov], []).append(i)
+
+    # Decline any multi-output parent whose `getitem` users were only partially classified.
+    for cov_id, owners in list(covered_parent_owners_mut.items()):
+        cov_n = nodes[cov_id]
+        expected_users = [node_to_id[u] for u in cov_n.users if u in node_to_id]
+        if set(owners) != set(expected_users):
+            del covered_parent_owners_mut[cov_id]
+            for oid in owners:
+                specs.pop(oid, None)
+                fx_specs.pop(nodes[oid], None)
 
     # Build normalized logical data edges `E_data` and assign monotonic effect segment barriers.
     data_preds_sets: List[Set[int]] = [set() for _ in range(n_nodes)]
@@ -1150,7 +1471,7 @@ def _build_semantic_graph(gm: fx.GraphModule) -> _SemanticGraph:
                     data_preds_sets[i].add(pid)
                     data_users_sets[pid].add(i)
             continue
-        if i in covered_parent_owner:
+        if i in covered_parent_owners_mut:
             seg_ids[i] = cur_seg
             continue
         sp = specs.get(i)
@@ -1175,17 +1496,18 @@ def _build_semantic_graph(gm: fx.GraphModule) -> _SemanticGraph:
             else:
                 seg_ids[i] = cur_seg
 
-    # Ensure covered wrapper parents inherit their owner's exact segment (and never cross a barrier).
-    for cov_id, owner_id in list(covered_parent_owner.items()):
-        if seg_ids[cov_id] != seg_ids[owner_id]:
+    # Ensure covered wrapper parents inherit their owners' exact segment (and never cross a barrier).
+    for cov_id, owners in list(covered_parent_owners_mut.items()):
+        if any(seg_ids[cov_id] != seg_ids[oid] for oid in owners):
             # A barrier intervened between wrapper and getitem; decline macro normalization safely.
-            del covered_parent_owner[cov_id]
-            specs.pop(owner_id, None)
-            for old_pid in data_preds_sets[owner_id]:
-                data_users_sets[old_pid].discard(owner_id)
-            data_preds_sets[owner_id].clear()
-            data_preds_sets[owner_id].add(cov_id)
-            data_users_sets[cov_id].add(owner_id)
+            del covered_parent_owners_mut[cov_id]
+            for oid in owners:
+                specs.pop(oid, None)
+                for old_pid in data_preds_sets[oid]:
+                    data_users_sets[old_pid].discard(oid)
+                data_preds_sets[oid].clear()
+                data_preds_sets[oid].add(cov_id)
+                data_users_sets[cov_id].add(oid)
             cov_n = nodes[cov_id]
             for arg in _extract_nodes(cov_n.args) + _extract_nodes(cov_n.kwargs):
                 pid = node_to_id.get(arg, -1)
@@ -1198,7 +1520,7 @@ def _build_semantic_graph(gm: fx.GraphModule) -> _SemanticGraph:
         nodes=nodes,
         node_to_id=node_to_id,
         specs=specs,
-        covered_parent_owner=covered_parent_owner,
+        covered_parent_owners={k: tuple(v) for k, v in covered_parent_owners_mut.items()},
         data_preds=tuple(tuple(sorted(s)) for s in data_preds_sets),
         data_users=tuple(tuple(sorted(s)) for s in data_users_sets),
         effectful_ids=effectful_ids,
@@ -1778,11 +2100,11 @@ def _evaluate_cluster_profitability(
     for vid in members:
         sp = sg.specs[vid]
         real_ops += sp.op_weight
-        if any(op[0] == "split" for op in sp.operands):
+        if sp.op_kind != "gaudi_swiglu" and any(op[0] == "split" for op in sp.operands):
             has_split = True
         if sp.self_profitable:
             self_prof = True
-        if vid not in ext_out_set and sp.op_kind != "identity":
+        if vid not in ext_out_set and sp.op_kind != "identity" and sp.op_weight > 0:
             eliminated_intermediates += 1
             b = _concrete_tensor_bytes(_node_val(sg.nodes[vid]))
             if b is not None:
@@ -1923,6 +2245,7 @@ def _lower_cluster_to_kernel(
 
     ops_ir: List[Tuple[str, int, int, int, float]] = []
     const_cache: Dict[Tuple[float, bool], int] = {}
+    fp8_scale_cache: Dict[Tuple[int, float], Tuple[int, int]] = {}
 
     def emit(op: str, a: int = 0, b: int = 0, c: int = 0, imm: float = 0.0) -> int:
         nonlocal next_val
@@ -2048,8 +2371,56 @@ def _lower_cluster_to_kernel(
             rstd = emit("rsqrt", emit("add", mean_sq, emit_const(sp.extra["eps"])))
             y = emit("mul", x, rstd)
             if len(sp.operands) >= 2:
-                y = emit("mul", y, resolve_op(sp.operands[1]))
+                w = resolve_op(sp.operands[1])
+                wo = float(sp.extra.get("weight_offset", 0.0))
+                if wo != 0.0:
+                    w = emit("add", w, emit_const(wo))
+                y = emit("mul", y, w)
             node_val_id[vid] = y
+        elif ok == "fused_add_rms_norm":
+            h = emit("add", resolve_op(sp.operands[0]), resolve_op(sp.operands[1]))
+            mean_sq = emit("mul", emit("reduce_sum_sq", h), emit("inv_cols"))
+            rstd = emit("rsqrt", emit("add", mean_sq, emit_const(sp.extra["eps"])))
+            w = resolve_op(sp.operands[2])
+            wo = float(sp.extra.get("weight_offset", 0.0))
+            if wo != 0.0:
+                w = emit("add", w, emit_const(wo))
+            node_val_id[vid] = emit("mul", emit("mul", h, rstd), w)
+        elif ok == "gaudi_swiglu":
+            gate = resolve_op(sp.operands[0])
+            up = resolve_op(sp.operands[1])
+            cl = float(sp.extra.get("clamp_limit", 0.0))
+            if cl > 0.0:
+                gate = emit("min", gate, emit_const(cl))
+                up = emit("clamp", up, emit_const(-cl), emit_const(cl))
+            node_val_id[vid] = emit("mul", emit("silu", gate), up)
+        elif ok == "gaudi_gated_mul_add":
+            x = resolve_op(sp.operands[0])
+            g = resolve_op(sp.operands[1])
+            if sp.extra.get("sigmoid_gate", True):
+                g = emit("sigmoid", g)
+            y = emit("mul", x, g)
+            if sp.extra.get("has_res", False):
+                y = emit("add", y, resolve_op(sp.operands[2]))
+            node_val_id[vid] = y
+        elif ok in ("fp8_row_scale", "fp8_row_quant_data"):
+            x = resolve_op(sp.operands[0])
+            fp8_max = float(sp.extra["fp8_max"])
+            ckey = (x, fp8_max)
+            if ckey not in fp8_scale_cache:
+                amax = emit("reduce_absmax", x)
+                zero = emit_const(0.0)
+                pos = emit("cmp_gt", amax, zero)
+                sc_nz = emit("max", emit("mul", amax, emit_const(1.0 / fp8_max)), emit_const(1.0e-30))
+                scale_v = emit("where", pos, sc_nz, zero)
+                inv_scale_v = emit("where", pos, emit("rcp", sc_nz), zero)
+                fp8_scale_cache[ckey] = (scale_v, inv_scale_v)
+            scale_v, inv_scale_v = fp8_scale_cache[ckey]
+            if ok == "fp8_row_scale":
+                node_val_id[vid] = scale_v
+            else:
+                q_v = emit("clamp", emit("mul", x, inv_scale_v), emit_const(-fp8_max), emit_const(fp8_max))
+                node_val_id[vid] = q_v
         elif ok == "layer_norm":
             x = resolve_op(sp.operands[0])
             inv = emit("inv_cols")
@@ -2559,6 +2930,29 @@ def _partition_and_lower_codegen(gm: fx.GraphModule) -> Tuple[fx.GraphModule, in
     if not lowered:
         return (gm, 0, 0, 0)
 
+    # Multi-output parent completeness invariant: if a lowered cluster covers a multi-output
+    # parent `cov_id`, EVERY owner `getitem` of `cov_id` must be covered by a lowered cluster;
+    # otherwise drop the partial cluster cleanly so the parent stays unfused and intact.
+    changed = True
+    while changed and lowered:
+        changed = False
+        all_lowered_members: Set[int] = set()
+        for lc in lowered.values():
+            all_lowered_members.update(lc.member_set)
+        for cid in list(lowered.keys()):
+            lc = lowered[cid]
+            for cov_id in lc.covered_ids:
+                owners = sg.covered_parent_owners.get(cov_id, ())
+                if any(oid not in all_lowered_members for oid in owners):
+                    lowered.pop(cid, None)
+                    changed = True
+                    break
+
+    if not lowered:
+        return (gm, 0, 0, 0)
+
+    fused_kernels = len(lowered)
+    nodes_fused = sum(lc.real_ops for lc in lowered.values())
     new_gm, _orig_to_new = _emit_execution_graph(sg, lowered)
     return (new_gm, fused_kernels, nodes_fused, est_logical_bytes)
 
@@ -2624,6 +3018,214 @@ def _reinplace_auto_functionalized(gm: fx.GraphModule, af_targets: Tuple[Any, ..
     gm.recompile()
 
 
+def _make_derived_meta_tensor(
+    ref_val: torch.Tensor, shape: Tuple[Any, ...], dtype: torch.dtype
+) -> torch.Tensor:
+    fake_mode = getattr(ref_val, "fake_mode", None)
+    if fake_mode is not None:
+        with fake_mode:
+            return torch.empty(shape, dtype=dtype, device=ref_val.device)
+    return torch.empty(shape, dtype=dtype, device=ref_val.device)
+
+
+def _canonicalize_gaudi_functional_ops(gm: fx.GraphModule) -> bool:
+    """Canonicalize sibling `getitem` order on pure 2-output `gaudi.fused_add_rms_norm` nodes.
+
+    Moving `getitem(p, 1)` (`residual_out`) immediately before `getitem(p, 0)` (`norm_out`)
+    is semantics-preserving and exposes the strictly-forward data edge `res_out -> norm_out`
+    so Stage 2 fuses both outputs and downstream ops (e.g. `fp8_row_quant`) into one kernel.
+    """
+    gaudi_ops = getattr(torch.ops, "gaudi", None)
+    farn_op = getattr(gaudi_ops, "fused_add_rms_norm", None) if gaudi_ops is not None else None
+    if farn_op is None:
+        return False
+    modified = False
+    for n in list(gm.graph.nodes):
+        if n.op != "call_function" or n.target is not farn_op.default:
+            continue
+        g1_nodes = [
+            u
+            for u in n.users
+            if u.op == "call_function"
+            and u.target is operator.getitem
+            and len(u.args) == 2
+            and u.args[0] is n
+            and u.args[1] == 1
+        ]
+        if len(g1_nodes) == 1:
+            g1 = g1_nodes[0]
+            if g1.prev is not n:
+                n.append(g1)
+                modified = True
+    return modified
+
+
+def _is_fusible_fp8_quant_producer(node: fx.Node) -> bool:
+    """True when `node` is a pure VLIW-fusible op whose reduce depth allows `+1` FP8 quant stage."""
+    if node.op != "call_function" or _is_effectful_node(node):
+        return False
+    op_name = _get_aten_op_map().get(node.target, "")
+    if op_name and op_name not in ("softmax", "f_layer_norm"):
+        return True
+    if node.target is operator.getitem and len(node.args) == 2 and isinstance(node.args[0], fx.Node):
+        gaudi_ops = getattr(torch.ops, "gaudi", None)
+        farn_op = getattr(gaudi_ops, "fused_add_rms_norm", None) if gaudi_ops is not None else None
+        if farn_op is not None and node.args[0].target is farn_op.default and node.args[1] in (0, 1):
+            return True
+    return False
+
+
+def _node_is_mutated_in_graph(gm: fx.GraphModule, target: fx.Node) -> bool:
+    """Conservatively check whether `target` (or any view derived from it) is written in `gm`."""
+    alias_set: Set[fx.Node] = {target}
+    seen_target = False
+    for n in gm.graph.nodes:
+        if n is target:
+            seen_target = True
+            continue
+        if not seen_target:
+            continue
+        arg_nodes = _extract_nodes(n.args) + _extract_nodes(n.kwargs)
+        if not any(a in alias_set for a in arg_nodes):
+            continue
+        if n.op in ("call_module", "call_method"):
+            return True
+        if n.op == "call_function":
+            schema = getattr(n.target, "_schema", None)
+            if schema is None:
+                if _is_effectful_node(n):
+                    return True
+                # Unknown pure Python op (e.g. operator.getitem): conservatively track alias.
+                alias_set.add(n)
+                continue
+            # Check whether any aliased argument is mutated by this schema.
+            pos_args = n.args
+            kw_args = n.kwargs
+            for idx, sarg in enumerate(schema.arguments):
+                val = pos_args[idx] if idx < len(pos_args) else kw_args.get(sarg.name, None)
+                if val is None:
+                    continue
+                if any(a in alias_set for a in _extract_nodes(val)):
+                    if sarg.alias_info is not None and sarg.alias_info.is_write:
+                        return True
+            # If the op returns a view/alias of an input, propagate alias_set.
+            if any(ret.alias_info is not None for ret in schema.returns):
+                alias_set.add(n)
+    return False
+
+
+def _canonicalize_fp8_linear_quant(gm: fx.GraphModule) -> bool:
+    """Hoist & CSE `gaudi.fp8_row_quant` out of `gaudi.fp8_linear` / `fp8_linear_out` (`input_scale=None`).
+
+    Applied strictly when EITHER:
+      1. The BF16 activation `x` is a fusible VLIW producer (enabling Stage 2 to fuse
+         `RMSNorm + FP8Quant`, `FusedAddRMSNorm + FP8Quant`, `SwiGLU + FP8Quant`, etc.
+         into 1 VLM-cached VLIW kernel with zero BF16 HBM roundtrip), OR
+      2. At least 2 `fp8_linear*` projections share the exact same `(x, fp8_max)`
+         (eliminating redundant row quantizations across Q/K/V or Gate/Up projections).
+    """
+    gaudi_ops = getattr(torch.ops, "gaudi", None)
+    if gaudi_ops is None:
+        return False
+    lin_func_op = getattr(gaudi_ops, "fp8_linear", None)
+    lin_out_op = getattr(gaudi_ops, "fp8_linear_out", None)
+    quant_op = getattr(gaudi_ops, "fp8_row_quant", None)
+    if quant_op is None or (lin_func_op is None and lin_out_op is None):
+        return False
+    lin_func_target = lin_func_op.default if lin_func_op is not None else None
+    lin_out_target = lin_out_op.default if lin_out_op is not None else None
+    quant_target = quant_op.default
+
+    # Group eligible unquantized `fp8_linear` / `fp8_linear_out` calls by `(x_node, fp8_max)`.
+    groups: Dict[Tuple[fx.Node, float], List[Tuple[fx.Node, bool, Tuple[Any, ...]]]] = {}
+    for n in gm.graph.nodes:
+        if n.op != "call_function":
+            continue
+        is_func = (lin_func_target is not None and n.target is lin_func_target)
+        is_out = (lin_out_target is not None and n.target is lin_out_target)
+        if not is_func and not is_out:
+            continue
+        args, kwargs = n.args, n.kwargs
+        if is_func:
+            if len(args) < 3 or not isinstance(args[0], fx.Node):
+                continue
+            x_n, w_fp8, w_scale = args[0], args[1], args[2]
+            out = None
+            bias = args[3] if len(args) >= 4 else kwargs.get("bias", None)
+            residual = args[4] if len(args) >= 5 else kwargs.get("residual", None)
+            fp8_max = args[5] if len(args) >= 6 else kwargs.get("fp8_max", 240.0)
+            input_scale = args[6] if len(args) >= 7 else kwargs.get("input_scale", None)
+        else:
+            if len(args) < 4 or not isinstance(args[0], fx.Node):
+                continue
+            x_n, w_fp8, w_scale, out = args[0], args[1], args[2], args[3]
+            bias = args[4] if len(args) >= 5 else kwargs.get("bias", None)
+            residual = args[5] if len(args) >= 6 else kwargs.get("residual", None)
+            fp8_max = args[6] if len(args) >= 7 else kwargs.get("fp8_max", 240.0)
+            input_scale = args[7] if len(args) >= 8 else kwargs.get("input_scale", None)
+        if input_scale is not None:
+            continue
+        if not _is_const_scalar(fp8_max) or float(fp8_max) <= 0.0:
+            continue
+        x_v = _node_val(x_n)
+        if (
+            not _is_contiguous_gaudi_tensor(x_v)
+            or x_v.ndim < 2
+            or x_v.dtype != torch.bfloat16
+            or (isinstance(x_v.shape[-1], int) and x_v.shape[-1] == 0)
+        ):
+            continue
+        key = (x_n, float(fp8_max))
+        groups.setdefault(key, []).append(
+            (n, is_func, (w_fp8, w_scale, out, bias, residual, float(fp8_max)))
+        )
+
+    if not groups:
+        return False
+
+    modified = False
+    mut_cache: Dict[fx.Node, bool] = {}
+    for (x_n, fp8_max), consumers in groups.items():
+        fusible = _is_fusible_fp8_quant_producer(x_n)
+        if not fusible and len(consumers) < 2:
+            continue
+        if x_n not in mut_cache:
+            mut_cache[x_n] = _node_is_mutated_in_graph(gm, x_n)
+        if mut_cache[x_n]:
+            continue
+
+        x_v = _node_val(x_n)
+        q_fp8_meta = _make_derived_meta_tensor(x_v, tuple(x_v.shape), torch.float8_e4m3fn)
+        q_sc_meta = _make_derived_meta_tensor(x_v, tuple(x_v.shape[:-1]), torch.float32)
+
+        # Insert immediately after `x_n` (when pure compute op) so it stays in the same
+        # pure segment as `x_n`, or right before the first consumer if `x_n` is a placeholder.
+        anchor_ctx = (
+            gm.graph.inserting_after(x_n)
+            if x_n.op not in ("placeholder", "get_attr")
+            else gm.graph.inserting_before(consumers[0][0])
+        )
+        with anchor_ctx:
+            q_pair = gm.graph.call_function(quant_target, args=(x_n, fp8_max))
+            q_pair.meta["val"] = (q_fp8_meta, q_sc_meta)
+            q_fp8 = gm.graph.call_function(operator.getitem, args=(q_pair, 0))
+            q_fp8.meta["val"] = q_fp8_meta
+            q_sc = gm.graph.call_function(operator.getitem, args=(q_pair, 1))
+            q_sc.meta["val"] = q_sc_meta
+
+        for lin_node, is_func, (w_fp8, w_scale, out, bias, residual, fmax) in consumers:
+            if is_func:
+                lin_node.args = (q_fp8, w_fp8, w_scale, bias, residual, fmax, q_sc)
+            else:
+                lin_node.args = (q_fp8, w_fp8, w_scale, out, bias, residual, fmax, q_sc)
+            lin_node.kwargs = {}
+        modified = True
+
+    if modified:
+        gm.recompile()
+    return modified
+
+
 def _gaudi_fw_compiler(
     gm: fx.GraphModule, example_inputs: List[torch.Tensor]
 ) -> fx.GraphModule:
@@ -2646,11 +3248,25 @@ def _gaudi_fw_compiler(
     needs_fake_prop = (not has_meta) and bool(example_inputs)
     af_targets = _auto_functionalized_targets()
     has_af = bool(af_targets) and any(n.target in af_targets for n in gm.graph.nodes)
+    gaudi_ops = getattr(torch.ops, "gaudi", None)
+    prepass_targets = tuple(
+        t.default
+        for t in (
+            getattr(gaudi_ops, "fused_add_rms_norm", None) if gaudi_ops is not None else None,
+            getattr(gaudi_ops, "fp8_linear", None) if gaudi_ops is not None else None,
+            getattr(gaudi_ops, "fp8_linear_out", None) if gaudi_ops is not None else None,
+        )
+        if t is not None
+    )
+    needs_prepass = bool(prepass_targets) and any(
+        n.op == "call_function" and n.target in prepass_targets for n in gm.graph.nodes
+    )
 
     cand_gm = gm
     reinplaced_gm: Optional[fx.GraphModule] = None
+    prepass_modified = False
     try:
-        if needs_fake_prop or has_af:
+        if needs_fake_prop or has_af or needs_prepass:
             cand_gm = _clone_graph_module_shallow(gm)
             if needs_fake_prop:
                 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
@@ -2659,13 +3275,20 @@ def _gaudi_fw_compiler(
             if has_af:
                 _reinplace_auto_functionalized(cand_gm, af_targets)
                 reinplaced_gm = cand_gm
+            if needs_prepass or has_af:
+                m1 = _canonicalize_gaudi_functional_ops(cand_gm)
+                m2 = _canonicalize_fp8_linear_quant(cand_gm)
+                prepass_modified = m1 or m2
 
         new_gm, fused_k, fused_n, est_bytes = _partition_and_lower_codegen(cand_gm)
         if new_gm is not cand_gm:
             new_gm.graph.lint()
             new_gm.recompile()
-        elif reinplaced_gm is None:
+        elif reinplaced_gm is None and not prepass_modified:
             new_gm = gm
+        elif prepass_modified:
+            new_gm.graph.lint()
+            new_gm.recompile()
         _COMPILE_STATS["graphs_compiled"] += 1
         _COMPILE_STATS["fused_kernels"] += fused_k
         _COMPILE_STATS["nodes_fused"] += fused_n

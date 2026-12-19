@@ -4507,6 +4507,87 @@ at::Tensor& logits_bias_sample_finish_out_impl(const at::Tensor& gathered_raw,
   }
   return out;
 }
+
+at::Tensor rms_norm_impl(const at::Tensor& x, const at::Tensor& gamma,
+                         double eps, double weight_offset) {
+  at::Tensor out = at::empty(x.sizes(), x.options());
+  if (x.numel() == 0) return out;
+  rms_norm_out_impl(x, gamma, out, eps, weight_offset);
+  return out;
+}
+
+std::tuple<at::Tensor, at::Tensor> fused_add_rms_norm_impl(
+    const at::Tensor& x, const at::Tensor& residual, const at::Tensor& gamma,
+    double eps, double weight_offset) {
+  at::Tensor norm_out = at::empty(x.sizes(), x.options());
+  at::Tensor res_out = at::empty(x.sizes(), x.options());
+  if (x.numel() == 0) return {norm_out, res_out};
+  fused_add_rms_norm_out_impl(x, residual, gamma, res_out, norm_out, eps, weight_offset);
+  return {norm_out, res_out};
+}
+
+at::Tensor swiglu_impl(const at::Tensor& gate_up, double clamp_limit) {
+  TORCH_CHECK(gate_up.dim() >= 1 && (gate_up.size(-1) % 2) == 0,
+              "gaudi::swiglu: last dimension must be even");
+  auto out_sizes = gate_up.sizes().vec();
+  out_sizes.back() /= 2;
+  at::Tensor out = at::empty(out_sizes, gate_up.options());
+  if (out.numel() == 0) return out;
+  swiglu_out_impl(gate_up, out, clamp_limit);
+  return out;
+}
+
+at::Tensor gated_mul_add_impl(const at::Tensor& x, const at::Tensor& gate,
+                              const std::optional<at::Tensor>& residual_opt,
+                              bool sigmoid_gate, bool gate_is_row_scalar) {
+  at::Tensor out = at::empty(x.sizes(), x.options());
+  if (out.numel() == 0) return out;
+  gated_mul_add_out_impl(x, gate, out, residual_opt, sigmoid_gate, gate_is_row_scalar);
+  return out;
+}
+
+std::tuple<at::Tensor, at::Tensor> fp8_row_quant_impl(const at::Tensor& x, double fp8_max) {
+  TORCH_CHECK(x.dim() >= 2, "gaudi::fp8_row_quant: x must be >=2D");
+  at::Tensor out_fp8 = at::empty(x.sizes(), x.options().dtype(at::kFloat8_e4m3fn));
+  auto scale_sizes = x.sizes().slice(0, x.dim() - 1);
+  at::Tensor out_scale = at::empty(scale_sizes, x.options().dtype(at::kFloat));
+  if (x.numel() == 0) return {out_fp8, out_scale};
+  return fp8_row_quant_out_impl(x, out_fp8, out_scale, fp8_max);
+}
+
+at::Tensor fp8_linear_impl(const at::Tensor& x,
+                           const at::Tensor& w_fp8,
+                           const at::Tensor& w_scale,
+                           const std::optional<at::Tensor>& bias_opt,
+                           const std::optional<at::Tensor>& residual_opt,
+                           double fp8_max,
+                           const std::optional<at::Tensor>& input_scale) {
+  TORCH_CHECK(x.dim() >= 2 && w_fp8.dim() == 2, "gaudi::fp8_linear: expected >=2D x and 2D w_fp8");
+  auto out_sizes = x.sizes().vec();
+  out_sizes.back() = w_fp8.size(0);
+  at::Tensor out = at::empty(out_sizes, x.options().dtype(at::kBFloat16));
+  if (out.numel() == 0) return out;
+  fp8_linear_out_impl(x, w_fp8, w_scale, out, bias_opt, residual_opt, fp8_max, input_scale);
+  return out;
+}
+
+at::Tensor block_fp8_linear_impl(const at::Tensor& x,
+                                 const at::Tensor& w_fp8,
+                                 const at::Tensor& w_scale,
+                                 const std::optional<at::Tensor>& bias_opt,
+                                 const std::optional<at::Tensor>& residual_opt,
+                                 int64_t block_n,
+                                 int64_t block_k,
+                                 double fp8_max) {
+  TORCH_CHECK(x.dim() >= 2 && w_fp8.dim() == 2,
+              "gaudi::block_fp8_linear: expected >=2D x and 2D w_fp8");
+  auto out_sizes = x.sizes().vec();
+  out_sizes.back() = w_fp8.size(0);
+  at::Tensor out = at::empty(out_sizes, x.options().dtype(at::kBFloat16));
+  if (out.numel() == 0) return out;
+  block_fp8_linear_out_impl(x, w_fp8, w_scale, out, bias_opt, residual_opt, block_n, block_k, fp8_max);
+  return out;
+}
 #endif  // TORCH_GAUDIRT_WITH_DEVICE
 
 // -----------------------------------------------------------------------------
@@ -4830,6 +4911,48 @@ at::Tensor& logits_bias_sample_finish_out_meta(const at::Tensor&, at::Tensor& ou
                                                int64_t, int64_t, int64_t) {
   return out;
 }
+at::Tensor rms_norm_meta(const at::Tensor& x, const at::Tensor&, double, double) {
+  return at::empty_symint(x.sym_sizes(), x.options());
+}
+std::tuple<at::Tensor, at::Tensor> fused_add_rms_norm_meta(
+    const at::Tensor& x, const at::Tensor&, const at::Tensor&, double, double) {
+  return {at::empty_symint(x.sym_sizes(), x.options()),
+          at::empty_symint(x.sym_sizes(), x.options())};
+}
+at::Tensor swiglu_meta(const at::Tensor& gate_up, double) {
+  auto out_sizes = gate_up.sym_sizes().vec();
+  TORCH_CHECK(!out_sizes.empty(), "gaudi::swiglu: expected >=1D tensor");
+  out_sizes.back() = out_sizes.back() / 2;
+  return at::empty_symint(out_sizes, gate_up.options());
+}
+at::Tensor gated_mul_add_meta(const at::Tensor& x, const at::Tensor&,
+                              const std::optional<at::Tensor>&, bool, bool) {
+  return at::empty_symint(x.sym_sizes(), x.options());
+}
+std::tuple<at::Tensor, at::Tensor> fp8_row_quant_meta(const at::Tensor& x, double) {
+  TORCH_CHECK(x.dim() >= 2, "gaudi::fp8_row_quant: expected >=2D tensor");
+  at::Tensor out_fp8 = at::empty_symint(x.sym_sizes(), x.options().dtype(at::kFloat8_e4m3fn));
+  auto scale_sizes = x.sym_sizes().slice(0, x.dim() - 1);
+  at::Tensor out_scale = at::empty_symint(scale_sizes, x.options().dtype(at::kFloat));
+  return {out_fp8, out_scale};
+}
+at::Tensor fp8_linear_meta(const at::Tensor& x, const at::Tensor& w_fp8, const at::Tensor&,
+                           const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+                           double, const std::optional<at::Tensor>&) {
+  TORCH_CHECK(x.dim() >= 2 && w_fp8.dim() == 2, "gaudi::fp8_linear: expected >=2D x and 2D w_fp8");
+  auto out_sizes = x.sym_sizes().vec();
+  out_sizes.back() = w_fp8.sym_size(0);
+  return at::empty_symint(out_sizes, x.options().dtype(at::kBFloat16));
+}
+at::Tensor block_fp8_linear_meta(const at::Tensor& x, const at::Tensor& w_fp8, const at::Tensor&,
+                                 const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+                                 int64_t, int64_t, double) {
+  TORCH_CHECK(x.dim() >= 2 && w_fp8.dim() == 2,
+              "gaudi::block_fp8_linear: expected >=2D x and 2D w_fp8");
+  auto out_sizes = x.sym_sizes().vec();
+  out_sizes.back() = w_fp8.sym_size(0);
+  return at::empty_symint(out_sizes, x.options().dtype(at::kBFloat16));
+}
 
 }  // namespace
 
@@ -4837,8 +4960,10 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("gemm_out(Tensor a, Tensor b, Tensor(c!) out, bool trans_b=False, bool accumulate=False) -> Tensor(c!)");
   m.def("edma_copy_2d_(Tensor(d!) dst, Tensor src, int row_bytes, int rows, int dst_stride=0, int src_stride=0, int dst_byte_offset=0, int src_byte_offset=0) -> Tensor(d!)");
   m.def("rms_norm_out(Tensor x, Tensor gamma, Tensor(o!) out, float eps=1e-6, float weight_offset=0.0) -> Tensor(o!)");
+  m.def("rms_norm(Tensor x, Tensor gamma, float eps=1e-6, float weight_offset=0.0) -> Tensor");
   m.def("rms_norm_(Tensor(x!) x, Tensor gamma, float eps=1e-6, float weight_offset=0.0) -> Tensor(x!)");
   m.def("fused_add_rms_norm_out(Tensor x, Tensor residual, Tensor gamma, Tensor(r!) residual_out, Tensor(n!) norm_out, float eps=1e-6, float weight_offset=0.0) -> ()");
+  m.def("fused_add_rms_norm(Tensor x, Tensor residual, Tensor gamma, float eps=1e-6, float weight_offset=0.0) -> (Tensor, Tensor)");
   m.def("rms_norm_gated_out(Tensor x, Tensor gate, Tensor gamma, Tensor(o!) out, float eps=1e-6, bool sigmoid_gate=False, bool norm_before_gate=True) -> Tensor(o!)");
   m.def("rotary_pos_out(Tensor query, Tensor key, Tensor positions, Tensor cos_sin_cache, Tensor(qo!) query_out, Tensor(ko!) key_out, bool is_neox=True) -> ()");
   m.def("rotary_pos_(Tensor(q!) query, Tensor(k!) key, Tensor positions, Tensor cos_sin_cache, bool is_neox=True) -> ()");
@@ -4848,7 +4973,9 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("merge_attention_outputs_out(Tensor out_a, Tensor lse_a, Tensor out_b, Tensor lse_b, Tensor(o!) out) -> Tensor(o!)");
   m.def("weighted_relu_reduce_out(Tensor scores, Tensor weights, Tensor(o!) out) -> Tensor(o!)");
   m.def("swiglu_out(Tensor gate_up, Tensor(o!) out, float clamp_limit=0.0) -> Tensor(o!)");
+  m.def("swiglu(Tensor gate_up, float clamp_limit=0.0) -> Tensor");
   m.def("gated_mul_add_out(Tensor x, Tensor gate, Tensor(o!) out, Tensor? residual=None, bool sigmoid_gate=True, bool gate_is_row_scalar=False) -> Tensor(o!)");
+  m.def("gated_mul_add(Tensor x, Tensor gate, Tensor? residual=None, bool sigmoid_gate=True, bool gate_is_row_scalar=False) -> Tensor");
   m.def("causal_conv1d_prefill_out(Tensor x, Tensor weight, Tensor? bias, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor(s!) conv_state, Tensor(o!) out, bool apply_silu=True, int pad_slot_id=-1) -> Tensor(o!)");
   m.def("causal_conv1d_update_out(Tensor x, Tensor weight, Tensor? bias, Tensor state_indices, Tensor(s!) conv_state, Tensor(o!) out, bool apply_silu=True, int pad_slot_id=-1) -> Tensor(o!)");
   m.def("causal_conv1d_verify_out(Tensor x, Tensor weight, Tensor? bias, Tensor state_indices, Tensor conv_state, Tensor(i!) inter_conv, Tensor(o!) out, Tensor? parent_idx=None, bool apply_silu=True, int pad_slot_id=-1) -> Tensor(o!)");
@@ -4878,8 +5005,11 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("verify_tree_greedy_out(Tensor candidates, Tensor retrieve_index, Tensor retrieve_next_token, Tensor retrieve_next_sib, Tensor target_predict, Tensor(a!) out_predicts, Tensor(b!) out_accept_index, Tensor(c!) out_accept_num) -> ()");
   m.def("verify_tree_sample_out(Tensor candidates, Tensor retrieve_index, Tensor retrieve_next_token, Tensor retrieve_next_sib, Tensor uniform_samples, Tensor final_uniform, Tensor target_probs, Tensor? draft_probs, float threshold_single, float threshold_acc, bool use_rejection, Tensor(a!) out_predicts, Tensor(b!) out_accept_index, Tensor(c!) out_accept_num) -> ()");
   m.def("fp8_row_quant_out(Tensor x, Tensor(f!) out_fp8, Tensor(s!) out_scale, float fp8_max=240.0) -> (Tensor, Tensor)");
+  m.def("fp8_row_quant(Tensor x, float fp8_max=240.0) -> (Tensor, Tensor)");
   m.def("fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, float fp8_max=240.0, Tensor? input_scale=None) -> Tensor(o!)");
+  m.def("fp8_linear(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor? bias=None, Tensor? residual=None, float fp8_max=240.0, Tensor? input_scale=None) -> Tensor");
   m.def("block_fp8_linear_out(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor(o!) out, Tensor? bias=None, Tensor? residual=None, int block_n=128, int block_k=128, float fp8_max=240.0) -> Tensor(o!)");
+  m.def("block_fp8_linear(Tensor x, Tensor w_fp8, Tensor w_scale, Tensor? bias=None, Tensor? residual=None, int block_n=128, int block_k=128, float fp8_max=240.0) -> Tensor");
   m.def("stream_mix_combine_out(Tensor x, Tensor weights, Tensor(o!) out) -> Tensor(o!)");
   m.def("stream_mix_post_out(Tensor y, Tensor residual, Tensor post_weights, Tensor comb_matrix, Tensor(o!) out) -> Tensor(o!)");
   m.def("stream_mix_sinkhorn_out(Tensor mixes, Tensor scale, Tensor base, Tensor(p!) out_pre, Tensor(q!) out_post, Tensor(c!) out_comb, int sinkhorn_iters=20, float eps=1e-6) -> (Tensor, Tensor, Tensor)");
@@ -4907,8 +5037,10 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("gemm_out", TORCH_FN(gemm_out_impl));
   m.impl("edma_copy_2d_", TORCH_FN(edma_copy_2d_impl));
   m.impl("rms_norm_out", TORCH_FN(rms_norm_out_impl));
+  m.impl("rms_norm", TORCH_FN(rms_norm_impl));
   m.impl("rms_norm_", TORCH_FN(rms_norm_inplace_impl));
   m.impl("fused_add_rms_norm_out", TORCH_FN(fused_add_rms_norm_out_impl));
+  m.impl("fused_add_rms_norm", TORCH_FN(fused_add_rms_norm_impl));
   m.impl("rms_norm_gated_out", TORCH_FN(rms_norm_gated_out_impl));
   m.impl("rotary_pos_out", TORCH_FN(rotary_pos_out_impl));
   m.impl("rotary_pos_", TORCH_FN(rotary_pos_inplace_impl));
@@ -4918,7 +5050,9 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("merge_attention_outputs_out", TORCH_FN(merge_attention_outputs_out_impl));
   m.impl("weighted_relu_reduce_out", TORCH_FN(weighted_relu_reduce_out_impl));
   m.impl("swiglu_out", TORCH_FN(swiglu_out_impl));
+  m.impl("swiglu", TORCH_FN(swiglu_impl));
   m.impl("gated_mul_add_out", TORCH_FN(gated_mul_add_out_impl));
+  m.impl("gated_mul_add", TORCH_FN(gated_mul_add_impl));
   m.impl("causal_conv1d_prefill_out", TORCH_FN(causal_conv1d_prefill_out_impl));
   m.impl("causal_conv1d_update_out", TORCH_FN(causal_conv1d_update_out_impl));
   m.impl("causal_conv1d_verify_out", TORCH_FN(causal_conv1d_verify_out_impl));
@@ -4948,8 +5082,11 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("verify_tree_greedy_out", TORCH_FN(verify_tree_greedy_out_impl));
   m.impl("verify_tree_sample_out", TORCH_FN(verify_tree_sample_out_impl));
   m.impl("fp8_row_quant_out", TORCH_FN(fp8_row_quant_out_impl));
+  m.impl("fp8_row_quant", TORCH_FN(fp8_row_quant_impl));
   m.impl("fp8_linear_out", TORCH_FN(fp8_linear_out_impl));
+  m.impl("fp8_linear", TORCH_FN(fp8_linear_impl));
   m.impl("block_fp8_linear_out", TORCH_FN(block_fp8_linear_out_impl));
+  m.impl("block_fp8_linear", TORCH_FN(block_fp8_linear_impl));
   m.impl("stream_mix_combine_out", TORCH_FN(stream_mix_combine_out_impl));
   m.impl("stream_mix_post_out", TORCH_FN(stream_mix_post_out_impl));
   m.impl("stream_mix_sinkhorn_out", TORCH_FN(stream_mix_sinkhorn_out_impl));
@@ -4977,8 +5114,10 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("gemm_out", TORCH_FN(gemm_out_meta));
   m.impl("edma_copy_2d_", TORCH_FN(edma_copy_2d_meta));
   m.impl("rms_norm_out", TORCH_FN(rms_norm_out_meta));
+  m.impl("rms_norm", TORCH_FN(rms_norm_meta));
   m.impl("rms_norm_", TORCH_FN(rms_norm_inplace_meta));
   m.impl("fused_add_rms_norm_out", TORCH_FN(fused_add_rms_norm_out_meta));
+  m.impl("fused_add_rms_norm", TORCH_FN(fused_add_rms_norm_meta));
   m.impl("rms_norm_gated_out", TORCH_FN(rms_norm_gated_out_meta));
   m.impl("rotary_pos_out", TORCH_FN(rotary_pos_out_meta));
   m.impl("rotary_pos_", TORCH_FN(rotary_pos_inplace_meta));
@@ -4988,7 +5127,9 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("merge_attention_outputs_out", TORCH_FN(merge_attention_outputs_out_meta));
   m.impl("weighted_relu_reduce_out", TORCH_FN(weighted_relu_reduce_out_meta));
   m.impl("swiglu_out", TORCH_FN(swiglu_out_meta));
+  m.impl("swiglu", TORCH_FN(swiglu_meta));
   m.impl("gated_mul_add_out", TORCH_FN(gated_mul_add_out_meta));
+  m.impl("gated_mul_add", TORCH_FN(gated_mul_add_meta));
   m.impl("causal_conv1d_prefill_out", TORCH_FN(causal_conv1d_prefill_out_meta));
   m.impl("causal_conv1d_update_out", TORCH_FN(causal_conv1d_update_out_meta));
   m.impl("causal_conv1d_verify_out", TORCH_FN(causal_conv1d_verify_out_meta));
@@ -5018,8 +5159,11 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("verify_tree_greedy_out", TORCH_FN(verify_tree_greedy_out_meta));
   m.impl("verify_tree_sample_out", TORCH_FN(verify_tree_sample_out_meta));
   m.impl("fp8_row_quant_out", TORCH_FN(fp8_row_quant_out_meta));
+  m.impl("fp8_row_quant", TORCH_FN(fp8_row_quant_meta));
   m.impl("fp8_linear_out", TORCH_FN(fp8_linear_out_meta));
+  m.impl("fp8_linear", TORCH_FN(fp8_linear_meta));
   m.impl("block_fp8_linear_out", TORCH_FN(block_fp8_linear_out_meta));
+  m.impl("block_fp8_linear", TORCH_FN(block_fp8_linear_meta));
   m.impl("stream_mix_combine_out", TORCH_FN(stream_mix_combine_out_meta));
   m.impl("stream_mix_post_out", TORCH_FN(stream_mix_post_out_meta));
   m.impl("stream_mix_sinkhorn_out", TORCH_FN(stream_mix_sinkhorn_out_meta));
