@@ -1348,8 +1348,7 @@ at::Tensor& moe_routed_experts_out_impl(
   grt_moe_config_t exec_mcfg = mcfg;
   grt_moe_plan_info_t exec_plan = plan;
   bool use_valid_tokens_srf = false;
-  if (is_eager_hybrid && plan.mme_zero_overflow != 0u && plan.local_experts <= 512u &&
-      (mcfg.quant_mode == GRT_MOE_QUANT_MXFP4 || mcfg.quant_mode == GRT_MOE_QUANT_BLOCKFP8_128)) {
+  if (is_eager_hybrid && plan.supports_valid_tokens != 0u) {
     uint32_t cap_t = 64u;
     while (cap_t < mcfg.num_tokens && cap_t <= (1u << 29)) cap_t <<= 1;
     if (cap_t >= mcfg.num_tokens && cap_t <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
@@ -1367,8 +1366,7 @@ at::Tensor& moe_routed_experts_out_impl(
               : 0u;
       grt_moe_plan_info_t cand_plan{};
       if (grt_moe_plan_compute_v2(&cand_cfg, cand_mlp, aligned_rem, &cand_plan) == GRT_OK &&
-          cand_plan.resolved_mode == GRT_MOE_EXEC_HYBRID_MME &&
-          cand_plan.mme_zero_overflow != 0u &&
+          cand_plan.supports_valid_tokens != 0u &&
           cand_plan.fits_in_sram == plan.fits_in_sram &&
           cand_plan.uses_split_sram == plan.uses_split_sram &&
           (ws_nb == 0u || cand_plan.fits_in_sram != 0u || ws_nb >= cand_plan.workspace_bytes)) {
