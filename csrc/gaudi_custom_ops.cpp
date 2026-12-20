@@ -4200,6 +4200,197 @@ at::Tensor& gather_strided_2d_out_impl(const at::Tensor& table,
   return out;
 }
 
+std::tuple<at::Tensor, at::Tensor> paged_block_expand_2d_out_impl(
+    const at::Tensor& table,
+    const std::optional<at::Tensor>& row_ids_opt,
+    const at::Tensor& blocks,
+    const at::Tensor& row_lens,
+    at::Tensor& out_slots,
+    at::Tensor& out_cols,
+    const std::optional<at::Tensor>& out_cand_lens_opt,
+    int64_t max_cols,
+    int64_t block_size,
+    int64_t col_stride,
+    int64_t val_shift,
+    int64_t page_size,
+    int64_t invalid_col_val) {
+  const int dev = require_gaudi_device(table, "gaudi::paged_block_expand_2d_out table");
+  require_gaudi_device(blocks, "gaudi::paged_block_expand_2d_out blocks", dev);
+  require_gaudi_device(row_lens, "gaudi::paged_block_expand_2d_out row_lens", dev);
+  require_gaudi_device(out_slots, "gaudi::paged_block_expand_2d_out out_slots", dev);
+  require_gaudi_device(out_cols, "gaudi::paged_block_expand_2d_out out_cols", dev);
+  TORCH_CHECK((table.dim() == 1 || table.dim() == 2) &&
+                  table.scalar_type() == at::kInt && table.is_contiguous(),
+              "gaudi::paged_block_expand_2d_out: table must be contiguous 1D or 2D int32");
+  TORCH_CHECK(blocks.dim() == 2 && blocks.scalar_type() == at::kInt && blocks.is_contiguous(),
+              "gaudi::paged_block_expand_2d_out: blocks must be contiguous 2D int32");
+  TORCH_CHECK(row_lens.dim() == 1 && row_lens.scalar_type() == at::kInt && row_lens.is_contiguous(),
+              "gaudi::paged_block_expand_2d_out: row_lens must be contiguous 1D int32");
+  TORCH_CHECK(out_slots.dim() == 2 && out_slots.scalar_type() == at::kInt && out_slots.is_contiguous(),
+              "gaudi::paged_block_expand_2d_out: out_slots must be contiguous 2D int32");
+  TORCH_CHECK(out_cols.dim() == 2 && out_cols.scalar_type() == at::kInt && out_cols.is_contiguous(),
+              "gaudi::paged_block_expand_2d_out: out_cols must be contiguous 2D int32");
+
+  const int64_t batch = blocks.size(0);
+  const int64_t k_blocks = blocks.size(1);
+  TORCH_CHECK(block_size >= 1 && block_size <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::paged_block_expand_2d_out: block_size must be >= 1");
+  TORCH_CHECK(col_stride >= 1 && col_stride <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::paged_block_expand_2d_out: col_stride must be >= 1");
+  TORCH_CHECK(val_shift >= 0 && val_shift < 31,
+              "gaudi::paged_block_expand_2d_out: val_shift must be in [0, 30]");
+  TORCH_CHECK(page_size >= 0 && page_size <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::paged_block_expand_2d_out: page_size out of range");
+  TORCH_CHECK(max_cols >= 0 && max_cols <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::paged_block_expand_2d_out: max_cols out of range");
+  TORCH_CHECK(invalid_col_val >= static_cast<int64_t>(std::numeric_limits<int32_t>::min()) &&
+                  invalid_col_val <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::paged_block_expand_2d_out: invalid_col_val out of int32 range");
+  const int64_t out_width = k_blocks * block_size;
+  TORCH_CHECK(row_lens.size(0) == batch &&
+                  out_slots.size(0) == batch && out_slots.size(1) == out_width &&
+                  out_cols.size(0) == batch && out_cols.size(1) == out_width,
+              "gaudi::paged_block_expand_2d_out: shape mismatch");
+  if (batch == 0 || k_blocks == 0) return {out_slots, out_cols};
+
+  const int64_t num_table_rows = (table.dim() == 2) ? table.size(0) : 1;
+  const int64_t table_cols = (table.dim() == 2) ? table.size(1) : table.size(0);
+  const bool has_row_ids = row_ids_opt.has_value() && row_ids_opt->defined();
+  if (has_row_ids) {
+    const at::Tensor& rid = *row_ids_opt;
+    require_gaudi_device(rid, "gaudi::paged_block_expand_2d_out row_ids", dev);
+    TORCH_CHECK(rid.dim() == 1 && rid.size(0) == batch &&
+                    rid.scalar_type() == at::kInt && rid.is_contiguous(),
+                "gaudi::paged_block_expand_2d_out: row_ids must be contiguous 1D int32 [batch]");
+  }
+  const bool has_cand_lens = out_cand_lens_opt.has_value() && out_cand_lens_opt->defined();
+  if (has_cand_lens) {
+    const at::Tensor& cl = *out_cand_lens_opt;
+    require_gaudi_device(cl, "gaudi::paged_block_expand_2d_out out_cand_lens", dev);
+    TORCH_CHECK(cl.dim() == 1 && cl.size(0) == batch &&
+                    cl.scalar_type() == at::kInt && cl.is_contiguous(),
+                "gaudi::paged_block_expand_2d_out: out_cand_lens must be contiguous 1D int32 [batch]");
+  }
+
+  ScopedContext ctx(dev);
+  const grt_addr_t ta = resolve_tensor_addr(dev, table);
+  const grt_addr_t ba = resolve_tensor_addr(dev, blocks);
+  const grt_addr_t rla = resolve_tensor_addr(dev, row_lens);
+  const grt_addr_t osa = resolve_tensor_addr(dev, out_slots);
+  const grt_addr_t oca = resolve_tensor_addr(dev, out_cols);
+  grt_addr_t rida = kNullGrtAddr;
+  grt_addr_t ocla = kNullGrtAddr;
+  std::vector<TensorSpan> reads = {
+      {ta, tensor_nbytes(table)},
+      {ba, tensor_nbytes(blocks)},
+      {rla, tensor_nbytes(row_lens)},
+  };
+  if (has_row_ids) {
+    rida = resolve_tensor_addr(dev, *row_ids_opt);
+    reads.push_back({rida, tensor_nbytes(*row_ids_opt)});
+  }
+  std::vector<TensorSpan> writes = {
+      {osa, tensor_nbytes(out_slots)},
+      {oca, tensor_nbytes(out_cols)},
+  };
+  if (has_cand_lens) {
+    ocla = resolve_tensor_addr(dev, *out_cand_lens_opt);
+    writes.push_back({ocla, tensor_nbytes(*out_cand_lens_opt)});
+  }
+  const int64_t eff_max_cols = (max_cols > 0) ? max_cols : (table_cols / col_stride);
+  {
+    PreparedOpScope prep_op(ctx, reads, writes);
+    check_grt(grt_op_paged_block_expand_2d(
+                  ctx, ta, rida, ba, rla, osa, oca, ocla,
+                  static_cast<uint32_t>(batch), static_cast<uint32_t>(k_blocks),
+                  static_cast<uint32_t>(block_size), static_cast<uint32_t>(eff_max_cols),
+                  static_cast<uint32_t>(num_table_rows), static_cast<uint32_t>(table_cols),
+                  static_cast<uint32_t>(col_stride), static_cast<uint32_t>(val_shift),
+                  static_cast<uint32_t>(page_size), static_cast<int32_t>(invalid_col_val)),
+              "grt_op_paged_block_expand_2d");
+    prep_op.commit();
+  }
+  return {out_slots, out_cols};
+}
+
+at::Tensor& gather_sort_pairs_i32_out_impl(
+    const at::Tensor& keys,
+    const at::Tensor& vals,
+    const std::optional<at::Tensor>& picks_opt,
+    at::Tensor& out_vals,
+    const std::optional<at::Tensor>& out_keys_opt,
+    int64_t invalid_key) {
+  const int dev = require_gaudi_device(keys, "gaudi::gather_sort_pairs_i32_out keys");
+  require_gaudi_device(vals, "gaudi::gather_sort_pairs_i32_out vals", dev);
+  require_gaudi_device(out_vals, "gaudi::gather_sort_pairs_i32_out out_vals", dev);
+  TORCH_CHECK(keys.dim() == 2 && keys.scalar_type() == at::kInt && keys.is_contiguous(),
+              "gaudi::gather_sort_pairs_i32_out: keys must be contiguous 2D int32");
+  TORCH_CHECK(vals.dim() == 2 && vals.scalar_type() == at::kInt && vals.is_contiguous(),
+              "gaudi::gather_sort_pairs_i32_out: vals must be contiguous 2D int32");
+  TORCH_CHECK(out_vals.dim() == 2 && out_vals.scalar_type() == at::kInt && out_vals.is_contiguous(),
+              "gaudi::gather_sort_pairs_i32_out: out_vals must be contiguous 2D int32");
+  const int64_t batch = keys.size(0);
+  const int64_t in_width = keys.size(1);
+  const int64_t k = out_vals.size(1);
+  TORCH_CHECK(vals.size(0) == batch && vals.size(1) == in_width && out_vals.size(0) == batch,
+              "gaudi::gather_sort_pairs_i32_out: shape mismatch across keys/vals/out_vals");
+  TORCH_CHECK(invalid_key >= static_cast<int64_t>(std::numeric_limits<int32_t>::min()) &&
+                  invalid_key <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+              "gaudi::gather_sort_pairs_i32_out: invalid_key out of int32 range");
+  if (batch == 0 || k == 0) return out_vals;
+  TORCH_CHECK(k >= 1 && k <= 2048, "gaudi::gather_sort_pairs_i32_out: k must be in [1, 2048]");
+  TORCH_CHECK(in_width > 0, "gaudi::gather_sort_pairs_i32_out: in_width must be > 0");
+
+  const bool has_picks = picks_opt.has_value() && picks_opt->defined();
+  if (has_picks) {
+    const at::Tensor& p = *picks_opt;
+    require_gaudi_device(p, "gaudi::gather_sort_pairs_i32_out picks", dev);
+    TORCH_CHECK(p.dim() == 2 && p.size(0) == batch && p.size(1) == k &&
+                    p.scalar_type() == at::kInt && p.is_contiguous(),
+                "gaudi::gather_sort_pairs_i32_out: picks must be contiguous 2D int32 [batch, k]");
+  }
+  const bool emit_keys = out_keys_opt.has_value() && out_keys_opt->defined();
+  if (emit_keys) {
+    const at::Tensor& ok = *out_keys_opt;
+    require_gaudi_device(ok, "gaudi::gather_sort_pairs_i32_out out_keys", dev);
+    TORCH_CHECK(ok.dim() == 2 && ok.size(0) == batch && ok.size(1) == k &&
+                    ok.scalar_type() == at::kInt && ok.is_contiguous(),
+                "gaudi::gather_sort_pairs_i32_out: out_keys must be contiguous 2D int32 [batch, k]");
+  }
+
+  ScopedContext ctx(dev);
+  const grt_addr_t ka = resolve_tensor_addr(dev, keys);
+  const grt_addr_t va = resolve_tensor_addr(dev, vals);
+  const grt_addr_t ova = resolve_tensor_addr(dev, out_vals);
+  grt_addr_t pa = kNullGrtAddr;
+  grt_addr_t oka = kNullGrtAddr;
+  std::vector<TensorSpan> reads = {
+      {ka, tensor_nbytes(keys)},
+      {va, tensor_nbytes(vals)},
+  };
+  if (has_picks) {
+    pa = resolve_tensor_addr(dev, *picks_opt);
+    reads.push_back({pa, tensor_nbytes(*picks_opt)});
+  }
+  std::vector<TensorSpan> writes = {{ova, tensor_nbytes(out_vals)}};
+  if (emit_keys) {
+    oka = resolve_tensor_addr(dev, *out_keys_opt);
+    writes.push_back({oka, tensor_nbytes(*out_keys_opt)});
+  }
+  size_t sram_bytes = 0u;
+  {
+    PreparedOpScope prep_op(ctx, reads, writes);
+    check_grt(grt_op_gather_sort_pairs_i32(
+                  ctx, ka, va, pa, ova, oka,
+                  static_cast<uint32_t>(batch), static_cast<uint32_t>(in_width),
+                  static_cast<uint32_t>(k), static_cast<int32_t>(invalid_key),
+                  &sram_bytes),
+              "grt_op_gather_sort_pairs_i32");
+    prep_op.commit(sram_bytes);
+  }
+  return out_vals;
+}
+
 std::tuple<at::Tensor, at::Tensor> row_topk_dynamic_out_impl(
     const at::Tensor& input,
     const at::Tensor& row_lens,
@@ -4951,6 +5142,17 @@ at::Tensor& gather_strided_2d_out_meta(const at::Tensor&, const at::Tensor&, con
                                        int64_t, int64_t) {
   return out;
 }
+std::tuple<at::Tensor, at::Tensor> paged_block_expand_2d_out_meta(
+    const at::Tensor&, const std::optional<at::Tensor>&, const at::Tensor&, const at::Tensor&,
+    at::Tensor& out_slots, at::Tensor& out_cols, const std::optional<at::Tensor>&,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {
+  return {out_slots, out_cols};
+}
+at::Tensor& gather_sort_pairs_i32_out_meta(
+    const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
+    at::Tensor& out_vals, const std::optional<at::Tensor>&, int64_t) {
+  return out_vals;
+}
 std::tuple<at::Tensor, at::Tensor> row_topk_dynamic_out_meta(
     const at::Tensor&, const at::Tensor&, at::Tensor& out_values, at::Tensor& out_indices, bool) {
   return {out_values, out_indices};
@@ -5090,6 +5292,8 @@ TORCH_LIBRARY(gaudi, m) {
   m.def("scan_last_dim_out(Tensor input, int op, bool exclusive, Tensor(a!) out) -> Tensor(a!)");
   m.def("reduce_axis_out(Tensor input, int dim, int op, Tensor(a!) out) -> Tensor(a!)");
   m.def("gather_strided_2d_out(Tensor table, Tensor row_ids, Tensor col_ids, Tensor(o!) out, Tensor? row_lens=None, int col_stride=1, int val_shift=0) -> Tensor(o!)");
+  m.def("paged_block_expand_2d_out(Tensor table, Tensor? row_ids, Tensor blocks, Tensor row_lens, Tensor(s!) out_slots, Tensor(c!) out_cols, Tensor(l!)? out_cand_lens=None, int max_cols=0, int block_size=8, int col_stride=1, int val_shift=0, int page_size=0, int invalid_col_val=-1) -> (Tensor, Tensor)");
+  m.def("gather_sort_pairs_i32_out(Tensor keys, Tensor vals, Tensor? picks, Tensor(v!) out_vals, Tensor(k!)? out_keys=None, int invalid_key=2147483647) -> Tensor(v!)");
   m.def("row_topk_dynamic_out(Tensor input, Tensor row_lens, Tensor(v!) out_values, Tensor(i!) out_indices, bool sorted=False) -> (Tensor, Tensor)");
   m.def("paged_weighted_score_topk_out(Tensor q, Tensor weights, Tensor k_pool, Tensor slot_table, Tensor(v!)? out_topk_vals, Tensor(i!) out_topk_idx, Tensor? req_rows=None, Tensor? row_lens=None, Tensor(b!)? out_block_max=None, int max_cols=0, int slot_stride=1, int slot_shift=0, int block_size=0, str kv_format='bf16', Tensor? k_scale_pool=None) -> (Tensor?, Tensor)");
   m.def("fp4_fake_quant_out(Tensor src, Tensor(o!) out, int scale_mode=0) -> Tensor(o!)");
@@ -5167,6 +5371,8 @@ TORCH_LIBRARY_IMPL(gaudi, PrivateUse1, m) {
   m.impl("scan_last_dim_out", TORCH_FN(scan_last_dim_out_impl));
   m.impl("reduce_axis_out", TORCH_FN(reduce_axis_out_impl));
   m.impl("gather_strided_2d_out", TORCH_FN(gather_strided_2d_out_impl));
+  m.impl("paged_block_expand_2d_out", TORCH_FN(paged_block_expand_2d_out_impl));
+  m.impl("gather_sort_pairs_i32_out", TORCH_FN(gather_sort_pairs_i32_out_impl));
   m.impl("row_topk_dynamic_out", TORCH_FN(row_topk_dynamic_out_impl));
   m.impl("paged_weighted_score_topk_out", TORCH_FN(paged_weighted_score_topk_out_impl));
   m.impl("fp4_fake_quant_out", TORCH_FN(fp4_fake_quant_out_impl));
@@ -5244,6 +5450,8 @@ TORCH_LIBRARY_IMPL(gaudi, Meta, m) {
   m.impl("scan_last_dim_out", TORCH_FN(scan_last_dim_out_meta));
   m.impl("reduce_axis_out", TORCH_FN(reduce_axis_out_meta));
   m.impl("gather_strided_2d_out", TORCH_FN(gather_strided_2d_out_meta));
+  m.impl("paged_block_expand_2d_out", TORCH_FN(paged_block_expand_2d_out_meta));
+  m.impl("gather_sort_pairs_i32_out", TORCH_FN(gather_sort_pairs_i32_out_meta));
   m.impl("row_topk_dynamic_out", TORCH_FN(row_topk_dynamic_out_meta));
   m.impl("paged_weighted_score_topk_out", TORCH_FN(paged_weighted_score_topk_out_meta));
   m.impl("fp4_fake_quant_out", TORCH_FN(fp4_fake_quant_out_meta));
