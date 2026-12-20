@@ -1167,13 +1167,14 @@ struct MoeEagerPlanKeyHash {
 struct MoeEagerPlanEntry {
   grt_graph_t* graph = nullptr;
   std::vector<grt_addr_t> addr_params;
+  grt_patch_slot_t valid_tokens_srf{0ull, 0u, 0u};
   ~MoeEagerPlanEntry() noexcept {
     if (graph) grt_graph_destroy(graph);
   }
 };
 
 struct DeviceMoePlanCache {
-  static constexpr size_t kMaxEntries = 16u;
+  static constexpr size_t kMaxEntries = 32u;
   std::mutex mu;
   std::list<std::pair<MoeEagerPlanKey, std::shared_ptr<MoeEagerPlanEntry>>> lru;
   std::unordered_map<
@@ -1334,28 +1335,70 @@ at::Tensor& moe_routed_experts_out_impl(
 
   at::Tensor auto_ws;
   grt_addr_t wsa = opt_addr(hbm_workspace_opt, "moe_routed_experts hbm_workspace", ws_nb);
-  if (!plan.fits_in_sram) {
+
+  const bool is_eager_hybrid =
+      (grt_context_is_capturing(ctx) == 0 && grt_context_is_eager_batching(ctx) == 0 &&
+       plan.resolved_mode == GRT_MOE_EXEC_HYBRID_MME &&
+       dev >= 0 && dev < kMaxGaudiDevices);
+
+  // Power-of-two token-capacity bucketing for zero-overflow FP8/MXFP4 HybridMme Eager Prefills:
+  // caches ONE compiled GraphExec per geometric bucket (cap_T = next_pow2(T)) and hot-patches
+  // actual `valid_tokens = T` via SrfArg in ~20 ns, eliminating ~110 ms/shape host recompilation
+  // stalls on every unique prompt length with zero input/output padding copies.
+  grt_moe_config_t exec_mcfg = mcfg;
+  grt_moe_plan_info_t exec_plan = plan;
+  bool use_valid_tokens_srf = false;
+  if (is_eager_hybrid && plan.mme_zero_overflow != 0u && plan.local_experts <= 512u &&
+      (mcfg.quant_mode == GRT_MOE_QUANT_MXFP4 || mcfg.quant_mode == GRT_MOE_QUANT_BLOCKFP8_128)) {
+    uint32_t cap_t = 64u;
+    while (cap_t < mcfg.num_tokens && cap_t <= (1u << 29)) cap_t <<= 1;
+    if (cap_t >= mcfg.num_tokens && cap_t <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+      grt_moe_config_t cand_cfg = mcfg;
+      cand_cfg.num_tokens = cap_t;
+      const uint32_t cand_mlp =
+          (eff_max_local_pairs > 0u)
+              ? std::min<uint32_t>(cap_t * mcfg.top_k,
+                                   static_cast<uint32_t>(
+                                       std::min<uint64_t>(
+                                           std::numeric_limits<uint32_t>::max(),
+                                           (static_cast<uint64_t>(eff_max_local_pairs) * cap_t +
+                                            mcfg.num_tokens - 1u) /
+                                               mcfg.num_tokens)))
+              : 0u;
+      grt_moe_plan_info_t cand_plan{};
+      if (grt_moe_plan_compute_v2(&cand_cfg, cand_mlp, aligned_rem, &cand_plan) == GRT_OK &&
+          cand_plan.resolved_mode == GRT_MOE_EXEC_HYBRID_MME &&
+          cand_plan.mme_zero_overflow != 0u &&
+          cand_plan.fits_in_sram == plan.fits_in_sram &&
+          cand_plan.uses_split_sram == plan.uses_split_sram &&
+          (ws_nb == 0u || cand_plan.fits_in_sram != 0u || ws_nb >= cand_plan.workspace_bytes)) {
+        exec_mcfg = cand_cfg;
+        exec_plan = cand_plan;
+        use_valid_tokens_srf = true;
+      }
+    }
+  }
+
+  if (!exec_plan.fits_in_sram) {
     if (ws_nb == 0u) {
-      auto_ws = at::empty({static_cast<int64_t>(plan.workspace_bytes)},
+      auto_ws = at::empty({static_cast<int64_t>(exec_plan.workspace_bytes)},
                           x.options().dtype(at::kByte));
       ws_nb = tensor_nbytes(auto_ws);
       wsa = resolve_tensor_addr(dev, auto_ws);
     } else {
-      TORCH_CHECK(ws_nb >= plan.workspace_bytes,
+      TORCH_CHECK(ws_nb >= exec_plan.workspace_bytes,
                   "gaudi::moe_routed_experts_out: hbm_workspace too small (have ", ws_nb,
-                  " bytes, need >= ", plan.workspace_bytes, " bytes)");
+                  " bytes, need >= ", exec_plan.workspace_bytes, " bytes)");
     }
   }
 
-  if (grt_context_is_capturing(ctx) == 0 && grt_context_is_eager_batching(ctx) == 0 &&
-      plan.resolved_mode == GRT_MOE_EXEC_HYBRID_MME &&
-      dev >= 0 && dev < kMaxGaudiDevices) {
-    const bool has_scales = (mcfg.quant_mode == GRT_MOE_QUANT_BLOCKFP8_128 ||
-                             mcfg.quant_mode == GRT_MOE_QUANT_MXFP4);
+  if (is_eager_hybrid) {
+    const bool has_scales = (exec_mcfg.quant_mode == GRT_MOE_QUANT_BLOCKFP8_128 ||
+                             exec_mcfg.quant_mode == GRT_MOE_QUANT_MXFP4);
     const bool x_is_out = (xa.addr == oa.addr);
-    const bool has_hbm_ws = (plan.fits_in_sram == 0u);
+    const bool has_hbm_ws = (exec_plan.fits_in_sram == 0u);
     const uint64_t sram_hot_addr =
-        (plan.fits_in_sram != 0u || plan.uses_split_sram != 0u)
+        (exec_plan.fits_in_sram != 0u || exec_plan.uses_split_sram != 0u)
             ? (grt_context_sram_base_addr(ctx) + aligned_used) : 0ull;
 
     std::vector<uint64_t> addrs;
@@ -1382,28 +1425,29 @@ at::Tensor& moe_routed_experts_out_impl(
     }
 
     MoeEagerPlanKey key{};
-    key.num_tokens = mcfg.num_tokens;
-    key.hidden_dim = mcfg.hidden_dim;
-    key.inter_dim = mcfg.inter_dim;
-    key.top_k = mcfg.top_k;
-    key.num_experts = mcfg.num_experts;
-    key.local_begin = mcfg.local_begin;
-    key.local_experts = plan.local_experts;
-    key.mme_cap = plan.mme_cap;
-    key.mme_num_tiles = plan.mme_num_tiles;
-    key.mme_chunk_experts = plan.mme_chunk_experts;
-    key.mme_deq_w13_grp = plan.mme_deq_w13_grp;
-    key.mme_deq_w2_grp = plan.mme_deq_w2_grp;
-    key.max_local_pairs = plan.mme_zero_overflow ? 0u : eff_max_local_pairs;
-    std::memcpy(&key.clamp_bits, &mcfg.clamp_limit, sizeof(key.clamp_bits));
-    key.quant_mode = static_cast<uint8_t>(mcfg.quant_mode);
-    key.act_mode = static_cast<uint8_t>(mcfg.act_mode);
-    key.out_dtype = static_cast<uint8_t>(mcfg.out_dtype);
-    key.flags = static_cast<uint8_t>((plan.mme_zero_overflow != 0u ? 1u : 0u) |
-                                     (plan.fits_in_sram != 0u ? 2u : 0u) |
-                                     (plan.uses_split_sram != 0u ? 4u : 0u) |
+    key.num_tokens = exec_mcfg.num_tokens;
+    key.hidden_dim = exec_mcfg.hidden_dim;
+    key.inter_dim = exec_mcfg.inter_dim;
+    key.top_k = exec_mcfg.top_k;
+    key.num_experts = exec_mcfg.num_experts;
+    key.local_begin = exec_mcfg.local_begin;
+    key.local_experts = exec_plan.local_experts;
+    key.mme_cap = exec_plan.mme_cap;
+    key.mme_num_tiles = exec_plan.mme_num_tiles;
+    key.mme_chunk_experts = exec_plan.mme_chunk_experts;
+    key.mme_deq_w13_grp = exec_plan.mme_deq_w13_grp;
+    key.mme_deq_w2_grp = exec_plan.mme_deq_w2_grp;
+    key.max_local_pairs = exec_plan.mme_zero_overflow ? 0u : eff_max_local_pairs;
+    std::memcpy(&key.clamp_bits, &exec_mcfg.clamp_limit, sizeof(key.clamp_bits));
+    key.quant_mode = static_cast<uint8_t>(exec_mcfg.quant_mode);
+    key.act_mode = static_cast<uint8_t>(exec_mcfg.act_mode);
+    key.out_dtype = static_cast<uint8_t>(exec_mcfg.out_dtype);
+    key.flags = static_cast<uint8_t>((exec_plan.mme_zero_overflow != 0u ? 1u : 0u) |
+                                     (exec_plan.fits_in_sram != 0u ? 2u : 0u) |
+                                     (exec_plan.uses_split_sram != 0u ? 4u : 0u) |
                                      (x_is_out ? 8u : 0u) |
-                                     (has_scales ? 16u : 0u));
+                                     (has_scales ? 16u : 0u) |
+                                     (use_valid_tokens_srf ? 32u : 0u));
     key.align128_mask = align128_mask;
     key.sram_hot_addr = sram_hot_addr;
 
@@ -1428,17 +1472,36 @@ at::Tensor& moe_routed_experts_out_impl(
         }
         prefs.push_back(ref);
       }
-      check_grt(grt_op_moe_routed_experts_v2(
-                    ctx, &mcfg, eff_max_local_pairs,
+      grt_patch_slot_t vt_slot{0ull, 0u, 0u};
+      if (use_valid_tokens_srf) {
+        check_grt(grt_capture_param_srf(ctx, mcfg.num_tokens, &vt_slot),
+                  "grt_capture_param_srf(valid_tokens)");
+      }
+      const uint32_t capture_mlp =
+          use_valid_tokens_srf
+              ? (eff_max_local_pairs > 0u
+                     ? std::min<uint32_t>(
+                           exec_mcfg.num_tokens * exec_mcfg.top_k,
+                           static_cast<uint32_t>(std::min<uint64_t>(
+                               std::numeric_limits<uint32_t>::max(),
+                               (static_cast<uint64_t>(eff_max_local_pairs) * exec_mcfg.num_tokens +
+                                mcfg.num_tokens - 1u) /
+                                   mcfg.num_tokens)))
+                     : 0u)
+              : eff_max_local_pairs;
+      check_grt(grt_op_moe_routed_experts_v3(
+                    ctx, &exec_mcfg, capture_mlp,
                     prefs[idx_x], prefs[idx_ids], prefs[idx_tw],
                     prefs[idx_w13], has_scales ? prefs[idx_w13s] : kNullGrtAddr,
                     prefs[idx_w2], has_scales ? prefs[idx_w2s] : kNullGrtAddr,
-                    prefs[idx_out], has_hbm_ws ? prefs[idx_ws] : kNullGrtAddr),
-                "grt_op_moe_routed_experts_v2(capture)");
+                    prefs[idx_out], has_hbm_ws ? prefs[idx_ws] : kNullGrtAddr,
+                    vt_slot, use_valid_tokens_srf ? mcfg.num_tokens : 0u),
+                "grt_op_moe_routed_experts_v3(capture)");
       auto built = std::make_shared<MoeEagerPlanEntry>();
       check_grt(grt_capture_end(ctx, &built->graph), "grt_capture_end(moe_eager_plan)");
       cg.active = false;
       built->addr_params = std::move(prefs);
+      built->valid_tokens_srf = vt_slot;
       g_moe_eager_plans[dev].insert(key, built);
       entry = std::move(built);
     }
@@ -1451,11 +1514,15 @@ at::Tensor& moe_routed_experts_out_impl(
           {{xa, tensor_nbytes(x)}, {ida, tensor_nbytes(topk_ids)}, {twa, tensor_nbytes(topk_weights)},
            {w13a, tensor_nbytes(w13)}, {w13sa, w13s_nb},
            {w2a, tensor_nbytes(w2)}, {w2sa, w2s_nb}},
-          {{oa, tensor_nbytes(out)}, {wsa, plan.fits_in_sram ? 0u : plan.workspace_bytes}},
-          plan.sram_workspace_bytes);
+          {{oa, tensor_nbytes(out)}, {wsa, exec_plan.fits_in_sram ? 0u : exec_plan.workspace_bytes}},
+          exec_plan.sram_workspace_bytes);
       for (size_t i = 0u; i < addrs.size(); ++i) {
         check_grt(grt_graph_set_addr_raw(entry->graph, entry->addr_params[i], addrs[i]),
                   "grt_graph_set_addr_raw");
+      }
+      if (entry->valid_tokens_srf.patch_id != 0u) {
+        check_grt(grt_graph_set_srf(entry->graph, entry->valid_tokens_srf, mcfg.num_tokens),
+                  "grt_graph_set_srf(valid_tokens)");
       }
       check_grt(grt_graph_launch_raw(ctx, entry->graph), "grt_graph_launch_raw");
       prep_op.commit();
