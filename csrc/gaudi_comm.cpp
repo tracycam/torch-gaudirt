@@ -1050,19 +1050,14 @@ class ProcessGroupGaudi final : public c10d::Backend {
     const bool capturing = (grt_context_is_capturing(ctx) == 1);
     ScopedProfScope prof_guard(ctx, "comm::allreduce", GRT_PROF_COMM, 0u, 0u, tensor_nbytes(t));
 
-    // Hardware BF16 SUM: L1 transparently selects Direct-Inbox vs comm.stream() Fork-Join.
+    // Hardware BF16 SUM (synchronous c10d::allreduce): L1 selects 1-RTT Direct-Inbox for
+    // <= kSmallArMaxBytes and comm_stream + hardware join for larger payloads.
     if (t.scalar_type() == at::kBFloat16 && opts.reduceOp == c10d::ReduceOp::SUM) {
       const grt_addr_t addr = resolve_tensor_addr(state_->device_idx, t);
       pin_or_defer_addr(state_->device_idx, capturing, /*on_comm_stream=*/false, addr);
-      grt_event_t* ev_join = nullptr;
-      check_grt(grt_comm_all_reduce_bf16_sum_async(
-                    comm, ctx, addr, addr, static_cast<size_t>(t.numel()),
-                    /*force_comm_stream=*/0u, &ev_join),
+      check_grt(grt_comm_all_reduce_bf16_sum(
+                    comm, ctx, addr, addr, static_cast<size_t>(t.numel())),
                 "ProcessGroupGaudi::allreduce");
-      if (ev_join != nullptr) {
-        if (!capturing) mark_block_deferred_free(state_->device_idx, addr.addr);
-        return make_work_from_join(ev_join, capturing, tensors, {t}, c10d::OpType::ALLREDUCE);
-      }
       return make_work(ctx, capturing, tensors, c10d::OpType::ALLREDUCE, {t});
     }
 
@@ -1119,14 +1114,10 @@ class ProcessGroupGaudi final : public c10d::Backend {
     ScopedProfScope prof_guard(ctx, "comm::broadcast", GRT_PROF_COMM, 0u, 0u, nbytes);
     const grt_addr_t addr = resolve_tensor_addr(state_->device_idx, t);
     pin_or_defer_addr(state_->device_idx, capturing, /*on_comm_stream=*/false, addr);
-    grt_event_t* ev_join = nullptr;
-    check_grt(grt_comm_broadcast_async(
-                  comm, ctx, addr, nbytes, static_cast<uint32_t>(opts.rootRank), &ev_join),
+    check_grt(grt_comm_broadcast(
+                  comm, ctx, addr, nbytes, static_cast<uint32_t>(opts.rootRank),
+                  /*on_comm_stream=*/0u),
               "ProcessGroupGaudi::broadcast");
-    if (ev_join != nullptr) {
-      if (!capturing) mark_block_deferred_free(state_->device_idx, addr.addr);
-      return make_work_from_join(ev_join, capturing, tensors, {t}, c10d::OpType::BROADCAST);
-    }
     return make_work(ctx, capturing, tensors, c10d::OpType::BROADCAST, {t});
   }
 
@@ -1598,13 +1589,12 @@ class ProcessGroupGaudi final : public c10d::Backend {
                                tensor_nbytes(tensor));
     if (tensor.scalar_type() == at::kBFloat16 && red_op == c10d::ReduceOp::SUM) {
       const grt_addr_t addr = resolve_tensor_addr(state_->device_idx, tensor);
-      // Delegate 1-RTT Direct-Inbox vs comm_stream transport selection exclusively to
-      // GaudiRT::Comm (force_comm=0, single source of truth for kSmallArMaxBytes).
+      // Explicit Fork-Join async AllReduce: always executes on comm.stream() for count >= world_size.
       pin_or_defer_addr(state_->device_idx, capturing, /*on_comm_stream=*/true, addr);
       grt_event_t* ev_join = nullptr;
       const int32_t rc = grt_comm_all_reduce_bf16_sum_async(
           comm, ctx, addr, addr, static_cast<size_t>(tensor.numel()),
-          /*force_comm_stream=*/0u, &ev_join);
+          /*reserved_flags=*/0u, &ev_join);
       check_grt(rc, where);
       if (ev_join != nullptr) {
         return make_work_from_join(ev_join, capturing, {tensor}, {tensor}, c10d::OpType::ALLREDUCE);
