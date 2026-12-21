@@ -762,12 +762,44 @@ struct PinnedHostRange {
 struct PinnedAllocDeleterCtx {
   int device_idx = 0;
   uintptr_t host_base = 0;
+  size_t alloc_bytes = 0;
+  uint64_t dev_va = 0;
   grt_host_mapping_t* mapping = nullptr;
 };
+
+struct PinnedCachedBlock {
+  void* host_ptr = nullptr;
+  uint64_t dev_va = 0;
+  size_t alloc_bytes = 0;
+  grt_host_mapping_t* mapping = nullptr;
+};
+
+// Bounded small-block pinned slab cache (power-of-two buckets 256B..64KiB, <= 16 blocks/bucket)
+// so hot per-step async_d2h / async_h2d allocations avoid kernel PMMU map/unmap ioctls.
+constexpr size_t kPinnedCacheMinBytes = 256u;
+constexpr size_t kPinnedCacheMaxBytes = 65536u;
+constexpr size_t kPinnedCacheBuckets = 9u;  // 256, 512, 1K, 2K, 4K, 8K, 16K, 32K, 64K
+constexpr size_t kPinnedCacheMaxPerBucket = 16u;
+
+bool pinned_cache_bucket(size_t n, size_t* out_bucket, size_t* out_alloc_bytes) noexcept {
+  if (n == 0u || n > kPinnedCacheMaxBytes) return false;
+  size_t cap = kPinnedCacheMinBytes;
+  size_t b = 0u;
+  while (cap < n && b + 1u < kPinnedCacheBuckets) {
+    cap <<= 1u;
+    ++b;
+  }
+  *out_bucket = b;
+  *out_alloc_bytes = cap;
+  return true;
+}
 
 std::mutex g_pinned_mu;
 std::array<std::map<uintptr_t, PinnedHostRange>, kMaxGaudiDevices> g_pinned_by_dev;
 std::array<std::unordered_map<uint64_t, uintptr_t>, kMaxGaudiDevices> g_host_reg_by_dev_va;
+std::array<std::array<std::vector<PinnedCachedBlock>, kPinnedCacheBuckets>, kMaxGaudiDevices>
+    g_pinned_cache;
+bool g_pinned_shutdown = false;
 
 bool range_contains_locked(const std::map<uintptr_t, PinnedHostRange>& table,
                            uintptr_t ptr,
@@ -815,7 +847,10 @@ void pinned_alloc_deleter(void* opaque) {
   grt_host_mapping_t* mapping = ctx->mapping;
   const int dev = ctx->device_idx;
   const uintptr_t base = ctx->host_base;
+  const size_t alloc_bytes = ctx->alloc_bytes;
+  const uint64_t dev_va = ctx->dev_va;
   delete ctx;
+  bool cached = false;
   {
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     if (dev >= 0 && dev < kMaxGaudiDevices) {
@@ -824,9 +859,21 @@ void pinned_alloc_deleter(void* opaque) {
       if (it != tbl.end() && it->second.mapping == mapping) {
         tbl.erase(it);
       }
+      size_t bucket = 0u;
+      size_t cap_bytes = 0u;
+      if (!g_pinned_shutdown && mapping != nullptr &&
+          pinned_cache_bucket(alloc_bytes, &bucket, &cap_bytes) &&
+          cap_bytes == alloc_bytes) {
+        auto& free_list = g_pinned_cache[static_cast<size_t>(dev)][bucket];
+        if (free_list.size() < kPinnedCacheMaxPerBucket) {
+          free_list.push_back(PinnedCachedBlock{
+              reinterpret_cast<void*>(base), dev_va, alloc_bytes, mapping});
+          cached = true;
+        }
+      }
     }
   }
-  if (mapping) {
+  if (!cached && mapping) {
     grt_host_free_pinned(mapping);
   }
 }
@@ -839,20 +886,41 @@ class GaudiPinnedMemoryAllocator final : public c10::Allocator {
       return c10::DataPtr(nullptr, nullptr, nullptr, cpu_dev);
     }
     const int dev = current_device();
-    grt_context_t* ctx = get_context(dev);
+    size_t bucket = 0u;
+    size_t alloc_bytes = n;
+    const bool use_cache = (dev >= 0 && dev < kMaxGaudiDevices) &&
+                           pinned_cache_bucket(n, &bucket, &alloc_bytes);
+
     void* host_ptr = nullptr;
     uint64_t dev_va = 0ull;
     grt_host_mapping_t* mapping = nullptr;
-    check_grt(grt_host_alloc_pinned(ctx, n, &host_ptr, &dev_va, &mapping),
-              "grt_host_alloc_pinned");
+    if (use_cache) {
+      std::lock_guard<std::mutex> lk(g_pinned_mu);
+      if (!g_pinned_shutdown) {
+        auto& free_list = g_pinned_cache[static_cast<size_t>(dev)][bucket];
+        if (!free_list.empty()) {
+          PinnedCachedBlock blk = free_list.back();
+          free_list.pop_back();
+          host_ptr = blk.host_ptr;
+          dev_va = blk.dev_va;
+          alloc_bytes = blk.alloc_bytes;
+          mapping = blk.mapping;
+        }
+      }
+    }
+    if (mapping == nullptr) {
+      grt_context_t* ctx = get_context(dev);
+      check_grt(grt_host_alloc_pinned(ctx, alloc_bytes, &host_ptr, &dev_va, &mapping),
+                "grt_host_alloc_pinned");
+    }
     const uintptr_t base = reinterpret_cast<uintptr_t>(host_ptr);
     try {
       auto dctx = std::make_unique<PinnedAllocDeleterCtx>(
-          PinnedAllocDeleterCtx{dev, base, mapping});
+          PinnedAllocDeleterCtx{dev, base, alloc_bytes, dev_va, mapping});
       {
         std::lock_guard<std::mutex> lk(g_pinned_mu);
         g_pinned_by_dev[static_cast<size_t>(dev)][base] = PinnedHostRange{
-            base, n, dev_va, dev, mapping, /*owned=*/true};
+            base, alloc_bytes, dev_va, dev, mapping, /*owned=*/true};
       }
       return c10::DataPtr(host_ptr, dctx.release(), &pinned_alloc_deleter, cpu_dev);
     } catch (...) {
@@ -1147,6 +1215,10 @@ grt_context_t* get_context(int device_idx) {
                            &raw),
         "grt_context_create");
     slot.ctx = raw;
+    {
+      std::lock_guard<std::mutex> plk(g_pinned_mu);
+      g_pinned_shutdown = false;
+    }
   }
   if (!slot.pool) {
     slot.pool = std::make_shared<DeviceCachePool>(device_idx);
@@ -1187,11 +1259,19 @@ void borrow_context(int device_idx, grt_context_t* external_ctx) {
 }
 
 void shutdown_all_contexts() {
-  // Unregister any externally registered host mappings (non-owning) before tearing down contexts.
+  // Drain cached pinned blocks and unregister externally registered host mappings before closing contexts.
   std::vector<grt_host_mapping_t*> borrowed_mappings;
+  std::vector<grt_host_mapping_t*> cached_mappings;
   {
     std::lock_guard<std::mutex> lk(g_pinned_mu);
+    g_pinned_shutdown = true;
     for (size_t d = 0; d < static_cast<size_t>(kMaxGaudiDevices); ++d) {
+      for (auto& free_list : g_pinned_cache[d]) {
+        for (const auto& blk : free_list) {
+          if (blk.mapping) cached_mappings.push_back(blk.mapping);
+        }
+        free_list.clear();
+      }
       g_host_reg_by_dev_va[d].clear();
       auto& tbl = g_pinned_by_dev[d];
       for (auto it = tbl.begin(); it != tbl.end();) {
@@ -1203,6 +1283,9 @@ void shutdown_all_contexts() {
         }
       }
     }
+  }
+  for (grt_host_mapping_t* m : cached_mappings) {
+    grt_host_free_pinned(m);
   }
   for (grt_host_mapping_t* m : borrowed_mappings) {
     const int32_t urc = grt_host_unregister_v3(m, nullptr, nullptr);

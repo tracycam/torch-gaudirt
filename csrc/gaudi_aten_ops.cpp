@@ -1050,6 +1050,15 @@ at::Tensor gaudi_copy_from(const at::Tensor& self, const at::Tensor& dst, bool n
   TORCH_CHECK(false, "gaudi::_copy_from: neither src nor dst is on Gaudi device");
 }
 
+void gaudi_foreach_copy_(at::TensorList self, at::TensorList src, bool non_blocking) {
+  TORCH_CHECK(self.size() == src.size(),
+              "gaudi::_foreach_copy_: self and src must have the same length");
+  for (size_t i = 0; i < self.size(); ++i) {
+    if (self[i].numel() == 0) continue;
+    gaudi_copy_from(src[i], self[i], non_blocking);
+  }
+}
+
 at::Tensor gaudi_copy_from_and_resize(const at::Tensor& self, const at::Tensor& dst) {
   dst.resize_(self.sizes());
   return gaudi_copy_from(self, dst, false);
@@ -7450,6 +7459,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 
   // Core Arange, Linspace, Unfold, LayerNorm, Cat, Embedding & MME GEMM / BMM / AddMM
   m.impl("record_stream", TORCH_FN(gaudi_record_stream));
+  m.impl("_foreach_copy_", TORCH_FN(gaudi_foreach_copy_));
   m.impl("arange.start_out", TORCH_FN(gaudi_arange_start_out));
   m.impl("linspace.out", TORCH_FN(gaudi_linspace_out));
   m.impl("unfold", TORCH_FN(gaudi_unfold));
