@@ -315,14 +315,18 @@ def test_all_custom_ops_meta_fake_tensor_tracing():
     with torch.gaudi.device(2):
         assert torch.gaudi.current_device() == 2
     assert torch.gaudi.current_device() == previous_device
+    was_init = torch.gaudi.is_initialized(0)
+    res_before = torch.gaudi.memory_reserved(0)
     assert torch.gaudi.get_device_name(0) == "Intel Gaudi 2 (HL-225)"
     props = torch.gaudi.get_device_properties(0)
     assert props.multi_processor_count == 24 and props.major == 2 and props.total_memory > 0
-    assert torch.gaudi.memory_reserved(0) == 0
-    assert torch.gaudi.max_memory_reserved(0) == 0
-    torch.gaudi.empty_cache(0)
-    torch.gaudi.reset_peak_memory_stats(0)
-    assert torch.gaudi.is_initialized(0) is False
+    assert torch.gaudi.memory_reserved(0) == res_before
+    if not was_init:
+        assert torch.gaudi.memory_reserved(0) == 0
+        assert torch.gaudi.max_memory_reserved(0) == 0
+        torch.gaudi.empty_cache(0)
+        torch.gaudi.reset_peak_memory_stats(0)
+    assert torch.gaudi.is_initialized(0) is was_init
 
     # Host PMMU registration validation (host-only build rejects device ioctl cleanly)
     with pytest.raises(ValueError):

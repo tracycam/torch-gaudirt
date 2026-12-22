@@ -76,20 +76,15 @@ def test_m2_embedding_argmax_and_closed_loop_decode_graph():
             f"F.embedding mismatch H={H}, shape={T_shape}, dtype={idx_dtype}"
         )
 
-    # Out-of-range indices (-1, V, huge int64) write exact 0 without HBM fault
+    # Out-of-range indices (-1, V, huge int64) fail fast with IndexError (PyTorch parity)
     w_small = torch.ones((64, 256), dtype=torch.bfloat16, device=DEV)
     oob_i32 = torch.tensor([-1, 0, 64, 999999], dtype=torch.int32, device=DEV)
-    out_oob32 = F.embedding(oob_i32, w_small)
-    assert np.all(_to_f32(out_oob32[0]) == 0.0)
-    assert np.all(_to_f32(out_oob32[1]) == 1.0)
-    assert np.all(_to_f32(out_oob32[2]) == 0.0)
-    assert np.all(_to_f32(out_oob32[3]) == 0.0)
+    with pytest.raises(IndexError):
+        _ = F.embedding(oob_i32, w_small).cpu()
 
     oob_i64 = torch.tensor([-1, 3, 1 << 33], dtype=torch.int64, device=DEV)
-    out_oob64 = F.embedding(oob_i64, w_small)
-    assert np.all(_to_f32(out_oob64[0]) == 0.0)
-    assert np.all(_to_f32(out_oob64[1]) == 1.0)
-    assert np.all(_to_f32(out_oob64[2]) == 0.0)
+    with pytest.raises(IndexError):
+        _ = F.embedding(oob_i64, w_small).cpu()
 
     # In-place aten::add_
     a_g = torch.full((8, 256), 1.5, dtype=torch.bfloat16, device=DEV)
@@ -283,11 +278,14 @@ def test_m2_tier2_aten_vliw_codegen_ops() -> None:
     assert np.array_equal(a_i32.cpu().numpy(), np.arange(2, 20, 3, dtype=np.int32))
     a_bf16 = torch.arange(0.0, 2.0, 0.25, dtype=torch.bfloat16, device=DEV)
     assert np.allclose(_to_f32(a_bf16), np.arange(0.0, 2.0, 0.25, dtype=np.float32), atol=1e-2)
-    # Also verify repr(int_tensor) works natively and arange fails fast during graph capture!
+    # Also verify repr(int_tensor) works natively and arange captures cleanly inside a graph!
     assert "device='gaudi:" in repr(a_i32)
-    with pytest.raises(RuntimeError, match="capture"):
-        with torch.gaudi.graph(device=MODULE_ID):
-            _ = torch.arange(8, dtype=torch.int32, device=DEV)
+    ar_out = torch.empty((8,), dtype=torch.int32, device=DEV)
+    with torch.gaudi.graph(device=MODULE_ID) as g_ar:
+        torch.arange(8, out=ar_out)
+    g_ar.replay()
+    g_ar.close()
+    assert np.array_equal(ar_out.cpu().numpy(), np.arange(8, dtype=np.int32))
 
     # 2) resize_ growth preserves existing bytes via 5xEDMA
     rz = torch.arange(8, dtype=torch.int32, device=DEV)
@@ -683,8 +681,8 @@ def _dist_worker(rank: int, module_ids: List[int], store_path: str, result_q) ->
                 dist.all_reduce(i32_sum, op=dist.ReduceOp.SUM)
                 assert torch.equal(i32_sum.cpu(), torch.full((8,), ws * (ws + 1) // 2, dtype=torch.int32))
 
-                # 0d) Unregistered > 64 KiB hot-patched PatchSlot MUST STILL fail fast at launch!
-                u_unreg_patch = torch.empty((64, 1024), dtype=torch.bfloat16, device=dev)
+                # 0d) Unregistered > 256 KiB (above Direct-Inbox) hot-patched PatchSlot MUST fail fast!
+                u_unreg_patch = torch.empty((256, 1024), dtype=torch.bfloat16, device=dev)
                 with torch.gaudi.graph(device=mod_id) as g_bad:
                     _ = g_bad.mark_param(u_unreg_patch)
                     dist.all_reduce(u_unreg_patch)
