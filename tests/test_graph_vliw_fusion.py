@@ -108,21 +108,38 @@ def test_graph_fusion_swiglu_fp8_row_quant(rows: int, cols: int):
 
 
 def test_graph_fusion_parallelism_conservation_small_batch():
-    """Mixed Pointwise+RowReduce at rows<24 & cols>128 preserves multi-core Pointwise parallelism."""
+    """Physical HardwareSpec cost law fuses narrow rows (1x2048) and preserves multi-core on wide rows (1x32768)."""
     torch.manual_seed(29)
-    x = torch.randn((1, 4096), dtype=torch.bfloat16).to(DEVICE)
 
-    def fn():
-        act = torch.ops.gaudi.swiglu(x, 0.0)
+    # 1. Narrow row (1x4096 -> swiglu 1x2048): extra serialized VPU (~0.3 us) < launch+SRAM saved (~2.5 us) -> fuses!
+    x_narrow = torch.randn((1, 4096), dtype=torch.bfloat16).to(DEVICE)
+
+    def fn_narrow():
+        act = torch.ops.gaudi.swiglu(x_narrow, 0.0)
         return torch.ops.gaudi.fp8_row_quant(act, 240.0)
 
-    fn()
+    fn_narrow()
     _sync()
-    with torch.gaudi.graph(pool=torch.gaudi.graph_pool_handle()) as g_on:
-        q_on, sc_on = fn()
-    assert g_on.stats.fused_tpc_clusters == 0
-    assert g_on.stats.num_tpc_ops == 2
-    g_on.close()
+    with torch.gaudi.graph(pool=torch.gaudi.graph_pool_handle()) as g_narrow:
+        q_n, sc_n = fn_narrow()
+    assert g_narrow.stats.fused_tpc_clusters == 1
+    assert g_narrow.stats.num_tpc_ops == 1
+    g_narrow.close()
+
+    # 2. Wide row (1x65536 -> swiglu 1x32768): serializing 256 VRF chunks onto 1 core exceeds launch+SRAM saved -> keeps 2 ops!
+    x_wide = torch.randn((1, 65536), dtype=torch.bfloat16).to(DEVICE)
+
+    def fn_wide():
+        act = torch.ops.gaudi.swiglu(x_wide, 0.0)
+        return torch.ops.gaudi.fp8_row_quant(act, 240.0)
+
+    fn_wide()
+    _sync()
+    with torch.gaudi.graph(pool=torch.gaudi.graph_pool_handle()) as g_wide:
+        q_w, sc_w = fn_wide()
+    assert g_wide.stats.fused_tpc_clusters == 0
+    assert g_wide.stats.num_tpc_ops == 2
+    g_wide.close()
 
 
 @pytest.mark.parametrize("rows,cols", [(4, 512), (4, 7168), (2, 8192)])
