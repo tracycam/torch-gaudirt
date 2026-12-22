@@ -345,6 +345,11 @@ def sram_used(device: Optional[Union[int, str, torch.device]] = None) -> int:
     return int(_C.sram_used(_normalize_device_index(device)))
 
 
+def sram_code_pool_stats(device: Optional[Union[int, str, torch.device]] = None) -> dict[str, int]:
+    """Return live on-chip SRAM TPC kernel code pool residency, dedup, and HBM spill stats."""
+    return dict(_C.sram_code_pool_stats(_normalize_device_index(device)))
+
+
 @contextlib.contextmanager
 def sram_scope(device: Optional[Union[int, str, torch.device]] = None) -> Iterator[int]:
     """RAII scope for on-chip SRAM bump allocations (`prefetch_to_sram`); restores mark on exit."""

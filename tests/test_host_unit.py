@@ -31,7 +31,21 @@ def test_privateuse1_registration_and_host_device_spec():
 
 
 def test_moe_plan_sram_budget_semantics():
-    """Verify default None -> 48 MiB SRAM, explicit 0 -> pure-HBM (0 SRAM), negative rejected."""
+    """Verify default None -> single-source data SRAM (46 MiB), explicit 0 -> pure-HBM, negative rejected."""
+    if not torch.gaudi.has_device_support():
+        assert torch.gaudi.sram_capacity() == 46 * 1024 * 1024
+    cp_stats = torch.gaudi.sram_code_pool_stats()
+    assert set(cp_stats.keys()) == {
+        "capacity_bytes",
+        "used_bytes",
+        "peak_bytes",
+        "live_unique_kernels",
+        "live_hbm_spill_count",
+        "live_hbm_spill_bytes",
+        "total_hbm_spill_count",
+        "total_hbm_spill_bytes",
+        "dedup_hits",
+    }
     p_def = torch.gaudi.moe_plan(1, 2560, 640, 512, 10)
     assert p_def["fits_in_sram"] is True
     assert p_def["sram_workspace_bytes"] > 0

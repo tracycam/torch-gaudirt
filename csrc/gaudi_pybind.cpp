@@ -424,6 +424,25 @@ PYBIND11_MODULE(_C, m) {
     return ctx ? grt_context_sram_used(ctx) : 0ull;
   }, py::arg("device") = -1);
 
+  m.def("sram_code_pool_stats", [](int dev) -> py::dict {
+    grt_sram_code_pool_stats_t st{};
+    grt_context_t* ctx = find_context(resolve_dev(dev));
+    if (ctx) {
+      check_grt(grt_context_sram_code_pool_stats(ctx, &st), "grt_context_sram_code_pool_stats");
+    }
+    py::dict d;
+    d["capacity_bytes"] = static_cast<uint64_t>(st.capacity_bytes);
+    d["used_bytes"] = static_cast<uint64_t>(st.used_bytes);
+    d["peak_bytes"] = static_cast<uint64_t>(st.peak_bytes);
+    d["live_unique_kernels"] = static_cast<uint64_t>(st.live_unique_kernels);
+    d["live_hbm_spill_count"] = static_cast<uint64_t>(st.live_hbm_spill_count);
+    d["live_hbm_spill_bytes"] = static_cast<uint64_t>(st.live_hbm_spill_bytes);
+    d["total_hbm_spill_count"] = static_cast<uint64_t>(st.total_hbm_spill_count);
+    d["total_hbm_spill_bytes"] = static_cast<uint64_t>(st.total_hbm_spill_bytes);
+    d["dedup_hits"] = static_cast<uint64_t>(st.dedup_hits);
+    return d;
+  }, py::arg("device") = -1);
+
   m.def("sram_mark", [](int dev) -> uint64_t {
     size_t mark = 0u;
     check_grt(grt_sram_mark(get_context(resolve_dev(dev)), &mark), "grt_sram_mark");
@@ -547,8 +566,21 @@ PYBIND11_MODULE(_C, m) {
   m.def("context_id", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
   m.def("handle_count", [](int) -> uint32_t { return 0u; }, py::arg("device") = -1);
   m.def("last_submit_seq", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
-  m.def("sram_capacity", [](int) -> uint64_t { return 48ull * 1024ull * 1024ull; }, py::arg("device") = -1);
+  m.def("sram_capacity", [](int) -> uint64_t { return grt_default_data_sram_capacity(); }, py::arg("device") = -1);
   m.def("sram_used", [](int) -> uint64_t { return 0ull; }, py::arg("device") = -1);
+  m.def("sram_code_pool_stats", [](int) -> py::dict {
+    py::dict d;
+    d["capacity_bytes"] = 0ull;
+    d["used_bytes"] = 0ull;
+    d["peak_bytes"] = 0ull;
+    d["live_unique_kernels"] = 0ull;
+    d["live_hbm_spill_count"] = 0ull;
+    d["live_hbm_spill_bytes"] = 0ull;
+    d["total_hbm_spill_count"] = 0ull;
+    d["total_hbm_spill_bytes"] = 0ull;
+    d["dedup_hits"] = 0ull;
+    return d;
+  }, py::arg("device") = -1);
   m.def("sram_mark", [](int) -> uint64_t { throw_no_device("sram_mark"); }, py::arg("device") = -1);
   m.def("sram_restore", [](uint64_t, int) { throw_no_device("sram_restore"); },
         py::arg("mark"), py::arg("device") = -1);
@@ -578,7 +610,8 @@ PYBIND11_MODULE(_C, m) {
 #endif
 
   // Pure-host MoE planner query (for caller HBM scratch sizing).
-  // sram_capacity_bytes=None defaults to 48 MiB; explicit 0 means 0 SRAM (pure-HBM plan).
+  // sram_capacity_bytes=None defaults to GaudiRT's single-source default data SRAM capacity;
+  // explicit 0 means 0 SRAM (pure-HBM plan).
   m.def("moe_plan", [](int num_tokens, int hidden_dim, int inter_dim, int num_experts, int top_k,
                        int local_begin, int local_experts,
                        const std::string& quant_mode, const std::string& scoring_mode,
@@ -623,7 +656,7 @@ PYBIND11_MODULE(_C, m) {
     cfg.out_dtype = GRT_DTYPE_BF16;
     const size_t cap = sram_cap.has_value()
                            ? static_cast<size_t>(*sram_cap)
-                           : (48ull * 1024ull * 1024ull);
+                           : static_cast<size_t>(grt_default_data_sram_capacity());
     grt_moe_plan_info_t plan{};
     const int32_t rc = grt_moe_plan_compute(&cfg, cap, &plan);
     if (rc != GRT_OK) {
